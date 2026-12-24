@@ -4,13 +4,26 @@
 
 A Linux desktop app to look at your Kubernetes cluster. It opens on **Heartbeat**: how many replicas each workload has had ready, with the broken ones first. Click a workload to see its map (Ingress, Services and pods joined by lines), its heartbeat, its logs and its versions. Click a pod to see why it fails and its events.
 
-![Heartbeat with an invented cluster](docs/captura.png)
+![Heartbeat with an invented cluster](docs/heartbeat.png)
 
 This version is read-only: it changes nothing in the cluster. It is written in [Blood](https://github.com/anomalyco/blood), a language in pre-alpha, so expect rough edges. The interface is in English and Spanish, following your system language.
 
 ![The map of a workload](docs/mapa.png)
 
 ![Events](docs/eventos.png)
+
+## Fast
+
+Measured with an invented cluster of 500 workloads and 3,000 pods, on 2 CPU cores and **without a graphics card**:
+
+| | |
+|---|---|
+| Open and see 7 days of history | under 0.4 s |
+| Open the full map of a workload | about 0.1 s |
+| Scroll through 3,000 pods | under 0.1 s per step |
+| Memory | about 210 MB |
+
+No Electron and no browser: a single native binary of about 5 MB. Run `tools/bench.sh` to measure it yourself.
 
 ## Install
 

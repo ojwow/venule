@@ -4,7 +4,7 @@
 
 Una aplicación de escritorio para Linux para ver tu clúster de Kubernetes. Al abrir ves **Latido**: cuántas réplicas ha tenido listas cada carga, con lo roto primero. Al pinchar una carga ves su mapa (Ingress, Services y pods unidos con líneas), su Latido, sus logs y sus versiones. Al pinchar un pod ves por qué falla y sus eventos.
 
-![Latido con un clúster inventado](docs/captura.png)
+![Latido con un clúster inventado](docs/heartbeat.png)
 
 Esta versión solo lee: no cambia nada en el clúster. Está hecha en Blood, un lenguaje en fase prealfa, así que puede fallar. Está en español e inglés, según el idioma de tu sistema.
 
@@ -13,6 +13,19 @@ Solo pide lo que estás mirando y lo actualiza cada 5 segundos. La ventana sigue
 ![El mapa de una carga](docs/mapa.png)
 
 ![Eventos](docs/eventos.png)
+
+## Rápida
+
+Medido con un clúster inventado de 500 cargas y 3.000 pods, con 2 núcleos y **sin tarjeta gráfica**:
+
+| | |
+|---|---|
+| Abrir y ver 7 días de historial | menos de 0,4 s |
+| Abrir el mapa entero de una carga | unos 0,1 s |
+| Moverse por 3.000 pods | menos de 0,1 s por paso |
+| Memoria | unos 210 MB |
+
+Sin Electron ni navegador: un solo binario nativo de unos 5 MB. Mídelo tú con `tools/bench.sh`.
 
 ## Instalar
 
