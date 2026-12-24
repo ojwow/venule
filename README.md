@@ -25,6 +25,17 @@ Measured with an invented cluster of 500 workloads and 3,000 pods, on 2 CPU core
 
 No Electron and no browser: a single native binary of about 5 MB. Run `tools/bench.sh` to measure it yourself.
 
+### Compared with Headlamp
+
+Same PC (RTX 5070, KDE on Wayland), same kind cluster (28 pods), one 30-second run each, left idle:
+
+| | Venule | Headlamp 0.46.0 |
+|---|---|---|
+| Memory, all processes | **204 MB** | 410 MB |
+| Idle CPU, one core | 0.5 % | **0.1 %** |
+
+Memory is PSS and leaves out video memory. Venule is read-only for now, while Headlamp does much more. Measure it yourself with `tools/compare.py`.
+
 ## Install
 
 You need a 64-bit PC with AVX2 (Intel from 2013 on, or AMD Ryzen), a graphics card with Vulkan, and `kubectl`.

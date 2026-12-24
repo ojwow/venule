@@ -397,6 +397,23 @@ put() {
     mv -T "$stage/new" "$3"
 }
 
+# Que el escritorio vea el icono y la ficha sin cerrar la sesión. Si algo falta o falla, no pasa nada.
+refresh_menu() {
+    local theme=$HOME/.local/share/icons/hicolor tool
+    touch -c "$theme" 2>/dev/null || true
+    if [ -e "$theme/icon-theme.cache" ] && command -v gtk-update-icon-cache >/dev/null; then
+        timeout 20 gtk-update-icon-cache -qtf "$theme" >/dev/null 2>&1 || true
+    fi
+    if command -v update-desktop-database >/dev/null; then
+        timeout 20 update-desktop-database -q "$(dirname "$desktop")" >/dev/null 2>&1 || true
+    fi
+    for tool in kbuildsycoca6 kbuildsycoca5; do
+        command -v "$tool" >/dev/null || continue
+        timeout 20 "$tool" >/dev/null 2>&1 || true
+        break
+    done
+}
+
 install_venule() {
     local built text name code=$source_dir left=()
     new_stage "$HOME/.local/share/venule"
@@ -429,8 +446,10 @@ install_venule() {
     for name in "${font_files[@]}"; do put 644 "$source_dir/assets/fonts/$name" "$fonts/$name"; done
     put 644 "$source_dir/NOTICE" "$notice"
     put 755 "$built/venule" "$bin"
-    put 644 "$built/venule.desktop" "$desktop"
+    # El icono, antes que la ficha: el escritorio lo busca en cuanto la ve y recuerda que no estaba.
     put 644 "$source_dir/desktop/venule.svg" "$icon"
+    put 644 "$built/venule.desktop" "$desktop"
+    refresh_menu
 }
 
 # Las carpetas de trabajo de `new_stage` que dejó una instalación cortada de golpe.

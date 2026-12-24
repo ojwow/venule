@@ -27,6 +27,17 @@ Medido con un clúster inventado de 500 cargas y 3.000 pods, con 2 núcleos y **
 
 Sin Electron ni navegador: un solo binario nativo de unos 5 MB. Mídelo tú con `tools/bench.sh`.
 
+### Comparada con Headlamp
+
+El mismo PC (RTX 5070, KDE en Wayland), el mismo clúster de kind (28 pods) y una medida de 30 segundos cada una, sin tocarlas:
+
+| | Venule | Headlamp 0.46.0 |
+|---|---|---|
+| Memoria, todos los procesos | **204 MB** | 410 MB |
+| CPU en reposo, de un núcleo | 0,5 % | **0,1 %** |
+
+La memoria es PSS, sin la de la gráfica. Venule por ahora solo lee, y Headlamp hace mucho más. Mídelo tú con `tools/compare.py`.
+
 ## Instalar
 
 Hace falta un PC de 64 bits con AVX2 (Intel de 2013 en adelante o AMD Ryzen), una tarjeta gráfica con Vulkan y `kubectl`.
