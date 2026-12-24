@@ -1,0 +1,100 @@
+/// Los nodos y su uso, del JSON de la API al modelo.
+namespace venule
+
+const ROLE_PREFIX: str = "node-role.kubernetes.io/"
+
+fn parse_nodes(json: str) -> Vec<NodeRow> fails { ParseError } {
+    let body: ApiList<ApiNode> = decode_list<ApiNode>(json)?
+    [to_node(item) for item in body.items.all]
+}
+
+/// La lista `nodes` de `metrics.k8s.io`.
+fn parse_node_usage(json: str) -> Vec<NodeUsage> fails { ParseError } {
+    let body: ApiList<ApiNodeMetrics> = decode_list<ApiNodeMetrics>(json)?
+    let out: Vec<NodeUsage> = Vec.new()
+    for item in body.items.all {
+        let meta = item.metadata ?? ApiMeta {}
+        let used = item.usage ?? ApiResources {}
+        out.push(NodeUsage { name: meta.name ?? "", cpu: milli_cores(used), memory: bytes_of(used) })
+    }
+    out
+}
+
+fn to_node(n: ApiNode) -> NodeRow {
+    let meta = n.metadata ?? ApiMeta {}
+    let spec = n.spec ?? ApiNodeSpec {}
+    let status = n.status ?? ApiNodeStatus {}
+    let room = status.allocatable ?? ApiResources {}
+    let roles: Vec<str> = Vec.new()
+    for l in to_labels(meta.labels) {
+        if l.key.starts_with(ROLE_PREFIX) { roles.push(l.key[ROLE_PREFIX.len..l.key.len].clone()) }
+    }
+    roles.sort()
+    let problem = node_trouble(status.conditions ?? Vec.new())
+    NodeRow {
+        name: meta.name ?? "",
+        roles,
+        cordoned: spec.unschedulable ?? false,
+        health: if problem == "" { .Healthy } else { .Broken },
+        problem,
+        cpu_total: milli_cores(room) ?? 0,
+        memory_total: bytes_of(room) ?? 0,
+    }
+}
+
+/// Lo peor que dicen las condiciones de un nodo; vacío si está bien.
+fn node_trouble(conditions: Vec<ApiCondition>) -> str {
+    let ready = "Unknown"
+    let pressure = ""
+    for c in conditions {
+        let name = c.kind ?? ""
+        match name {
+            "Ready" => ready = if is_true(c) { "" } else if (c.status ?? "") == "False" { "NotReady" } else { "Unknown" },
+            "MemoryPressure" | "DiskPressure" | "PIDPressure" | "NetworkUnavailable" => {
+                if is_true(c) && pressure == "" { pressure = name.clone() }
+            },
+            _ => {}
+        }
+    }
+    if ready != "" { ready } else { pressure }
+}
+
+fn milli_cores(r: ApiResources) -> Option<u64> { whole(r.cpu, 1000.0) }
+
+fn bytes_of(r: ApiResources) -> Option<u64> { whole(r.memory, 1.0) }
+
+/// Una cantidad por `scale`, sin decimales.
+fn whole(amount: Option<str>, scale: f64) -> Option<u64> {
+    let value = quantity(amount ?? "")
+    if value is .Some(v) { .Some(std.f64.round(v * scale).to_u64()) } else { .None }
+}
+
+@derive(std.Json)
+struct ApiNode {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiNodeSpec> = .None,
+    status: Option<ApiNodeStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiNodeSpec {
+    unschedulable: Option<bool> = .None,
+}
+
+@derive(std.Json)
+struct ApiNodeStatus {
+    allocatable: Option<ApiResources> = .None,
+    conditions: Option<Vec<ApiCondition>> = .None,
+}
+
+@derive(std.Json)
+struct ApiResources {
+    cpu: Option<str> = .None,
+    memory: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiNodeMetrics {
+    metadata: Option<ApiMeta> = .None,
+    usage: Option<ApiResources> = .None,
+}

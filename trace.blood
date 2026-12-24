@@ -1,0 +1,249 @@
+/// El trazo de una carga: de lo que se vio en cada columna de píxeles a las líneas que hay que dibujar. Solo cuentas.
+namespace venule
+
+/// Los márgenes de arriba y de abajo: el de las réplicas, y el de los usos, que van de 0 a 100.
+const TRACE_PAD: f32 = 9.0
+const USAGE_PAD: f32 = 5.0
+/// Con más tramos ya no se distinguen, y cuesta dibujarlos: se juntan las columnas de dos en dos.
+const MAX_STRETCHES: u64 = 250
+
+/// Las columnas de un trazo: `count`, de `step` segundos cada una, desde `from`. La última es la de ahora. Empiezan
+/// siempre en múltiplos de `step`, así que el trazo avanza de columna en columna y mientras tanto no tiembla.
+@derive(Copy, Eq)
+struct TimeAxis {
+    from: f64,
+    step: f64,
+    count: u64,
+}
+
+fn time_axis(range: i64, w: f32, now: i64) -> TimeAxis {
+    let count = std.num.max(w.to_u64(), 1)
+    let step = range.to_f64() / count.to_f64()
+    let last = std.f64.floor(now.to_f64() / step)
+    TimeAxis { from: (last + 1.0 - count.to_f64()) * step, step, count }
+}
+
+/// La columna que hay a `cursor`, de 0 a 1.
+fn TimeAxis.column(a: TimeAxis, cursor: f32) -> u64 {
+    std.num.min((std.f32.max(cursor, 0.0) * a.count.to_f32()).to_u64(), a.count - 1)
+}
+
+/// La hora en la que acaba una columna, sin pasar de `now`.
+fn TimeAxis.time_of(a: TimeAxis, column: u64, now: i64) -> i64 {
+    std.num.min(std.f64.floor(a.from + a.step * (column + 1).to_f64()).to_i64(), now)
+}
+
+/// Lo que se mide en un trazo.
+@derive(Copy, Eq)
+enum Measure {
+    /// Qué parte de las réplicas está lista.
+    Replicas,
+    /// La memoria de un nodo.
+    Memory,
+    /// Si un nodo está bien, para cuando no se sabe su memoria.
+    Condition,
+}
+
+/// Unas columnas seguidas a la misma altura, de la `from` a la `to` sin ella.
+@derive(Copy, Eq)
+struct Stretch {
+    from: f32,
+    to: f32,
+    y: f32,
+}
+
+struct Trace {
+    /// Por orden. Los que no se tocan tienen un hueco en medio, que no se une.
+    stretches: Vec<Stretch> = Vec.new(),
+    /// Donde no se sabe nada.
+    gaps: Vec<Stretch> = Vec.new(),
+}
+
+/// El trazo de `columns` en una caja de alto `h`: arriba, todo listo o el uso al máximo. Con demasiados cambios se
+/// juntan las columnas de dos en dos y cada pareja enseña lo peor, pero los huecos salen siempre de las columnas sin
+/// juntar: lo que no se midió nunca se tapa con lo de al lado.
+fn trace_points(columns: Vec<Option<Seen>>, measure: Measure, h: f32) -> Trace {
+    let known = [height_of(c, measure, h).is_some() for c in columns]
+    let gaps: Vec<Stretch> = Vec.new()
+    for i in 0..columns.len() {
+        if !known[i] { extend(mut gaps, Stretch { from: i.to_f32(), to: (i + 1).to_f32(), y: h / 2.0 }) }
+    }
+    let width: u64 = 1
+    let merged = columns.clone()
+    loop {
+        let stretches: Vec<Stretch> = Vec.new()
+        for i in 0..columns.len() {
+            if !known[i] { continue }
+            if height_of(merged[i / width], measure, h) is .Some(y) { extend(mut stretches, Stretch { from: i.to_f32(), to: (i + 1).to_f32(), y }) }
+        }
+        // Cada hueco parte el trazo en dos, y eso no se ahorra juntando.
+        if stretches.len() <= MAX_STRETCHES + gaps.len() { return Trace { stretches, gaps } }
+        let half: Vec<Option<Seen>> = Vec.with_capacity(merged.len() / 2 + 1)
+        for i in 0..(merged.len() + 1) / 2 {
+            let one = merged[2 * i]
+            if 2 * i + 1 < merged.len() && merged[2 * i + 1] is .Some(other) { one = worse(one, other) }
+            half.push(one)
+        }
+        merged = half
+        width *= 2
+    }
+    Trace {}
+}
+
+fn extend(mut out: Vec<Stretch>, s: Stretch) {
+    let n = out.len()
+    if n > 0 && out[n - 1].y == s.y && out[n - 1].to == s.from { out[n - 1].to = s.to } else { out.push(s) }
+}
+
+/// A qué altura va lo que se vio, al medio punto.
+fn height_of(seen: Option<Seen>, measure: Measure, h: f32) -> Option<f32> {
+    let .Some(s) = seen else { return .None }
+    let (part, pad) = match s {
+        .Replicas { ready, desired, .. } => (if desired == 0 { 1.0 } else { std.f32.min(ready.to_f32() / desired.to_f32(), 1.0) }, TRACE_PAD),
+        .Node { memory, health, .. } => match measure {
+            .Memory => match memory {
+                .Some(n) => (std.f32.min(n.to_f32() / 100.0, 1.0), USAGE_PAD),
+                .None => return .None,
+            },
+            _ => (if health == .Broken { 0.0f32 } else { 1.0f32 }, TRACE_PAD),
+        },
+        .Gone => return .None,
+    }
+    .Some(std.f32.round((pad + (h - 2.0 * pad) * (1.0 - part)) * 2.0) / 2.0)
+}
+
+/// Cuántas veces se ha caído algo de lo que tenía.
+fn dips(columns: Vec<Option<Seen>>) -> u64 {
+    let n: u64 = 0
+    let down = false
+    for c in columns {
+        let .Some(seen) = c else { continue }
+        let now = missing(seen) > 0
+        if now && !down { n += 1 }
+        down = now
+    }
+    n
+}
+
+/// Un rato en el que una carga se quedó con menos réplicas de las que tenía, o en el que no se supo nada de ella.
+@derive(Copy, Eq)
+struct Spell {
+    from: i64,
+    to: i64,
+    /// Hasta dónde bajó; `.None` si no se supo nada.
+    worst: Option<Seen>,
+    /// Puede haber durado más: justo antes o justo después no se estaba leyendo la lista.
+    cut: bool = false,
+    /// Sigue ahora.
+    open: bool = false,
+    /// Las réplicas que ya le faltaban antes de bajar: acaba cuando vuelve a eso.
+    base: u32 = 0,
+}
+
+/// Una bajada que sigue a otra en menos de esto es la misma: los pods de una carga no caen todos a la vez.
+const SAME_FALL_SECS: i64 = 60
+
+/// Los baches y los ratos sin datos de una carga que acaban después de `from`, del más nuevo al más viejo. Cada bajada del
+/// trazo es un bache, también la que cae dentro de otro. Lo anterior a lo primero que se supo de ella no cuenta.
+fn History.spells(h: History, key: str, from: i64, now: i64) -> Vec<Spell> {
+    let out: Vec<Spell> = Vec.new()
+    // Los baches que no han acabado, cada uno dentro del anterior, y las réplicas que faltan en cada momento.
+    let falls: Vec<Spell> = Vec.new()
+    let short: u32 = 0
+    let known = false
+    for p in h.stretches(key, now) {
+        let .Some(seen) = p.worst else {
+            for f in falls { out.push(Spell { to: p.from, cut: true, ..f }) }
+            falls.clear()
+            if out.len() > 0 || known { out.push(Spell { open: p.to == now, ..p }) }
+            short = 0
+            known = false
+            continue
+        }
+        let gone = missing(seen)
+        while falls.len() > 0 && gone <= falls[falls.len() - 1].base {
+            let last = falls.len() - 1
+            out.push(Spell { to: p.from, ..falls[last] })
+            falls.truncate(last)
+        }
+        let n = falls.len()
+        if gone > short {
+            if n > 0 && p.from - falls[n - 1].from < SAME_FALL_SECS { falls[n - 1].worst = .Some(seen) } else { falls.push(Spell { base: short, cut: !known, ..p }) }
+        }
+        short = gone
+        known = true
+    }
+    for f in falls { out.push(Spell { to: now, open: true, ..f }) }
+    out.retain { x => x.to > from }
+    out.sort_by { (a: Spell, b: Spell) -> std.Ordering => b.from.cmp(a.from) }
+    out
+}
+
+/// Lo que se vio de una carga en cada momento, seguido y sin saltos: un trozo por cambio, y donde no se sabe nada, `.None`.
+fn History.stretches(h: History, key: str, now: i64) -> Vec<Spell> {
+    let track = track_of_letter(std.text.byte(key, 0)) ?? 0
+    let covers = h.covers[track].view_of()
+    let at_key = h.marks[track].index_of_str_opt(key)
+    let none: Vec<Mark> = Vec.new()
+    let marks: [Mark] = if at_key is .Some(i) { h.marks[track].values_view()[i].view_of() } else { none.view_of() }
+    let live = h.live_until(track, now)
+    let out: Vec<Spell> = Vec.new()
+    let end: i64 = 0
+    for c in 0..covers.len {
+        let close = if c + 1 == covers.len { std.num.max(covers[c].to, live) } else { covers[c].to }
+        let at = covers[c].since
+        add_stretch(mut out, end, at, .None)
+        let next = passed(marks, at)
+        let seen: Option<Seen> = if next > 0 { .Some(marks[next - 1].seen) } else { .None }
+        while next < marks.len && marks[next].at <= close {
+            add_stretch(mut out, at, marks[next].at, seen)
+            at = marks[next].at
+            seen = .Some(marks[next].seen)
+            next += 1
+        }
+        // Lo que se ha visto en la última lectura aún no ha durado nada, pero cuenta.
+        add_stretch(mut out, at, if c + 1 == covers.len { std.num.max(close, at + 1) } else { close }, seen)
+        end = std.num.max(close, end)
+    }
+    add_stretch(mut out, end, now, .None)
+    out
+}
+
+fn add_stretch(mut out: Vec<Spell>, from: i64, to: i64, seen: Option<Seen>) {
+    if to <= from { return }
+    let worst: Option<Seen> = if seen is .Some(.Gone) { .None } else { seen }
+    let n = out.len()
+    if n > 0 && out[n - 1].worst == worst { out[n - 1].to = to } else { out.push(Spell { from, to, worst }) }
+}
+
+/// Lo que ocupa la marca de una ejecución, con su hueco.
+const RUN_SPACE: f32 = 8.0
+
+/// Una marca de una ejecución, por su centro.
+@derive(Copy, Eq)
+struct RunMark {
+    x: f32,
+    ok: bool,
+}
+
+/// Las ejecuciones que acabaron en las columnas de `a`. Las que no caben una al lado de otra van juntas y, si alguna
+/// falló, es lo que se ve.
+fn run_marks(runs: [Run], a: TimeAxis) -> Vec<RunMark> {
+    let out: Vec<RunMark> = Vec.new()
+    let to = a.from + a.step * a.count.to_f64()
+    for run in runs {
+        let end = run.end.to_f64()
+        if end < a.from || end >= to { continue }
+        let x = ((end - a.from) / a.step).to_f32()
+        let n = out.len()
+        if n > 0 && x - out[n - 1].x < RUN_SPACE { out[n - 1].ok = out[n - 1].ok && run.ok } else { out.push(RunMark { x, ok: run.ok }) }
+    }
+    out
+}
+
+/// La última ejecución que había acabado a la hora `at`.
+fn last_run(runs: [Run], at: i64) -> Option<Run> {
+    let i = runs.len
+    while i > 0 && runs[i - 1].end > at { i -= 1 }
+    if i == 0 { .None } else { .Some(runs[i - 1]) }
+}

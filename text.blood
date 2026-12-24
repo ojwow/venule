@@ -1,0 +1,824 @@
+/// El nombre de la aplicación y todo lo que se lee en ella, en español y en inglés.
+/// Los términos de Kubernetes no se traducen.
+namespace venule
+
+/// El nombre que se ve y el de los archivos. No se escriben en ningún otro sitio del código.
+const APP_NAME: str = "Venule"
+const APP_ID: str = "venule"
+
+@derive(Copy, Eq)
+enum Lang { Es, En }
+
+/// El idioma del sistema: español o, si es cualquier otro, inglés.
+fn system_lang() -> Lang needs { std.sys.Env } {
+    lang_of(std.sys.Env.var("LC_ALL") ?? "", std.sys.Env.var("LC_MESSAGES") ?? "", std.sys.Env.var("LANG") ?? "")
+}
+
+/// Manda la primera que tenga algo.
+fn lang_of(lc_all: str, lc_messages: str, lang: str) -> Lang {
+    let found = if lc_all != "" { lc_all } else if lc_messages != "" { lc_messages } else { lang }
+    if found == "es" || found.starts_with("es_") || found.starts_with("es.") || found.starts_with("es@") { .Es } else { .En }
+}
+
+/// Lo que se puede decir. `{0}`, `{1}`… son los huecos que llena `fill`.
+@derive(Copy, Eq, std.arena.Ordinal)
+enum Text {
+    // El menú y la cabecera.
+    Latido, Observe, Logs, Workloads, Deployments, StatefulSets, DaemonSets, Pods, Jobs, CronJobs, Hpas,
+    Namespace, AllNamespaces, Find, FindHint, FindKeys, NothingNamed, KindIn, Menu, SwitchTheme, FailingCount,
+
+    // Estados.
+    Failing, RollingOut, Stable,
+
+    // Latido.
+    All, ByKind, ByNamespace, ByState, ClusterGroup, GroupBy, Period,
+    MoreStable, OneMoreStable, ShowLess, NothingWithFilter,
+    MissingOne, MissingMany, FailingNow, RollingNow, StableNow, OneDip, ManyDips, Arrhythmia, RanWell, Failed, InProgress, Paused, MemoryUse, HighMemory, Condition,
+    AtTime, AtTimeNoData, AtRunTime, RecordingSince, RecordingSinceDay, SinceDay, NotKept, ListSilent,
+
+    // Las listas.
+    Name, Status, Ready, Image, Changed, Filter, Loading, NoneInCluster, NoneInNamespace, NothingMatches, NoData, CountOf,
+    OnlyNamespace, Stale, DataToday, DataOn,
+    ThereAreMore, NothingMatchesYet, NoneInThatNamespace, ClearFilter, SeeAllNamespaces, Ascending, Descending, Yes, GoneRow, NotShownYet,
+
+    // La de pods.
+    Containers, Restarts, Node, Created, Owner, NoOwner, LastRestart, OwnerNotListed,
+
+    // La de autoescalado.
+    Target, Replicas, Metric, ReplicasNow, ReplicasWanted, ReplicasRange, RangeOf, ReplicasIn, CannotScale, AtMaximum, Scaling,
+    MetricOf, MetricUnknown, PercentOf,
+
+    // Las de Jobs y CronJobs.
+    Completions, FinishedOf, FailedPods, Started, Ended, Took, FromCronJob,
+    NeverRun,
+    LastResult, Schedule, TimeZone, ClusterZone, LastRun, LastSuccess, NextRun, UnknownRun, RunningJobs, Active,
+
+    // La de eventos.
+    EventType, Reason, Object, Times, FirstSeen, LastSeen, OldestEvent, TooManyEvents, OnlyOf, SeeAll, OfThisWorkload, Unowned, PodCount, EventGone,
+
+    // Las versiones.
+    VersionHistory, NumberOf, CurrentOne, OnePod, CameBack, CameBackAt, ComparedWith, OldestVersion, FirstVersion, SameTemplate, NoVersionYet, NoVersions,
+    ImageField, EnvField, ContainerField, InContainer, ValueChanges, HiddenValue, ComesFrom, MoreLines, MoreVersions,
+
+    // Cuándo y cuánto.
+    Now, MinutesAgo, HoursAgo, OneDayAgo, DaysAgo,
+    InAMoment, InMinutes, InHours, InOneDay, InDays,
+    Seconds, Minutes, Hours, OneDay, Days,
+
+    // Los horarios de los CronJobs.
+    EveryMinute, EveryMinutes, EveryHour, EveryHours, AtMinute, EveryDay, WorkDays, WeekDays, DayOfMonth, DaysAt, DaysAtOne,
+
+    // El mapa.
+    Back, Close, ReadyCount, ReadyOf, ChangedAgo, GapNoData, GapLoading, GapDenied, GapNone,
+    AndMore, OneMoreWaiting, MoreWaiting, OneHealthy, ManyHealthy, OneFinished, ManyFinished, AfterExit, OneMissingPod, MissingPods,
+    Ingress, Service, HeadlessService, ZeroPods, OtherPods, NotKnown, Hpa, SelectsNothing, SelectsOthers, SelectsUnsure, NoServiceSelector,
+    Deleted, NoSelector, CannotCreatePods, NoIngress, NoService, NoPods,
+    // Las pestañas del detalle.
+    Map,
+
+    // El panel de un pod.
+    LoadingEvents, NoEvents, OutOfMemory, PodGone, NotOnMap,
+    LastState, Message, Conditions, InitContainer, SidecarContainer, LastExit, Retry, Requests, Limits, FirstTime, LastExitWas,
+    Updated, Selector, DoesNotExist, ServiceType, Ports, ReadyHere, NoneReadyHere, OthersNotRead, AgoOf, InOf,
+
+    // Los baches de una carga.
+    Dips, NoDips, FromTo, AtLeast, DayAndTime,
+
+    // Los motivos de un pod.
+    WorksFine,
+    WhyCrashLoop, WhyImagePull, WhyImageName, WhyError, WhyCompleted, WhyMemory, WhyConfig, WhyRun, WhyCreating,
+    WhyNotReady, WhyTerminating, WhyPending, WhyEvicted, WhyFailed, WhyUnknown, WhyOther,
+
+    // Fallos.
+    NoKubectl, NoSetpriv, NoPrivateDir, NoContext, NoProxy, ProxyGone, Unreachable, Login, Forbidden, Missing, Unavailable, Expired, BadData,
+    NoWindow,
+
+    // Otras listas, en los avisos.
+    Nodes, NodeUsage, Services, Ingresses, Events,
+
+    // Las direcciones que se abren en el navegador.
+    // Las pantallas de operadores.
+    Operators, Installed, Helm, OwnResources, Objects,
+    Version, VersionIn, InNamespace, RevisionOf, UpdatingTo, UpdatingFromTo, InstalledWith, Provider, HelmRelease, NotSaid,
+    KubectlFailed, LabelMissing, OwnedBecause, PanelNotAll, PanelNoAddress, HiddenCause,
+    OneKindMore, KindsMore, NothingCreated, OwnsNothing, CountUnknown,
+    OpenPanel, ProjectWeb, Panel, NoPanel, PanelNoPods, PanelUnsure, NoWebInCsv, NoWebInExtension, InsideSecret, NotOpenedBecause, NotOpened, OpensInBrowser,
+    NothingInstalled, FromLabels, OnlyVersion, UnchangedOne, UnchangedMany, OthersByHand, NotInstalled, InstalledButEmpty, NoReleases, ReleasesWithoutCrds, HelmSecrets, MayBeMore, SomeInHelm,
+    Revision, OperatorUpdated, Group, Versions, Scope, Operator, Kind, OwnerUnknown, ManagedBy, Hint, ConverterHint, PathNotRead,
+    // Las columnas de un recurso propio, si su definición no les diera nombre.
+    Own1, Own2, Own3, Own4, Own5, Own6,
+
+    OnlyWebAddresses, HiddenLetters, UserInAddress, StrangeHost, AddressTooLong, NoXdgOpen, BrowserFailed,
+
+    /// Los meses, separados por espacios.
+    Months,
+    /// No se enseña: marca el final.
+    Last,
+}
+
+/// Un texto en los dos idiomas. Así no puede faltar en uno: no compila.
+fn both(key: Text) -> (str, str) {
+    match key {
+        .Latido => ("Latido", "Heartbeat"),
+        .Observe => ("Observar", "Observe"),
+        .Workloads => ("Cargas de trabajo", "Workloads"),
+        .Logs => ("Logs", "Logs"),
+        .Deployments => ("Deployments", "Deployments"),
+        .StatefulSets => ("StatefulSets", "StatefulSets"),
+        .DaemonSets => ("DaemonSets", "DaemonSets"),
+        .Pods => ("Pods", "Pods"),
+        .Jobs => ("Jobs", "Jobs"),
+        .CronJobs => ("CronJobs", "CronJobs"),
+        .Hpas => ("Autoescalado", "Autoscaling"),
+        .Namespace => ("Namespace", "Namespace"),
+        .AllNamespaces => ("todos", "all"),
+        .Find => ("Buscar o ir a…", "Search or go to…"),
+        .FindHint => ("Escribe un nombre o una sección", "Type a name or a section"),
+        .FindKeys => ("Ctrl K", "Ctrl K"),
+        .NothingNamed => ("Nada con ese nombre.", "Nothing with that name."),
+        .KindIn => ("{0} en {1}", "{0} in {1}"),
+        .Menu => ("Menú", "Menu"),
+        .SwitchTheme => ("Claro / oscuro", "Light / dark"),
+        .FailingCount => ("{0} con fallos", "{0} failing"),
+
+        .Failing => ("Con fallos", "Failing"),
+        .RollingOut => ("Desplegando", "Rolling out"),
+        .Stable => ("Estable", "Stable"),
+
+        .All => ("Todo", "All"),
+        .ByKind => ("Por tipo", "By type"),
+        .ByNamespace => ("Por namespace", "By namespace"),
+        .ByState => ("Por estado", "By status"),
+        .ClusterGroup => ("Clúster", "Cluster"),
+        .GroupBy => ("Agrupar", "Group"),
+        .Period => ("Periodo", "Period"),
+        .MoreStable => ("{0} más, todos estables", "{0} more, all stable"),
+        .OneMoreStable => ("1 más, estable", "1 more, stable"),
+        .ShowLess => ("Ver menos", "Show less"),
+        .NothingWithFilter => ("Nada con ese filtro.", "Nothing with that filter."),
+        .MissingOne => ("falta 1", "1 missing"),
+        .MissingMany => ("faltan {0}", "{0} missing"),
+        .FailingNow => ("con fallos", "failing"),
+        .RollingNow => ("desplegando", "rolling out"),
+        .StableNow => ("estable", "stable"),
+        .OneDip => ("un bache", "one dip"),
+        .ManyDips => ("{0} baches", "{0} dips"),
+        .Arrhythmia => ("arritmia", "unsteady"),
+        .RanWell => ("Bien", "Fine"),
+        .Failed => ("Falló", "Failed"),
+        .InProgress => ("En marcha", "Running"),
+        .Paused => ("Pausado", "Suspended"),
+        .MemoryUse => ("memoria", "memory"),
+        .HighMemory => ("casi llena", "almost full"),
+        .Condition => ("estado", "condition"),
+        .AtTime => ("A las {0}", "At {0}"),
+        .AtTimeNoData => ("A las {0}, sin datos", "At {0}, no data"),
+        .AtRunTime => ("a las {0}", "at {0}"),
+        .RecordingSince => ("Grabando desde las {0}", "Recording since {0}"),
+        .RecordingSinceDay => ("Grabando desde el {0}/{1}, {2}", "Recording since {0} {1}, {2}"),
+        .SinceDay => ("Desde el {0}/{1}, {2}", "Since {0} {1}, {2}"),
+        .NotKept => (
+            "El historial no se puede guardar en el disco: se perderá al cerrar {0}.",
+            "The history cannot be saved to disk: it will be lost when {0} closes.",
+        ),
+        .ListSilent => ("El clúster no contesta a esta lista.", "The cluster does not answer this list."),
+
+        .Name => ("Nombre", "Name"),
+        .Status => ("Estado", "Status"),
+        .Ready => ("Listos", "Ready"),
+        .Image => ("Imagen", "Image"),
+        .Changed => ("Cambió", "Changed"),
+        .Filter => ("Filtrar", "Filter"),
+        .Loading => ("Cargando {0}…", "Loading {0}…"),
+        .NoneInCluster => ("No hay {0} en este clúster.", "There are no {0} in this cluster."),
+        .NoneInNamespace => ("No hay {0} en este namespace.", "There are no {0} in this namespace."),
+        .NothingMatches => ("Nada coincide con el filtro.", "Nothing matches the filter."),
+        .NoData => ("Sin datos.", "No data."),
+        .CountOf => ("{0} de {1}", "{0} of {1}"),
+        .OnlyNamespace => ("Solo tienes permiso para ver el namespace {0}.", "You are only allowed to see the namespace {0}."),
+        .Stale => ("{0}, sin actualizar", "{0}, not updating"),
+        .DataToday => ("Datos de las {0}", "Data from {0}"),
+        .DataOn => ("Datos del {0}/{1} a las {2}", "Data from {0} {1} at {2}"),
+
+        .ThereAreMore => ("{0}, hay más", "{0}, there are more"),
+        .NothingMatchesYet => (
+            "Nada coincide con el filtro en los {0} leídos, y hay más.",
+            "Nothing matches the filter in the {0} read, and there are more.",
+        ),
+        .NoneInThatNamespace => ("No hay {0} en el namespace {1}.", "There are no {0} in the namespace {1}."),
+        .ClearFilter => ("Quitar el filtro", "Clear the filter"),
+        .SeeAllNamespaces => ("Ver todos los namespaces", "See all namespaces"),
+        .Ascending => ("de menor a mayor", "ascending"),
+        .Descending => ("de mayor a menor", "descending"),
+        .Yes => ("Sí", "Yes"),
+        .GoneRow => ("ya no existe", "no longer exists"),
+        .NotShownYet => ("{0}, {1} sin mostrar todavía", "{0}, {1} not shown yet"),
+
+        .Containers => ("Contenedores", "Containers"),
+        .Restarts => ("Reinicios", "Restarts"),
+        .Node => ("Nodo", "Node"),
+        .Created => ("Creado", "Created"),
+        .Owner => ("Dueño", "Owner"),
+        .NoOwner => ("ninguno", "none"),
+        .OwnerNotListed => ("{0}, que no está en la lista", "{0}, which is not in the list"),
+        .LastRestart => ("{0}, el último {1}", "{0}, the last one {1}"),
+
+        .Target => ("Objetivo", "Target"),
+        .Replicas => ("Réplicas", "Replicas"),
+        .Metric => ("Medida", "Metric"),
+        .ReplicasNow => ("Réplicas ahora", "Replicas now"),
+        .ReplicasWanted => ("Réplicas pedidas", "Replicas wanted"),
+        .ReplicasRange => ("Mínimo y máximo", "Minimum and maximum"),
+        .RangeOf => ("{0} a {1}", "{0} to {1}"),
+        .ReplicasIn => ("{0} / {1}–{2}", "{0} / {1}–{2}"),
+        .CannotScale => ("No puede escalar", "Cannot scale"),
+        .AtMaximum => ("En el máximo", "At the maximum"),
+        .Scaling => ("Escalando", "Scaling"),
+        .MetricOf => ("{0} de {1}", "{0} of {1}"),
+        .MetricUnknown => ("sin datos, busca {1}", "no data, wants {1}"),
+        .PercentOf => ("{0} %", "{0}%"),
+
+        .Completions => ("Completados", "Completions"),
+        .FinishedOf => ("{0} de {1}", "{0} of {1}"),
+        .FailedPods => ("Pods fallidos", "Failed pods"),
+        .Started => ("Empezó", "Started"),
+        .Ended => ("Acabó", "Ended"),
+        .Took => ("Duración", "Duration"),
+        .FromCronJob => ("CronJob", "CronJob"),
+        .NeverRun => ("Sin ejecutar", "Never run"),
+        .LastResult => ("Último resultado", "Last result"),
+        .Schedule => ("Horario", "Schedule"),
+        .TimeZone => ("Zona horaria", "Time zone"),
+        .ClusterZone => ("la del clúster", "the one of the cluster"),
+        .LastRun => ("Última vez", "Last run"),
+        .LastSuccess => ("Última que acabó bien", "Last success"),
+        .NextRun => ("Próxima vez", "Next run"),
+        .UnknownRun => ("no se puede saber con lo que da el clúster", "cannot be known from what the cluster gives"),
+        .RunningJobs => ("Jobs en marcha", "Running Jobs"),
+        .Active => ("Activo", "Active"),
+
+        .EventType => ("Tipo", "Type"),
+        .Reason => ("Motivo", "Reason"),
+        .Object => ("Objeto", "Object"),
+        .Times => ("Veces", "Count"),
+        .FirstSeen => ("Primero", "First"),
+        .LastSeen => ("Último", "Last"),
+        .OldestEvent => ("El más antiguo que queda es de {0}", "The oldest one left is from {0}"),
+        .TooManyEvents => ("Hay más de {0} eventos: faltan los demás", "There are more than {0} events: the rest are missing"),
+        .OnlyOf => ("Solo {0}", "Only {0}"),
+        .SeeAll => ("Ver todos", "See all"),
+        .OfThisWorkload => ("Eventos de esta carga", "Events of this workload"),
+        .Unowned => ("Pods con eventos y sin carga conocida: {0}", "Pods with events and no known workload: {0}"),
+        .PodCount => ("{0} pods", "{0} pods"),
+        .VersionHistory => ("Historial de versiones", "Version history"),
+        .NumberOf => ("v{0}", "v{0}"),
+        .CurrentOne => ("actual", "current"),
+        .OnePod => ("1 pod", "1 pod"),
+        .CameBack => ("creada {0}, y luego se volvió a ella", "created {0}, and later rolled back to"),
+        .CameBackAt => ("creada {0}, se volvió a ella {1}", "created {0}, rolled back to {1}"),
+        .ComparedWith => ("Respecto a la v{0}: las de en medio ya no están en el clúster.", "Compared with v{0}: those in between are no longer in the cluster."),
+        .OldestVersion => (
+            "Las anteriores a la v{0} ya no están en el clúster, que guarda como mucho {1} de las que no se usan.",
+            "Those before v{0} are no longer in the cluster, which keeps at most {1} of those not in use.",
+        ),
+        .FirstVersion => ("Es la más antigua que hay: no se puede comparar.", "It is the oldest one there is: nothing to compare it with."),
+        .OnlyVersion => ("Primera versión: no ha cambiado desde que se creó.", "First version: it has not changed since it was created."),
+        .UnchangedOne => ("1 carga no ha cambiado desde que se creó.", "1 workload has not changed since it was created."),
+        .UnchangedMany => ("{0} cargas no han cambiado desde que se crearon.", "{0} workloads have not changed since they were created."),
+        .FromLabels => ("Lo dicen las etiquetas de sus CRD: chart {0}", "Its CRD labels say it: chart {0}"),
+        .SameTemplate => ("Ningún cambio en la plantilla de los pods.", "No changes in the pod template."),
+        .NoVersionYet => ("El clúster aún no ha creado la versión de lo que se pide ahora.", "The cluster has not yet created the version of what is wanted now."),
+        .NoVersions => ("El clúster no guarda ninguna versión de esta carga.", "The cluster keeps no versions of this workload."),
+        .ImageField => ("imagen", "image"),
+        .EnvField => ("variable {0}", "variable {0}"),
+        .ContainerField => ("contenedor {0}", "container {0}"),
+        .InContainer => ("{0}, {1}", "{0}, {1}"),
+        .ValueChanges => ("cambia, y parece un secreto", "changes, and looks like a secret"),
+        .HiddenCause => ("causa oculta, parece un secreto", "cause hidden, looks like a secret"),
+        .HiddenValue => ("oculto, parece un secreto", "hidden, looks like a secret"),
+        .ComesFrom => ("(sale de {0})", "(from {0})"),
+        .MoreVersions => ("Y {0} más.", "And {0} more."),
+        .MoreLines => ("y {0} líneas más", "and {0} more lines"),
+        .EventGone => ("El clúster ya no lo guarda", "The cluster no longer keeps it"),
+
+        .InAMoment => ("en menos de 1 min", "in under 1 min"),
+        .InMinutes => ("en {0} min", "in {0} min"),
+        .InHours => ("en {0} h", "in {0} h"),
+        .InOneDay => ("en 1 día", "in 1 day"),
+        .InDays => ("en {0} días", "in {0} days"),
+        .Seconds => ("{0} s", "{0} s"),
+        .Minutes => ("{0} min", "{0} min"),
+        .Hours => ("{0} h", "{0} h"),
+        .OneDay => ("1 día", "1 day"),
+        .Days => ("{0} días", "{0} days"),
+        .Now => ("ahora", "now"),
+        .MinutesAgo => ("hace {0} min", "{0} min ago"),
+        .HoursAgo => ("hace {0} h", "{0} h ago"),
+        .OneDayAgo => ("hace 1 día", "1 day ago"),
+        .DaysAgo => ("hace {0} días", "{0} days ago"),
+
+        .EveryMinute => ("cada minuto", "every minute"),
+        .EveryMinutes => ("cada {0} min", "every {0} min"),
+        .EveryHour => ("cada hora", "every hour"),
+        .EveryHours => ("cada {0} h", "every {0} h"),
+        .AtMinute => ("{0}, en el minuto {1}", "{0}, at minute {1}"),
+        .EveryDay => ("cada día", "every day"),
+        .WorkDays => ("de lunes a viernes", "Monday to Friday"),
+        // Desde el domingo, como los cuenta cron.
+        .WeekDays => (
+            "los domingos,los lunes,los martes,los miércoles,los jueves,los viernes,los sábados",
+            "on Sundays,on Mondays,on Tuesdays,on Wednesdays,on Thursdays,on Fridays,on Saturdays",
+        ),
+        .DayOfMonth => ("el día {0} de cada mes", "on day {0} of each month"),
+        .DaysAt => ("{0} a las {1}", "{0} at {1}"),
+        .DaysAtOne => ("{0} a la {1}", "{0} at {1}"),
+
+        .Back => ("Volver", "Back"),
+        .Close => ("Cerrar", "Close"),
+        .ReadyCount => ("{0}/{1} listos", "{0}/{1} ready"),
+        .ReadyOf => ("{0} de {1} listos", "{0} of {1} ready"),
+        .ChangedAgo => ("cambió {0}", "changed {0}"),
+        .GapNoData => ("sin datos", "no data"),
+        .GapLoading => ("Cargando…", "Loading…"),
+        .GapDenied => ("sin permiso", "not allowed"),
+        .GapNone => ("ninguno", "none"),
+        .AndMore => ("{0} y {1} más", "{0} and {1} more"),
+        .OneMoreWaiting => ("1 arrancando", "1 starting"),
+        .MoreWaiting => ("{0} arrancando", "{0} starting"),
+        .OneHealthy => ("1 listo", "1 ready"),
+        .ManyHealthy => ("{0} listos", "{0} ready"),
+        .OneFinished => ("1 terminado", "1 finished"),
+        .ManyFinished => ("{0} terminados", "{0} finished"),
+        .AfterExit => ("tras {0}", "after {0}"),
+        .OneMissingPod => ("falta 1 por crear", "1 not created yet"),
+        .MissingPods => ("faltan {0} por crear", "{0} not created yet"),
+        .Ingress => ("Ingress", "Ingress"),
+        .Service => ("Service", "Service"),
+        .HeadlessService => ("headless", "headless"),
+        // En las cajas del mapa cabe poco: el panel lo dice entero.
+        .ZeroPods => ("0 pods", "0 pods"),
+        .OtherPods => ("otros pods", "other pods"),
+        .NotKnown => ("no se sabe", "not known"),
+        .Hpa => ("HPA", "HPA"),
+        .SelectsNothing => ("no elige ningún pod", "selects no pods"),
+        .SelectsOthers => ("elige otros pods, y ninguno de esta carga", "selects other pods, and none of this workload"),
+        .SelectsUnsure => ("no elige los de esta carga; no se sabe si elige otros", "does not select those of this workload; not known if it selects others"),
+        .NoServiceSelector => ("sin selector", "no selector"),
+        .Deleted => ("Esta carga ya no existe.", "This workload no longer exists."),
+        .NoSelector => ("Esta carga no tiene selector.", "This workload has no selector."),
+        .CannotCreatePods => ("Kubernetes no puede crear los pods: {0}", "Kubernetes cannot create the pods: {0}"),
+        .NoIngress => ("sin Ingress", "no Ingress"),
+        .NoService => ("sin Service", "no Service"),
+        .NoPods => ("sin pods", "no pods"),
+        .Map => ("Mapa", "Map"),
+
+        .LoadingEvents => ("Cargando eventos…", "Loading events…"),
+        .NoEvents => ("Sin eventos recientes.", "No recent events."),
+        .OutOfMemory => ("La última vez se quedó sin memoria.", "Last time it ran out of memory."),
+        .PodGone => ("Este pod ya no existe.", "This pod no longer exists."),
+        .NotOnMap => ("Ya no está en el mapa.", "No longer on the map."),
+        .LastState => ("Último estado", "Last state"),
+        .Message => ("Mensaje", "Message"),
+        .Conditions => ("Condiciones", "Conditions"),
+        .InitContainer => ("{0} (de arranque)", "{0} (init)"),
+        .SidecarContainer => ("{0} (sidecar)", "{0} (sidecar)"),
+        .LastExit => ("Último cierre", "Last exit"),
+        .Retry => ("Reintento", "Retry"),
+        .Requests => ("Requests", "Requests"),
+        .Limits => ("Limits", "Limits"),
+        .FirstTime => ("El primero, {0}", "The first, {0}"),
+        .Updated => ("Actualizados", "Updated"),
+        .Selector => ("Selector", "Selector"),
+        .DoesNotExist => ("{0}, no existe", "{0}, does not exist"),
+        .ServiceType => ("Tipo", "Type"),
+        .Ports => ("Puertos", "Ports"),
+        .ReadyHere => ("De esta carga", "Of this workload"),
+        .NoneReadyHere => ("Elige 0 pods listos de esta carga.", "Selects 0 ready pods of this workload."),
+        .OthersNotRead => ("Si elige pods de otras cargas, no se leen aquí.", "If it selects pods of other workloads, they are not read here."),
+        .LastExitWas => ("último cierre: {0}", "last exit: {0}"),
+        .AgoOf => ("hace {0}", "{0} ago"),
+        .InOf => ("en {0}", "in {0}"),
+
+        .Dips => ("Baches", "Dips"),
+        .NoDips => ("Ninguno en los últimos {0}.", "None in the last {0}."),
+        .FromTo => ("{0} a {1}", "{0} to {1}"),
+        .AtLeast => ("al menos {0}", "at least {0}"),
+        .DayAndTime => ("{0}/{1} {2}", "{0} {1} {2}"),
+        .WorksFine => ("Running: funciona bien.", "Running: it works fine."),
+        .WhyCrashLoop => ("se cierra una y otra vez y Kubernetes lo reintenta", "it keeps exiting and Kubernetes retries it"),
+        .WhyImagePull => ("no se puede descargar la imagen", "the image cannot be pulled"),
+        .WhyImageName => ("el nombre de la imagen no es válido", "the image name is not valid"),
+        .WhyError => ("se ha cerrado con un error", "it exited with an error"),
+        .WhyCompleted => ("ha terminado y Kubernetes espera que siga en marcha", "it finished and Kubernetes expects it to keep running"),
+        .WhyMemory => ("se ha quedado sin memoria", "it ran out of memory"),
+        .WhyConfig => ("falta una configuración o un secreto", "a configuration or a secret is missing"),
+        .WhyRun => ("no se puede arrancar el contenedor", "the container cannot be started"),
+        .WhyCreating => ("arrancando", "starting"),
+        .WhyNotReady => (
+            "arrancado, pero no supera la comprobación de disponibilidad",
+            "started, but it does not pass its readiness check",
+        ),
+        .WhyTerminating => ("cerrándose", "terminating"),
+        .WhyPending => ("esperando un nodo donde arrancar", "waiting for a node to start on"),
+        .WhyEvicted => ("Kubernetes lo ha expulsado del nodo", "Kubernetes evicted it from the node"),
+        .WhyFailed => ("ha fallado", "it failed"),
+        .WhyUnknown => ("se ha perdido el contacto con el nodo", "contact with the node was lost"),
+        .WhyOther => ("Kubernetes no ha podido ponerlo en marcha", "Kubernetes could not start it"),
+
+        .NoKubectl => (
+            "No encuentro kubectl. Instálalo y vuelve a abrir {0}.",
+            "kubectl was not found. Install it and open {0} again.",
+        ),
+        .NoSetpriv => ("Falta setpriv (paquete util-linux).", "setpriv is missing (package util-linux)."),
+        .NoPrivateDir => (
+            "No puedo crear una carpeta privada para la conexión.",
+            "A private folder for the connection could not be created.",
+        ),
+        .NoContext => ("kubectl no tiene ningún clúster activo.", "kubectl has no active cluster."),
+        .NoProxy => ("kubectl no ha podido abrir la conexión.", "kubectl could not open the connection."),
+        .ProxyGone => (
+            "Se ha cortado la conexión con kubectl. Cierra {0} y vuelve a abrirlo.",
+            "The connection with kubectl was cut. Close {0} and open it again.",
+        ),
+        .Unreachable => ("El clúster no responde.", "The cluster does not respond."),
+        .Login => (
+            "Tu sesión del clúster ha caducado. Vuelve a iniciarla en la terminal.",
+            "Your cluster session has expired. Log in again from the terminal.",
+        ),
+        .Forbidden => ("No tienes permiso para ver {0}.", "You are not allowed to see {0}."),
+        .Missing => ("El clúster no ofrece {0}.", "The cluster does not offer {0}."),
+        .Unavailable => ("El uso de los nodos no está disponible ahora.", "Node usage is not available now."),
+        .Expired => (
+            "La lista ha cambiado mientras se leía. Vuelve a cargarla.",
+            "The list changed while it was being read. Load it again.",
+        ),
+        .BadData => ("El clúster ha respondido algo que no entiendo.", "The cluster sent an answer that cannot be read."),
+        .NoWindow => (
+            "{0} no ha podido abrir la ventana. ¿Hay pantalla y un controlador de Vulkan?",
+            "{0} could not open its window. Is there a screen and a Vulkan driver?",
+        ),
+
+        .Nodes => ("Nodos", "Nodes"),
+        .NodeUsage => ("el uso de los nodos", "node usage"),
+        .Services => ("Services", "Services"),
+        .Ingresses => ("Ingress", "Ingress"),
+        .Events => ("Eventos", "Events"),
+
+        .Operators => ("Operadores", "Operators"),
+        .Installed => ("Instalados", "Installed"),
+        .Helm => ("Helm", "Helm"),
+        .OwnResources => ("Recursos propios", "Custom resources"),
+        .Objects => ("Objetos", "Objects"),
+        .Version => ("Versión", "Version"),
+        .VersionIn => ("{0}, en {1}", "{0}, in {1}"),
+        .InNamespace => ("en {0}", "in {0}"),
+        .RevisionOf => ("revisión {0}", "revision {0}"),
+        .UpdatingTo => ("Actualizando a {0}", "Updating to {0}"),
+        .UpdatingFromTo => ("{0}, actualizando a {1}", "{0}, updating to {1}"),
+        .InstalledWith => ("Instalado con", "Installed with"),
+        .Provider => ("Proveedor", "Provider"),
+        .HelmRelease => ("Helm ({0}, revisión {1})", "Helm ({0}, revision {1})"),
+        .NotSaid => ("no lo dice", "it does not say"),
+        .KubectlFailed => ("kubectl ha fallado.", "kubectl failed."),
+        .LabelMissing => ("No se sabe: sus etiquetas no lo dicen.", "Not known: its labels do not say it."),
+        .OwnedBecause => (
+            "Lleva a los pods de {0}. Es suyo porque lo ha creado para {1}, un recurso de este operador.",
+            "It leads to the pods of {0}. It is its own because it was created for {1}, a resource of this operator.",
+        ),
+        .PanelNoAddress => ("El {0} lleva a sus pods, pero no dice con qué dirección.", "The {0} leads to its pods, but does not say at which address."),
+        .PanelNotAll => (
+            "No se sabe si tiene: hay pods suyos en {0} namespaces y solo se ha mirado en {1}.",
+            "Whether it has one is not known: its pods are in {0} namespaces and only {1} were checked.",
+        ),
+        .OneKindMore => ("{0} y 1 tipo más", "{0} and 1 more kind"),
+        .KindsMore => ("{0} y {1} tipos más", "{0} and {1} more kinds"),
+        .NothingCreated => ("Ningún recurso suyo creado", "None of its resources created"),
+        .OwnsNothing => ("No declara recursos propios", "It declares no custom resources"),
+        .CountUnknown => ("No se sabe cuántos recursos suyos hay", "How many of its resources there are is not known"),
+        .OpenPanel => ("Abrir panel", "Open panel"),
+        .ProjectWeb => ("Web del proyecto", "Project website"),
+        .Panel => ("Panel", "Panel"),
+        .NoPanel => (
+            "No hay. Se ha mirado en los Ingress y las Routes de {0}, y ninguno lleva a un Service de sus propios pods.",
+            "None. The Ingresses and Routes in {0} were checked, and none leads to a Service of its own pods.",
+        ),
+        .PanelNoPods => (
+            "No se sabe si tiene: no hay forma de saber cuáles de los pods de {0} son suyos.",
+            "Whether it has one is not known: there is no way to tell which pods in {0} are its own.",
+        ),
+        .PanelUnsure => ("No se sabe si tiene. {0}", "Whether it has one is not known. {0}"),
+        .NoWebInCsv => ("No hay. Su ClusterServiceVersion no da ninguna en spec.links.", "None. Its ClusterServiceVersion gives none in spec.links."),
+        .NoWebInExtension => ("No se sabe. Un ClusterExtension no la dice.", "Not known. A ClusterExtension does not say it."),
+        .InsideSecret => (
+            "No se sabe. Helm lo guarda dentro de un Secret, y {0} no lo abre.",
+            "Not known. Helm keeps it inside a Secret, which {0} does not open.",
+        ),
+        .NotOpenedBecause => ("{0} no se abre: {1}", "{0} is not opened: {1}"),
+        .NotOpened => ("No se abre", "Not opened"),
+        .OpensInBrowser => ("Se abre en el navegador:", "Opens in the browser:"),
+        .NothingInstalled => ("No se ha encontrado ningún operador. Esto es lo que se ha mirado:", "No operator was found. This is what was checked:"),
+        .OthersByHand => (
+            "Uno instalado de otra forma no se reconoce, pero sus recursos salen en Recursos propios.",
+            "One installed in another way is not recognised, but its resources are in Custom resources.",
+        ),
+        .NotInstalled => ("No está instalado en este clúster.", "It is not installed in this cluster."),
+        .InstalledButEmpty => ("Está instalado, pero no hay ningún {0}.", "It is installed, but there is no {0}."),
+        .NoReleases => ("No hay nada instalado con Helm.", "Nothing is installed with Helm."),
+        .ReleasesWithoutCrds => (
+            "Instalados con Helm: {0}. Ningún recurso propio lleva su marca. Helm no la pone siempre, así que alguno puede ser un operador.",
+            "Installed with Helm: {0}. No custom resource has their mark. Helm does not always add it, so some may be operators.",
+        ),
+        .HelmSecrets => ("los Secrets en los que Helm guarda sus versiones", "the Secrets where Helm keeps its releases"),
+        .MayBeMore => ("Puede haber más operadores.", "There may be more operators."),
+        .SomeInHelm => ("Otros instalados con Helm, que pueden ser operadores o no: {0}.", "Also installed with Helm, operators or not: {0}."),
+        .Revision => ("Revisión", "Revision"),
+        .OperatorUpdated => ("Actualizado", "Updated"),
+        .Group => ("Grupo", "Group"),
+        .Versions => ("Versiones", "Versions"),
+        .Scope => ("Alcance", "Scope"),
+        .Operator => ("Operador", "Operator"),
+        .Kind => ("Tipo", "Kind"),
+        .OwnerUnknown => (
+            "No se sabe. No está en la lista de ningún ClusterServiceVersion ni lleva marcas de Helm o de OLM v1.",
+            "Not known. It is not in the list of any ClusterServiceVersion and has no marks of Helm or OLM v1.",
+        ),
+        .ManagedBy => ("Gestionado por", "Managed by"),
+        .Hint => ("Indicio", "Hint"),
+        .ConverterHint => (
+            "El Service {0} convierte sus versiones. Falta una marca que diga quién lo instaló.",
+            "The Service {0} converts its versions. A mark saying who installed it is missing.",
+        ),
+        .PathNotRead => ("no se sabe leer: {0}", "it cannot be read: {0}"),
+        .Own1 => ("Columna 1", "Column 1"),
+        .Own2 => ("Columna 2", "Column 2"),
+        .Own3 => ("Columna 3", "Column 3"),
+        .Own4 => ("Columna 4", "Column 4"),
+        .Own5 => ("Columna 5", "Column 5"),
+        .Own6 => ("Columna 6", "Column 6"),
+
+        .OnlyWebAddresses => ("solo se abren direcciones http y https", "only http and https addresses are opened"),
+        .HiddenLetters => ("lleva espacios, letras invisibles o de control", "it has spaces, invisible or control characters"),
+        .UserInAddress => ("lleva un usuario delante del sitio", "it has a user before the site"),
+        .StrangeHost => ("el sitio o el puerto no se entienden", "its site or its port cannot be read"),
+        .AddressTooLong => ("es demasiado larga para enseñarla entera", "it is too long to be shown whole"),
+        .NoXdgOpen => (
+            "No se puede abrir el navegador: falta xdg-open (paquete xdg-utils).",
+            "The browser cannot be opened: xdg-open is missing (package xdg-utils).",
+        ),
+        .BrowserFailed => ("El navegador no se ha podido abrir.", "The browser could not be opened."),
+
+        .Months => ("01 02 03 04 05 06 07 08 09 10 11 12", "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"),
+        .Last => ("-", "-"),
+    }
+}
+
+fn tr(lang: Lang, key: Text) -> str {
+    let (es, en) = both(key)
+    match lang {
+        .Es => es,
+        .En => en,
+    }
+}
+
+/// Pone cada parte en su hueco: `{0}` es la primera.
+fn fill(text: str, parts: [str]) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 2 < text.len {
+        let n = std.text.byte(text, i + 1)
+        if std.text.byte(text, i) == '{' && std.text.byte(text, i + 2) == '}' && n >= '0' && n - '0' < parts.len.to_u8() {
+            out.push(text[from..i])
+            out.push(parts[(n - '0').to_u64()])
+            from = i + 3
+            i = from
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[from..text.len])
+    out
+}
+
+// Lo que se dice con datos dentro.
+
+/// Antigüedad en unidades enteras, redondeando hacia abajo. Un instante futuro
+/// (relojes desajustados) cuenta como ahora.
+fn ago(lang: Lang, changed_at: i64, now: i64) -> str {
+    let secs = now - changed_at
+    if secs < 60 { return tr(lang, .Now) }
+    if secs < 3600 { return fill(tr(lang, .MinutesAgo), ["${secs / 60}"]) }
+    if secs < 86400 { return fill(tr(lang, .HoursAgo), ["${secs / 3600}"]) }
+    let days = secs / 86400
+    if days == 1 { tr(lang, .OneDayAgo) } else { fill(tr(lang, .DaysAgo), ["$days"]) }
+}
+
+/// Como `ago`, pero también dice los segundos.
+fn ago_exact(lang: Lang, at: i64, now: i64) -> str {
+    let secs = now - at
+    if secs > 0 && secs < 60 { fill(tr(lang, .AgoOf), [duration(lang, secs)]) } else { ago(lang, at, now) }
+}
+
+/// Cuánto falta, con las dos unidades más grandes.
+fn until_exact(lang: Lang, at: i64, now: i64) -> str { if at <= now { tr(lang, .Now) } else { fill(tr(lang, .InOf), [duration(lang, at - now)]) } }
+
+/// Cuánto falta, en unidades enteras.
+fn until(lang: Lang, at: i64, now: i64) -> str {
+    let secs = at - now
+    if secs <= 0 { return tr(lang, .Now) }
+    if secs < 60 { return tr(lang, .InAMoment) }
+    if secs < 3600 { return fill(tr(lang, .InMinutes), ["${secs / 60}"]) }
+    if secs < 86400 { return fill(tr(lang, .InHours), ["${secs / 3600}"]) }
+    let days = secs / 86400
+    if days == 1 { tr(lang, .InOneDay) } else { fill(tr(lang, .InDays), ["$days"]) }
+}
+
+/// Lo que ha durado algo, con las dos unidades más grandes: `4 min 12 s`.
+fn duration(lang: Lang, secs: i64) -> str {
+    let days = secs / 86400
+    let parts: [(i64, str); 4] = [
+        (days, if days == 1 { tr(lang, .OneDay) } else { fill(tr(lang, .Days), ["$days"]) }),
+        (secs / 3600 % 24, fill(tr(lang, .Hours), ["${secs / 3600 % 24}"])),
+        (secs / 60 % 60, fill(tr(lang, .Minutes), ["${secs / 60 % 60}"])),
+        (secs % 60, fill(tr(lang, .Seconds), ["${secs % 60}"])),
+    ]
+    for i in 0..3u64 {
+        if parts[i].0 == 0 { continue }
+        return if parts[i + 1].0 == 0 { parts[i].1.clone() } else { "${parts[i].1} ${parts[i + 1].1}" }
+    }
+    parts[3].1.clone()
+}
+
+/// De cuándo son los datos leídos en `at`; con el día, si no es el de `now`. Los dos, en segundos
+/// Unix, y la hora local va `offset` segundos por delante de UTC.
+fn data_age(lang: Lang, at: i64, now: i64, offset: i64) -> str {
+    let t = std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, offset)
+    let clock = "${two_digits(t.time.hour.to_u64())}:${two_digits(t.time.minute.to_u64())}"
+    if (at + offset) / 86_400 == (now + offset) / 86_400 { return fill(tr(lang, .DataToday), [clock]) }
+    let month = std.text.split(tr(lang, .Months), " ")[t.date.month.to_u64() - 1].clone()
+    fill(tr(lang, .DataOn), [two_digits(t.date.day.to_u64()), month, clock])
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Por qué no se ha podido leer algo.
+fn message(lang: Lang, e: KubeError) -> str {
+    match e {
+        .NoKubectl => fill(tr(lang, .NoKubectl), [APP_NAME]),
+        .NoSetpriv => tr(lang, .NoSetpriv),
+        .NoPrivateDir => tr(lang, .NoPrivateDir),
+        .NoContext => tr(lang, .NoContext),
+        .NoProxy { detail } => "${tr(lang, .NoProxy)} $detail".trim(),
+        .ProxyGone => fill(tr(lang, .ProxyGone), [APP_NAME]),
+        .Unreachable => tr(lang, .Unreachable),
+        .Login => tr(lang, .Login),
+        .Forbidden { list } => fill(tr(lang, .Forbidden), [list_name(lang, list)]),
+        .Missing { list } => fill(tr(lang, .Missing), [list_name(lang, list)]),
+        // De momento solo le pasa a metrics-server.
+        .Unavailable { .. } => tr(lang, .Unavailable),
+        .Kubectl { detail } => "${tr(lang, .KubectlFailed)} $detail".trim(),
+        .Expired => tr(lang, .Expired),
+        .BadData => tr(lang, .BadData),
+    }
+}
+
+fn list_name(lang: Lang, list: ListKind) -> str {
+    tr(lang, match list {
+        .Deployments => Text.Deployments,
+        .StatefulSets => .StatefulSets,
+        .DaemonSets => .DaemonSets,
+        .Jobs => .Jobs,
+        .CronJobs => .CronJobs,
+        .Hpas => .Hpas,
+        .Nodes => .Nodes,
+        .NodeUsage => .NodeUsage,
+        .Pods => .Pods,
+        .Services => .Services,
+        .Ingresses => .Ingresses,
+        .Events => .Events,
+        .Versions => .VersionHistory,
+        .ReplicaSets => return "ReplicaSets",
+        .Revisions => return "ControllerRevisions",
+        .Operators => .Operators,
+        .Releases => .HelmSecrets,
+        .Crds => .OwnResources,
+        .Objects => .Objects,
+    })
+}
+
+/// El nombre de un tipo de carga, que no se traduce.
+fn kind_word(kind: Kind) -> str {
+    match kind {
+        .Deployment => "Deployment",
+        .StatefulSet => "StatefulSet",
+        .DaemonSet => "DaemonSet",
+    }
+}
+
+fn health_word(lang: Lang, h: Health) -> str {
+    tr(lang, match h {
+        .Broken => Text.Failing,
+        .Rolling => .RollingOut,
+        .Healthy => .Stable,
+    })
+}
+
+fn tab_text(lang: Lang, tab: Tab) -> str {
+    tr(lang, match tab {
+        .Map => Text.Map,
+        .Latido => .Latido,
+        .Versions => .Versions,
+        .Logs => .Logs,
+    })
+}
+
+fn ready_text(lang: Lang, d: Workload) -> str { fill(tr(lang, .ReadyCount), ["${d.ready}", "${d.desired}"]) }
+
+/// Un motivo de Kubernetes con su explicación.
+fn pod_reason(lang: Lang, reason: str) -> str {
+    let why = match reason {
+        "" => return tr(lang, .WorksFine),
+        "CrashLoopBackOff" => Text.WhyCrashLoop,
+        "ImagePullBackOff" | "ErrImagePull" => Text.WhyImagePull,
+        "InvalidImageName" => Text.WhyImageName,
+        "Error" => Text.WhyError,
+        "Completed" => Text.WhyCompleted,
+        "OOMKilled" => Text.WhyMemory,
+        "CreateContainerConfigError" => Text.WhyConfig,
+        "CreateContainerError" | "RunContainerError" => Text.WhyRun,
+        "ContainerCreating" | "PodInitializing" => Text.WhyCreating,
+        "NotReady" => Text.WhyNotReady,
+        "Terminating" => Text.WhyTerminating,
+        "Pending" => Text.WhyPending,
+        "Evicted" => Text.WhyEvicted,
+        "Failed" => Text.WhyFailed,
+        "Unknown" => Text.WhyUnknown,
+        _ => Text.WhyOther,
+    }
+    "${clean(reason)}: ${tr(lang, why)}."
+}
+
+/// El título de una caja del mapa, tal como lo ha escrito el clúster o contado.
+fn node_title(lang: Lang, n: Node) -> str {
+    let one = n.more == 1
+    let key: Text = match n.kind {
+        .Hpa => return tr(lang, .Hpa),
+        .Ingress => {
+            if n.more == 0 { return clean(n.title) }
+            return fill(tr(lang, .AndMore), [clean(n.title), "${n.more}"])
+        },
+        .Service | .Workload | .Pod => return clean(n.title),
+        .PodGroup => match n.class {
+            .Ready => if one { .OneHealthy } else { .ManyHealthy },
+            .Finished => if one { .OneFinished } else { .ManyFinished },
+            _ => if one { .OneMoreWaiting } else { .MoreWaiting },
+        },
+        .Missing => if one { Text.OneMissingPod } else { Text.MissingPods },
+    }
+    fill(tr(lang, key), ["${n.more}"])
+}
+
+/// Lo que dice debajo del título.
+fn node_detail(lang: Lang, d: Workload, g: Graph, n: Node) -> str {
+    match n.kind {
+        .Ingress => {
+            if n.detail == "" { return tr(lang, .Ingress) }
+            if n.more_paths == 0 { return clean(n.detail) }
+            fill(tr(lang, .AndMore), [clean(n.detail), "${n.more_paths}"])
+        },
+        .Service => match n.reach {
+            .Own => tr(lang, if g.services[n.at].headless { .HeadlessService } else { .Service }),
+            .Nothing => tr(lang, .ZeroPods),
+            .Others => tr(lang, .OtherPods),
+            .Unsure => tr(lang, .NotKnown),
+            .Blind => tr(lang, .NoServiceSelector),
+        },
+        .Hpa => replicas_text(lang, g.hpas[n.at]),
+        .Workload => ready_text(lang, d),
+        .Pod => {
+            // Ya no está cerrado, pero lo que importa es que lo ha estado.
+            if n.crash != "" { return fill(tr(lang, .AfterExit), [clean(n.crash)]) }
+            if n.detail != "" { return clean(n.detail) }
+            // Los de un DaemonSet se titulan con su nodo.
+            clean(if d.kind == .DaemonSet { last_part(n.title) } else { g.pods[n.at].row.node })
+        },
+        .PodGroup | .Missing => "",
+    }
+}
+
+/// Lo que va detrás del último guion.
+fn last_part(name: str) -> str {
+    let i = name.len
+    while i > 0 && std.text.byte(name, i - 1) != '-' { i -= 1 }
+    name[i..name.len].clone()
+}
+
+/// Lo que hay que saber de un mapa que no está entero.
+fn warning_text(lang: Lang, w: Warning) -> str {
+    match w {
+        .NoSelector => tr(lang, .NoSelector),
+        // Estos ya dicen de qué lista son.
+        .Unread { error, .. } if error is .Forbidden { .. } | .Missing { .. } => message(lang, error),
+        .Unread { list, error, .. } => "${list_name(lang, list)}: ${if error is .Unreachable { tr(lang, .ListSilent) } else { message(lang, error) }}",
+    }
+}

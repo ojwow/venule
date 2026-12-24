@@ -1,0 +1,289 @@
+/// Tests de lo que enseña cada lista y de lo que pasa al abrir una fila.
+namespace venule
+
+/// Una lista recién llegada, en su pantalla.
+fn listed_in(route: Route, move rows: Rows) -> State {
+    let s = on_screen(State.new(), route.clone())
+    apply_reply(mut s, Reply.Listed { rows, at: AT, only: "" })
+    s
+}
+
+fn wide(move s: State) -> Screen { screen(move s, 1800.0, 900.0) }
+
+fn sample_pods() -> Vec<PodRow> {
+    let own = PodRow { r#namespace: "tienda", name: "", healthy: true, reason: "", node: "nodo-2", created_at: AT - 7200, ready: 1, containers: 1, image: "web:8.0.0" }
+    [
+        PodRow { name: "web-abc-1", owner_kind: "Deployment", owner: "web", ..own.clone() },
+        PodRow {
+            name: "pagos-api-abc-1", owner_kind: "Deployment", owner: "pagos-api", healthy: false, reason: "CrashLoopBackOff", ready: 1, containers: 2,
+            restarts: 58, restarted_at: .Some(AT - 240), node: "nodo-5", ..own.clone()
+        },
+        PodRow { name: "redis-0", r#namespace: "datos", owner_kind: "StatefulSet", owner: "redis", healthy: false, reason: "CrashLoopBackOff", out_of_memory: true, ready: 0, ..own.clone() },
+        PodRow { name: "nuevo", healthy: false, reason: "ContainerCreating", ready: 0, node: "", ..own.clone() },
+        PodRow { name: "copia-1", owner_kind: "Job", owner: "copia", finished: true, ready: 0, ..own.clone() },
+        PodRow { name: "suelto", ..own },
+    ]
+}
+
+/// Los pods en pantalla, con las cargas de `cluster` conocidas.
+fn with_pod_rows() -> State {
+    let s = on_screen(cluster(), .Pods)
+    apply_reply(mut s, Reply.Listed { rows: Rows.Pods { items: sample_pods(), more: false }, at: AT, only: "" })
+    s
+}
+
+test "pods say their real reason, what is ready, their restarts and when the last one was" {
+    let text = wide(with_pod_rows()).texts()
+    assert text.contains("Nombre\nNamespace\nEstado\nContenedores\nReinicios\nNodo\nCreado")
+    assert text.contains("redis-0\ndatos\n✗\nOOMKilled\n0/1\n0\nnodo-2\nhace 2 h")
+    assert text.contains("pagos-api-abc-1\ntienda\n✗\nCrashLoopBackOff\n1/2\n58\nhace 4 min\nnodo-5\nhace 2 h")
+    assert text.contains("nuevo\ntienda\n↻\nContainerCreating\n0/1\n0\n-\nhace 2 h")
+    assert text.contains("copia-1\ntienda\n✓\nCompleted")
+    assert text.contains("web-abc-1\ntienda\n✓\nRunning\n1/1")
+}
+
+test "the count says when there are more pods, and the filter too" {
+    let s = on_screen(State.new(), .Pods)
+    apply_reply(mut s, Reply.Listed { rows: Rows.Pods { items: sample_pods(), more: true }, at: AT, only: "" })
+    assert wide(s.clone()).texts().contains("Pods\n6, hay más")
+    set_filter(mut s, "suelto")
+    assert wide(s.clone()).texts().contains("Pods\n1 de 6, hay más")
+    set_filter(mut s, "zzz")
+    assert wide(s.clone()).texts().contains("Nada coincide con el filtro en los 6 leídos, y hay más.")
+    apply_reply(mut s, Reply.Listed { rows: Rows.Pods { items: sample_pods(), more: false }, at: AT, only: "" })
+    assert wide(move s).texts().contains("Nada coincide con el filtro.")
+}
+
+test "opening a pod goes to its workload, and back is the list of pods as it was" {
+    let x = wide(with_pod_rows())
+    x.input(.Activate { id: title_id(.Restarts) })
+    x.input(.Focus { id: row_id("datos/redis-0") })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == Route.Detail { kind: .StatefulSet, r#namespace: "datos", name: "redis", tab: .Map }
+    assert x.w.eph.focus == page_id(x.log.s.route)
+    // Primero se cierra el panel del pod, que se abre solo.
+    x.input(.Key { key: .Escape })
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Pods && x.log.s.table.sort == .Some(Sort { column: .Restarts, down: true })
+    assert x.w.eph.focus == row_id("datos/redis-0")
+    // Con el buscador también se vuelve a donde se estaba, y sin ningún panel abierto.
+    x.open_finder()
+    x.input(.Commit { text: "redis" })
+    x.input(.Key { key: .Enter })
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Pods
+}
+
+test "a pod with no known workload shows what is known of it in place" {
+    let x = wide(with_pod_rows())
+    for name in ["suelto", "copia-1", "web-abc-1"] {
+        x.input(.Activate { id: row_id("tienda/$name") })
+        assert x.log.s.route == .Pods && x.log.s.table.unfolded == "tienda/$name"
+    }
+    // `web` no está entre los Deployments que se conocen.
+    assert x.texts().contains("Dueño\nDeployment web")
+    x.input(.Activate { id: row_id("tienda/suelto") })
+    assert x.texts().contains("Contenedores\n1 de 1 listos\nImagen\nweb:8.0.0\nReinicios\n0\nNodo\nnodo-2\nCreado\nhace ")
+    assert x.texts().contains("Dueño\nninguno")
+    // Con otro clic se recoge.
+    x.input(.Activate { id: row_id("tienda/suelto") })
+    assert x.log.s.table.unfolded == "" && !x.texts().contains("Dueño")
+}
+
+fn job(name: str, state: JobState) -> JobRow {
+    JobRow {
+        r#namespace: "datos", name: name.clone(), cron: "", state, health: job_health(state), succeeded: 0, completions: 1, failed: 0, reason: "",
+        started_at: .Some(AT - 3600), ended_at: .None, image: "copia:2.0",
+    }
+}
+
+test "jobs: what they did, how long they took and whose they are" {
+    let items: Vec<JobRow> = [
+        JobRow { succeeded: 1, ended_at: .Some(AT - 3600 + 252), cron: "copia", ..job("copia-1", .Complete) },
+        JobRow { failed: 3, reason: "BackoffLimitExceeded", ended_at: .Some(AT - 60), ..job("mala", .Failed) },
+        JobRow { failed: 1, ended_at: .Some(AT - 60), ..job("peor", .Failed) },
+        JobRow { completions: 5, succeeded: 2, ..job("larga", .Running) },
+        JobRow { started_at: .None, ..job("parada", .Suspended) },
+    ]
+    let x = wide(listed_in(.Jobs, Rows.Jobs { items }))
+    let text = x.texts()
+    assert text.contains("Nombre\nNamespace\nEstado\nCompletados\nDuración\nAcabó\nCronJob")
+    assert text.contains("mala\ndatos\n✗\nFailed, 3 pods\n0/1\n59 min\nhace 1 min\n-")
+    assert text.contains("peor\ndatos\n✗\nFailed, 1 pod")
+    assert text.contains("larga\ndatos\n↻\nRunning\n2/5\n1 h\n-\n-")
+    assert text.contains("copia-1\ndatos\n✓\nComplete\n1/1\n4 min 12 s\nhace 55 min\ncopia")
+    assert text.contains("parada\ndatos\n✓\nSuspended\n0/1\n-\n-\n-")
+    x.input(.Activate { id: row_id("datos/mala") })
+    assert x.texts().contains("Failed, 3 pods: BackoffLimitExceeded")
+}
+
+fn cronjob(name: str, schedule: str) -> CronRow {
+    CronRow {
+        r#namespace: "tienda", name: name.clone(), schedule: schedule.clone(), time_zone: "", suspended: false, active: 0,
+        last_at: .Some(AT - 600), last_ok_at: .Some(AT - 590), next_at: .Some(AT + 3000), health: .Healthy,
+    }
+}
+
+test "cronjobs: the schedule in words and as written, the last result and the next run" {
+    let items: Vec<CronRow> = [
+        cronjob("facturas", "0 * * * *"),
+        CronRow { health: .Broken, next_at: .None, ..cronjob("rara", "*/7 1,2 * * *") },
+        CronRow { suspended: true, next_at: .None, ..cronjob("cierre", "0 0 * * *") },
+        CronRow { last_at: .None, last_ok_at: .None, ..cronjob("nueva", "0 3 * * *") },
+    ]
+    let x = wide(listed_in(.CronJobs, Rows.CronJobs { items }))
+    let text = x.texts()
+    assert text.contains("Nombre\nNamespace\nÚltimo resultado\nHorario\nÚltima vez\nPróxima vez\nActivo")
+    assert text.contains("facturas\ntienda\n✓\nComplete\ncada hora\n0 * * * *\nhace 10 min\nen 50 min\nSí")
+    assert text.contains("rara\ntienda\n✗\nFailed\n*/7 1,2 * * *\nhace 10 min\n-\nSí")
+    assert text.contains("cierre\ntienda\n✓\nComplete\ncada día a las 00:00\n0 0 * * *\nhace 10 min\n-\nSuspended")
+    assert text.contains("nueva\ntienda\nSin ejecutar\ncada día a las 03:00")
+    x.input(.Activate { id: row_id("tienda/rara") })
+    assert x.texts().contains("Zona horaria\nla del clúster")
+    assert x.texts().contains("no se puede saber con lo que da el clúster")
+}
+
+fn hpa(name: str, current: u32, desired: u32) -> HpaRow {
+    HpaRow {
+        r#namespace: "tienda", name: name.clone(), target_kind: "Deployment", target: name.clone(), min: 3, max: 8, current, desired,
+        metrics: [HpaMetric { name: "cpu", now: .Percent(41), goal: .Percent(60) }], failure: "", health: .Healthy,
+    }
+}
+
+test "autoscaling: its target, replicas against their limits, and the metric against its goal" {
+    let items: Vec<HpaRow> = [
+        hpa("web", 4, 4), hpa("tope", 8, 8), hpa("sube", 4, 6),
+        HpaRow { failure: "no hay métricas", health: .Broken, metrics: [HpaMetric { name: "cpu", now: .Unknown, goal: .Percent(60) }], ..hpa("ciego", 3, 3) },
+        HpaRow { min: 2, max: 2, metrics: [HpaMetric { name: "memory", now: .Quantity("412Mi"), goal: .Quantity("512Mi") }, HpaMetric { name: "cpu", now: .Percent(1), goal: .Percent(2) }], ..hpa("fijo", 2, 2) },
+    ]
+    let x = wide(listed_in(.Hpas, Rows.Hpas { items }))
+    let text = x.texts()
+    assert text.contains("Nombre\nNamespace\nEstado\nObjetivo\nRéplicas\nMedida")
+    assert text.contains("web\ntienda\n✓\nEstable\nDeployment web\n4 / 3–8\nCPU 41 % de 60 %")
+    assert text.contains("ciego\ntienda\n✗\nNo puede escalar\nDeployment ciego\n3 / 3–8\nCPU sin datos, busca 60 %")
+    assert text.contains("tope\ntienda\nEn el máximo\nDeployment tope\n8 / 3–8")
+    assert text.contains("sube\ntienda\n↻\nEscalando")
+    assert text.contains("fijo\ntienda\n✓\nEstable\nDeployment fijo\n2 / 2–2\nmemory 412Mi de 512Mi y 1 más")
+    x.input(.Activate { id: row_id("tienda/ciego") })
+    assert x.texts().contains("No puede escalar: no hay métricas")
+    assert x.log.s.route == .Hpas
+}
+
+/// Los nombres de las filas con la lista ordenada así.
+fn sorted_by(move s: State, column: Text, down: bool) -> str {
+    s.table.sort = .Some(Sort { column, down })
+    arrange(mut s, false)
+    s.table.names()
+}
+
+test "each column sorts by what it means and not by its text" {
+    let pods = with_pod_rows()
+    assert sorted_by(pods.clone(), .Restarts, true).starts_with("pagos-api-abc-1 ")
+    assert sorted_by(pods.clone(), .Node, false).ends_with(" nuevo")
+    assert sorted_by(pods.clone(), .Status, false) == "pagos-api-abc-1 redis-0 nuevo copia-1 suelto web-abc-1"
+    let old = sample_deploy("tienda", "vieja", .Healthy)
+    old.changed_at = AT - 10 * 86400
+    let fresh = sample_deploy("tienda", "nueva", .Healthy)
+    fresh.changed_at = AT - 9 * 3600
+    let half = Workload { ready: 9, desired: 10, ..sample_deploy("tienda", "casi", .Healthy) }
+    let third = Workload { ready: 1, desired: 3, changed_at: 0, ..sample_deploy("tienda", "tercio", .Healthy) }
+    let s = with_deploys([old, fresh, half, third])
+    // Lo que acaba de cambiar es lo más joven, y lo que no se sabe va detrás.
+    assert sorted_by(s.clone(), .Changed, false) == "nueva vieja casi tercio"
+    assert sorted_by(s.clone(), .Ready, false).starts_with("tercio casi")
+    let h: Vec<HpaRow> = [hpa("a", 4, 4), HpaRow { metrics: [HpaMetric { name: "x", now: .Quantity("1500m"), goal: .Quantity("1") }], ..hpa("b", 4, 4) }, HpaRow { metrics: Vec.new(), ..hpa("c", 4, 4) }]
+    assert sorted_by(listed_in(.Hpas, Rows.Hpas { items: h }), .Metric, true) == "b a c"
+}
+
+test "how long things took and how long is left" {
+    let cases: Vec<(i64, str)> = [
+        (0, "0 s"), (38, "38 s"), (252, "4 min 12 s"), (300, "5 min"), (3900, "1 h 5 min"), (3605, "1 h"), (86400, "1 día"),
+        (2 * 86400 + 3 * 3600 + 59, "2 días 3 h"),
+    ]
+    for c in cases { assert duration(.Es, c.0) == c.1 }
+    assert until(.Es, 1000, 1000) == "ahora" && until(.Es, 1059, 1000) == "en menos de 1 min"
+    assert until(.Es, 1000 + 3599, 1000) == "en 59 min" && until(.En, 1000 + 7200, 1000) == "in 2 h"
+    assert until(.Es, 1000 + 86400, 1000) == "en 1 día" && until(.Es, 1000 + 5 * 86400, 1000) == "en 5 días"
+}
+
+test "a pod that opens its workload can also be unfolded in place" {
+    let x = wide(with_pod_rows())
+    let redis = row_id("datos/redis-0")
+    x.input(.Focus { id: redis })
+    x.input(.Key { key: .Right })
+    assert x.log.s.route == .Pods && x.log.s.table.unfolded == "datos/redis-0" && x.texts().contains("Dueño\nStatefulSet redis")
+    x.input(.Key { key: .Right })
+    assert x.log.s.table.unfolded == "datos/redis-0"
+    x.input(.Key { key: .Left })
+    assert x.log.s.table.unfolded == ""
+    x.input(.Key { key: .Space })
+    assert x.log.s.table.unfolded == "datos/redis-0"
+    x.input(.Key { key: .Space })
+    assert x.log.s.table.unfolded == "" && x.log.s.route == .Pods
+    // Con el ratón, en la flecha del margen; en el resto de la fila se abre.
+    let .Some(r) = x.w.rect_of(redis) else { assert false; return }
+    x.input(.Down { x: r.x + 8.0, y: r.y + 20.0 })
+    x.input(.Up { x: r.x + 8.0, y: r.y + 20.0 })
+    assert x.log.s.route == .Pods && x.log.s.table.unfolded == "datos/redis-0"
+    x.input(.Down { x: r.x + 80.0, y: r.y + 20.0 })
+    x.input(.Up { x: r.x + 80.0, y: r.y + 20.0 })
+    assert x.log.s.route.section().title == .StatefulSets
+}
+
+/// Las flechas de desplegar que hay en pantalla.
+fn Screen.chevrons(x: Screen) -> u64 {
+    x.w.slab.v.decl.images.count { at => at.image.raw != 0 && icon_set()[at.image.raw.to_u64() - 1].tone == .Muted }
+}
+
+test "only the rows that unfold have an arrow" {
+    assert wide(with_pod_rows()).chevrons() == 6
+    let x = screen(with_deploys(sample_list()), 1100.0, 720.0)
+    assert x.chevrons() == 0
+    x.input(.Focus { id: row_id("tienda/catalogo") })
+    x.input(.Key { key: .Right })
+    assert x.log.s.table.unfolded == ""
+}
+
+test "a pod that cannot open its workload says why" {
+    let x = wide(with_pod_rows())
+    x.input(.Activate { id: row_id("tienda/web-abc-1") })
+    assert x.texts().contains("Dueño\nDeployment web, que no está en la lista")
+    let s = on_screen(State.new(), .Pods)
+    apply_reply(mut s, Reply.Listed { rows: Rows.Pods { items: sample_pods(), more: false }, at: AT, only: "" })
+    s.table.unfolded = "tienda/web-abc-1"
+    assert wide(s.clone()).texts().contains("Deployment web. Cargando Deployments…")
+    apply_reply(mut s, Reply.ListFailed { list: .Deployments, error: KubeError.Forbidden { list: .Deployments }, at: AT })
+    assert wide(move s).texts().contains("Deployment web. No tienes permiso para ver Deployments.")
+}
+
+test "a job in progress sorts by what it has taken so far" {
+    let items: Vec<JobRow> = [
+        JobRow { started_at: .Some(AT - 1), ..job("recien", .Running) },
+        JobRow { ended_at: .Some(AT - 3600 + 252), ..job("corta", .Complete) },
+        JobRow { started_at: .Some(AT - 4 * 86400), ended_at: .Some(AT - 86400), ..job("larga", .Complete) },
+        JobRow { started_at: .Some(AT - 7200), ..job("sigue", .Running) },
+    ]
+    assert sorted_by(listed_in(.Jobs, Rows.Jobs { items }), .Took, true) == "larga sigue corta recien"
+}
+
+test "a next run that is long past is not said" {
+    let items: Vec<CronRow> = [CronRow { next_at: .Some(AT - 30), ..cronjob("justo", "0 * * * *") }, CronRow { next_at: .Some(AT - 3600), ..cronjob("vieja", "0 * * * *") }]
+    let text = wide(listed_in(.CronJobs, Rows.CronJobs { items })).texts()
+    assert text.contains("justo\ntienda\n✓\nComplete\ncada hora\n0 * * * *\nhace 10 min\nahora")
+    assert text.contains("vieja\ntienda\n✓\nComplete\ncada hora\n0 * * * *\nhace 10 min\n-")
+}
+
+test "a name that does not fit is read whole when its row is unfolded" {
+    let s = on_screen(State.new(), .Pods)
+    let long = "servicio-con-un-nombre-largo-de-verdad-7d4b9c8f6d-x2k9p"
+    let items: Vec<PodRow> = [PodRow { r#namespace: "tienda", name: long.clone(), healthy: true, reason: "" }, PodRow { r#namespace: "tienda", name: "corto", healthy: true, reason: "" }]
+    apply_reply(mut s, Reply.Listed { rows: Rows.Pods { items, more: false }, at: AT, only: "" })
+    let x = screen(move s, 700.0, 600.0)
+    assert !x.texts().contains(long)
+    x.input(.Focus { id: row_id("tienda/$long") })
+    x.input(.Key { key: .Right })
+    assert x.texts().contains(long)
+    x.input(.Focus { id: row_id("tienda/corto") })
+    x.input(.Key { key: .Right })
+    assert !x.texts().contains("corto\nEstado")
+}

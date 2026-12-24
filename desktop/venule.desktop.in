@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Venule
+Comment=Look at your Kubernetes cluster without touching it
+Comment[es]=Mira tu clúster de Kubernetes, sin tocar nada
+Exec="@BIN@"
+Icon=venule
+Terminal=false
+Categories=Development;
+Keywords=kubernetes;k8s;deploy;pods;

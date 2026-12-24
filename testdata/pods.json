@@ -1,0 +1,568 @@
+{
+ "apiVersion": "v1",
+ "kind": "List",
+ "metadata": {
+  "resourceVersion": ""
+ },
+ "items": [
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "ok",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Running",
+    "containerStatuses": [
+     {
+      "name": "app",
+      "ready": true,
+      "restartCount": 0,
+      "state": {
+       "running": {
+        "startedAt": "2026-12-23T09:00:00Z"
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "crash",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Running",
+    "containerStatuses": [
+     {
+      "name": "sidecar",
+      "ready": true,
+      "restartCount": 0,
+      "state": {
+       "running": {
+        "startedAt": "2026-12-23T09:00:00Z"
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     },
+     {
+      "name": "app",
+      "ready": false,
+      "restartCount": 7,
+      "state": {
+       "waiting": {
+        "reason": "CrashLoopBackOff",
+        "message": "..."
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "imagen",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Pending",
+    "containerStatuses": [
+     {
+      "name": "app",
+      "ready": false,
+      "restartCount": 0,
+      "state": {
+       "waiting": {
+        "reason": "ImagePullBackOff",
+        "message": "..."
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "init",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Pending",
+    "initContainerStatuses": [
+     {
+      "name": "migrar",
+      "ready": false,
+      "restartCount": 0,
+      "state": {
+       "waiting": {
+        "reason": "CrashLoopBackOff",
+        "message": "..."
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ],
+    "containerStatuses": [
+     {
+      "name": "app",
+      "ready": false,
+      "restartCount": 0,
+      "state": {
+       "waiting": {
+        "reason": "PodInitializing",
+        "message": "..."
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "oom",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Failed",
+    "initContainerStatuses": [
+     {
+      "name": "migrar",
+      "ready": true,
+      "restartCount": 0,
+      "state": {
+       "terminated": {
+        "reason": "Completed",
+        "exitCode": 0
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ],
+    "containerStatuses": [
+     {
+      "name": "app",
+      "ready": false,
+      "restartCount": 0,
+      "state": {
+       "terminated": {
+        "reason": "OOMKilled",
+        "exitCode": 137
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "desalojado",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Failed",
+    "reason": "Evicted",
+    "containerStatuses": null
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "pendiente",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Pending"
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "hecho",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Succeeded",
+    "containerStatuses": [
+     {
+      "name": "app",
+      "ready": false,
+      "restartCount": 0,
+      "state": {
+       "terminated": {
+        "reason": "Completed",
+        "exitCode": 0
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "adios",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ],
+    "deletionTimestamp": "2026-12-23T09:59:00Z"
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Running",
+    "containerStatuses": [
+     {
+      "name": "app",
+      "ready": true,
+      "restartCount": 0,
+      "state": {
+       "running": {
+        "startedAt": "2026-12-23T09:00:00Z"
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "no-listo",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "spec": {
+    "containers": [
+     {
+      "name": "app",
+      "image": "x"
+     }
+    ],
+    "nodeName": "n1"
+   },
+   "status": {
+    "phase": "Running",
+    "initContainerStatuses": [
+     {
+      "name": "migrar",
+      "ready": false,
+      "restartCount": 0,
+      "state": {
+       "terminated": {
+        "reason": "Completed",
+        "exitCode": 0
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ],
+    "containerStatuses": [
+     {
+      "name": "app",
+      "ready": false,
+      "restartCount": 0,
+      "state": {
+       "running": {
+        "startedAt": "2026-12-23T09:00:00Z"
+       }
+      },
+      "lastState": {},
+      "image": "x",
+      "imageID": ""
+     }
+    ]
+   }
+  }
+ ]
+}

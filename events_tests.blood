@@ -1,0 +1,291 @@
+/// Tests de la sección Eventos: cómo se piden, qué se ve y adónde lleva cada fila.
+namespace venule
+
+fn event_group(kind: str, name: str, reason: str, word: str, age: i64) -> EventGroup {
+    EventGroup {
+        key: row_key("tienda", "${text_mark("$kind $name $reason")}"), r#namespace: "tienda", object_kind: kind.clone(), object: name.clone(),
+        object_ns: "tienda", word: word.clone(), reason: reason.clone(), message: "mensaje de $name", count: 58, first: AT - age - 3600, at: AT - age,
+        names: [name.clone()], owner: .None,
+    }
+}
+
+fn owned(move g: EventGroup, name: str) -> EventGroup { EventGroup { owner: .Some(Owner { kind: "Deployment", name: name.clone() }), ..g } }
+
+const LONG_WORD: str = "https://registro.example.com/v2/una-imagen-con-un-nombre-larguisimo-que-no-cabe-en-ningun-renglon-de-la-ventana/y-que-tampoco-se-puede-partir-por-un-espacio"
+
+fn sample_events() -> Vec<EventGroup> {
+    [
+        owned(event_group("Pod", "pagos-api-abc-x2k9p", "Pulled", "Normal", 10), "pagos-api"),
+        owned(event_group("Pod", "pagos-api-abc-x2k9p", "BackOff", "Warning", 300), "pagos-api"),
+        EventGroup { object_ns: "", r#namespace: "default", key: row_key("default", "7"), ..event_group("Node", "nodo-5", "NodeHasMemoryPressure", "Warning", 60) },
+        EventGroup { names: ["catalogo-1", "catalogo-2", "catalogo-3"], ..owned(event_group("Pod", "catalogo-1", "OOMKilling", "Warning", 120), "catalogo") },
+        event_group("Pod", "borrado", "Killing", "Normal", 1200),
+    ]
+}
+
+fn events_reply(items: Vec<EventGroup>, more: bool) -> Reply {
+    Reply.Listed { rows: Rows.Events { items: items.clone(), more, oldest: AT - 3480 }, at: AT, only: "" }
+}
+
+fn with_event_rows() -> State {
+    let s = on_screen(cluster(), .Events)
+    s.now_ns = std.perf.now_ns()
+    apply_reply(mut s, events_reply(sample_events(), false))
+    s
+}
+
+fn event_row_id(g: EventGroup) -> ui.Id { row_id(g.key) }
+
+/// Los motivos, en el orden en que salen.
+fn reasons(s: State) -> str { std.text.join([s.events.shown[r.at.to_u64()].reason.clone() for r in s.table.rows], " ") }
+
+// En pantalla.
+
+test "each event says its type, reason, object, message, times, first and last" {
+    let text = wide(with_event_rows()).texts()
+    assert text.contains("Tipo\nMotivo\nObjeto\nNamespace\nMensaje\nVeces\nPrimero\nÚltimo")
+    let row = std.text.split(std.text.split(text, "\nBackOff\n")[1], "\n")
+    assert row[0] == "pagos-api-abc-x2k9p" && row[1] == "tienda" && row[2].starts_with("mensaje de") && row[3] == "58" && row[4] == "hace 1 h" && row[5] == "hace 5 min"
+    // Varios pods de una carga, y algo que no es de ningún namespace.
+    assert text.contains("OOMKilling\ncatalogo, 3 pods\ntienda")
+    assert text.contains("\nnodo-5\n-\n")
+    assert text.contains("El más antiguo que queda es de hace 58 min")
+}
+
+test "warnings first and then the last to happen, and any column sorts" {
+    let x = wide(with_event_rows())
+    assert reasons(x.log.s) == "NodeHasMemoryPressure OOMKilling BackOff Pulled Killing"
+    x.input(.Activate { id: title_id(.Reason) })
+    assert reasons(x.log.s) == "BackOff Killing NodeHasMemoryPressure OOMKilling Pulled"
+    x.input(.Activate { id: title_id(.LastSeen) })
+    assert reasons(x.log.s) == "Pulled NodeHasMemoryPressure OOMKilling BackOff Killing"
+}
+
+test "events are filtered by type, by namespace and by text" {
+    let x = wide(with_event_rows())
+    assert x.texts().contains("Todo 5") && x.texts().contains("Warning 3") && x.texts().contains("Normal 2")
+    x.input(.Activate { id: event_kind_id(.Warning) })
+    assert reasons(x.log.s) == "NodeHasMemoryPressure OOMKilling BackOff"
+    x.input(.Activate { id: picker_id() })
+    // También el namespace en el que solo hay eventos.
+    x.input(.Activate { id: option_id("default") })
+    assert reasons(x.log.s) == "NodeHasMemoryPressure" && x.texts().contains("Todo 1") && x.texts().contains("Normal 0")
+    x.input(.Activate { id: picker_id() })
+    x.input(.Activate { id: option_id("") })
+    // Pulsar el que está puesto lo quita.
+    x.input(.Activate { id: event_kind_id(.Warning) })
+    for text in ["catalogo-2", "oomkill", "mensaje de catalogo"] {
+        set_filter(mut x.log.s, text.clone())
+        assert reasons(x.log.s) == "OOMKilling"
+    }
+}
+
+test "a click on a row unfolds the whole message, also one word that does not fit in a line" {
+    let s = on_screen(cluster(), .Events)
+    let g = EventGroup { message: "Failed to pull $LONG_WORD: not found", ..event_group("Pod", "a", "Failed", "Warning", 5) }
+    apply_reply(mut s, events_reply([g.clone()], false))
+    let x = screen(move s, 760.0, 600.0)
+    let .Some(r) = x.w.rect_of(event_row_id(g)) else { assert false; return }
+    x.input(.Activate { id: event_row_id(g) })
+    assert x.log.s.table.unfolded == g.key
+    // Los renglones, unidos, son el mensaje entero.
+    assert x.texts().replace("\n", "").replace(" ", "").contains("Failedtopull$LONG_WORD:notfound")
+    assert r.h == ROW_H && x.misplaced(760.0) == ""
+}
+
+test "the object opens its workload with the panel of its pod, and back is the row it came from" {
+    let x = wide(with_event_rows())
+    let back_off = sample_events()[1].key.clone()
+    let .Some(r) = x.w.rect_of(row_id(back_off)) else { assert false; return }
+    let .Some(title) = x.w.rect_of(title_id(.Object)) else { assert false; return }
+    let (from, to) = (title.x - r.x, title.x - r.x + title.w)
+    x.input(.Down { x: r.x + from + 10.0, y: r.y + 20.0 })
+    assert at_place(x.log.s) == "Deployment pagos-api Mapa" && x.log.s.detail.open == .Some(pod_key("pagos-api-abc-x2k9p"))
+    x.input(.Key { key: .Escape })
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Events && x.log.s.table.selected == back_off
+    // Fuera del enlace, la fila se despliega.
+    x.input(.Activate { id: row_id(back_off) })
+    assert x.log.s.route == .Events && x.log.s.table.unfolded == back_off && to < 900.0
+}
+
+test "with the keyboard, enter opens the object and space unfolds" {
+    let x = wide(with_event_rows())
+    let many = sample_events()[3].key.clone()
+    x.input(.Focus { id: row_id(many) })
+    x.input(.Key { key: .Space })
+    assert x.log.s.table.unfolded == many && x.texts().contains("Pod catalogo-1, catalogo-2, catalogo-3") && x.texts().contains("Deployment catalogo")
+    x.input(.Key { key: .Enter })
+    // De tres pods no se abre el panel de ninguno.
+    assert at_place(x.log.s) == "Deployment catalogo Mapa" && x.log.s.detail.open is .None && x.w.eph.focus == page_id(x.log.s.route)
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Events && x.w.eph.focus == row_id(many)
+    // Un nodo no tiene pantalla, y de un pod que ya no está no se sabe nada: se despliegan.
+    for i in [2u64, 4] {
+        let key = sample_events()[i].key.clone()
+        x.input(.Focus { id: row_id(key) })
+        x.input(.Key { key: .Enter })
+        assert x.log.s.route == .Events && x.log.s.table.unfolded == key
+    }
+}
+
+test "jobs, cronjobs, autoscaling and loose pods open their row in their list" {
+    let s = cluster()
+    apply_reply(mut s, Reply.Listed { rows: Rows.Jobs { items: [JobRow { r#namespace: "tienda", ..job("copia-1", .Failed) }] }, at: AT, only: "" })
+    let all: Vec<EventGroup> = [
+        event_group("Job", "copia-1", "BackoffLimitExceeded", "Warning", 5), event_group("Job", "borrado", "x", "Warning", 6),
+        event_group("HorizontalPodAutoscaler", "web", "FailedGetResourceMetric", "Warning", 7),
+        EventGroup { owner: .Some(Owner {}), ..event_group("Pod", "suelto", "BackOff", "Warning", 8) },
+        event_group("CronJob", "nada", "x", "Warning", 9), event_group("Deployment", "pagos-api", "ScalingReplicaSet", "Normal", 10),
+        owned(event_group("ReplicaSet", "pagos-api-abc", "FailedCreate", "Warning", 11), "pagos-api"),
+        event_group("ReplicaSet", "suelto-abc", "FailedCreate", "Warning", 12),
+    ]
+    let to = [match event_route(s, g) { .Some(r) => tr(.Es, r.section().title), .None => "-" } for g in all]
+    assert std.text.join(to, " ") == "Jobs - Autoescalado Pods - Deployments Deployments -"
+    enter(mut s, .Events, .None)
+    apply_reply(mut s, events_reply(all, false))
+    let x = wide(move s)
+    x.input(.Focus { id: row_id(all[0].key) })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == .Jobs && x.log.s.table.unfolded == "tienda/copia-1"
+}
+
+test "from a workload, only its events: its own, those of its pods and of its replicasets" {
+    let s = opened()
+    let all = sample_events()
+    all.push(event_group("Deployment", "pagos-api", "ScalingReplicaSet", "Normal", 30))
+    all.push(EventGroup { r#namespace: "otro", key: "otro/1", ..event_group("Deployment", "pagos-api", "Otro", "Normal", 30) })
+    apply_reply(mut s, events_reply(all, false))
+    s.events.kind = .Warning
+    let x = wide(move s)
+    x.input(.Focus { id: events_link_id() })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == .Events && x.w.eph.focus == page_id(.Events)
+    assert reasons(x.log.s) == "BackOff Pulled ScalingReplicaSet"
+    assert x.texts().contains("Solo pagos-api\nVer todos") && x.texts().contains("Todo 3")
+    // De un pod que ya no está no se puede decir de quién era.
+    assert x.texts().contains("Pods con eventos y sin carga conocida: 1")
+    x.input(.Activate { id: see_all_id() })
+    assert x.log.s.table.rows.len() == 7 && !x.texts().contains("Solo pagos-api")
+}
+
+test "what the cluster forgets while someone reads stays where it is, and then goes" {
+    let x = wide(with_event_rows())
+    let kept = sample_events()
+    let gone = kept[1].key.clone()
+    x.input(.Focus { id: row_id(gone) })
+    let _ = kept.remove(1)?
+    kept.push(event_group("Pod", "nuevo", "Failed", "Warning", 1))
+    x.gets(events_reply(kept, false))
+    assert reasons(x.log.s) == "NodeHasMemoryPressure OOMKilling BackOff Pulled Killing"
+    x.input(.Key { key: .Space })
+    assert x.texts().contains("El clúster ya no lo guarda") && x.texts().contains("mensaje de pagos-api-abc-x2k9p")
+    x.rests()
+    x.gets(events_reply(kept, false))
+    assert reasons(x.log.s) == "Failed NodeHasMemoryPressure OOMKilling Pulled Killing"
+}
+
+test "too many events, none, loading and no permission are all said" {
+    let s = with_event_rows()
+    apply_reply(mut s, events_reply(sample_events(), true))
+    let text = wide(s.clone()).texts()
+    assert text.contains("5, hay más") && text.contains("Hay más de 5000 eventos: faltan los demás")
+    apply_reply(mut s, events_reply(Vec.new(), false))
+    assert wide(s.clone()).texts().contains("No hay Eventos en este clúster.")
+    let fresh = on_screen(cluster(), .Events)
+    assert wide(fresh.clone()).texts().contains("Cargando Eventos…")
+    apply_reply(mut fresh, Reply.ListFailed { list: .Events, error: KubeError.Forbidden { list: .Events }, at: AT })
+    assert wide(move fresh).texts().contains("No tienes permiso para ver Eventos.")
+}
+
+test "five thousand different events draw only what is seen, and fit at any width" {
+    let s = on_screen(cluster(), .Events)
+    apply_reply(mut s, events_reply([event_group("Pod", "un-pod-con-un-nombre-bastante-largo-$i", "FailedScheduling", "Warning", 5) for i in 0..5000u64], true))
+    s.events.only = .Some(sample_deploy("tienda", "una-carga-con-un-nombre-larguisimo-de-verdad", .Healthy))
+    set_filter(mut s, "")
+    s.events.only = .None
+    set_filter(mut s, "")
+    for w in [640.0f32, 760.0, 1100.0, 1440.0] {
+        let x = screen(s.clone(), w, 700.0)
+        assert x.w.slab.v.decl.len() < 700 && x.misplaced(w) == ""
+    }
+}
+
+test "a message that does not fit is cut at its end, and the unfolded row has it whole" {
+    let message = "0/6 nodes are available: 3 Insufficient memory, ñandú ñandú ñandú ñandú ñandú, 3 node(s) had untolerated taint"
+    let s = on_screen(cluster(), .Events)
+    let g = EventGroup { message, ..event_group("Pod", "a", "FailedScheduling", "Warning", 5) }
+    apply_reply(mut s, events_reply([g.clone()], false))
+    let x = screen(move s, 900.0, 600.0)
+    assert x.texts().contains("\n0/6 nodes") && x.texts().contains("…") && !x.texts().contains("taint")
+    x.input(.Activate { id: event_row_id(g) })
+    assert x.texts().replace("\n", " ").contains("untolerated taint")
+}
+
+// Lo que se pide.
+
+const ALL_EVENTS_URL: str = "http://localhost/api/v1/events?limit=500"
+const OWNER_PODS_URL: str = "http://localhost/api/v1/pods?limit=500"
+const OWNER_SETS_URL: str = "http://localhost/apis/apps/v1/replicasets?limit=500"
+
+fn events_page(items: Vec<str>, next: str) -> str {
+    r#"{"metadata":{"continue":"NEXT"},"items":[ALL]}"#.replace("NEXT", next).replace("ALL", std.text.join(items, ","))
+}
+
+/// Lo primero que cuenta `run_events`, `count` respuestas; luego se sale de la pantalla y pasan `away` ms.
+fn events_told(count: u64, away: i64) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let out = std.sync.Channel.new<Reply>(64)
+    let wanted = no_lists()
+    wanted.with { mut w => w.push(.Events) }
+    let got: Vec<str> = Vec.new()
+    scope {
+        let worker = fork { run_events(wanted, "tienda", out) }
+        for _ in 0..count { got.push(next_reply(out)) }
+        wanted.with { mut w => w.clear() }
+        std.time.sleep(std.time.millis(away))
+        for _ in 0..out.len() { got.push("y ${next_reply(out)}") }
+        worker.cancel()
+    }
+    std.sync.Channel.release(move out)
+    let _ = std.sync.Mutex.into_inner(move wanted)
+    std.text.join(got, "|")
+}
+
+test "events come by pages, whole after the first, and owners are asked only as metadata" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(ALL_EVENTS_URL, 200, events_page([event_json("Pod", POD_X, "ux", "Killing", "bye", "")], "a"))
+        serve("$ALL_EVENTS_URL&continue=a", 200, events_page([event_json("Pod", POD_Y, "uy", "Killing", "bye", ""), event_json("ReplicaSet", "web-7d4", "ur", "x", "m", "")], ""))
+        let own = r#"{"metadata":{"name":"NAME","uid":"UID","labels":{"pod-template-hash":"7d4b9c8f6d"},"ownerReferences":[{"kind":"ReplicaSet","name":"web-7d4b9c8f6d","controller":true}]}}"#
+        serve(OWNER_PODS_URL, 200, events_page([own.replace("NAME", POD_X).replace("UID", "ux"), own.replace("NAME", POD_Y).replace("UID", "uy")], ""))
+        serve(OWNER_SETS_URL, 403, DENIED_JSON)
+        // Al saber de quién son, los dos pods se juntan. Sin permiso para los ReplicaSets, su evento sale igual.
+        assert events_told(2, 0) == "Eventos 1, hay más|Eventos 2"
+        assert requested() == [ALL_EVENTS_URL, "$ALL_EVENTS_URL&continue=a", OWNER_PODS_URL, OWNER_SETS_URL]
+        for r in http.ClientStubCtrl.requests() {
+            let owners = r.url == OWNER_PODS_URL || r.url == OWNER_SETS_URL
+            assert r.headers.get_all("Accept") == (if owners { [METADATA_ONLY] } else { Vec.new() })
+        }
+    }
+}
+
+test "owners already known are not asked again, and events only with their screen open" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(ALL_EVENTS_URL, 200, events_page([event_json("Pod", POD_X, "ux", "Killing", "bye", "")], ""))
+        serve(OWNER_PODS_URL, 200, events_page(Vec.new(), ""))
+        let start = std.perf.now_ns()
+        assert events_told(2, 10_600) == "Eventos 1|Eventos 1"
+        assert std.perf.now_ns() - start >= 20_000 * MS
+        assert requested() == [ALL_EVENTS_URL, OWNER_PODS_URL, ALL_EVENTS_URL]
+    }
+}
+
+test "five thousand events are read at most, and only one namespace if that is all there is permission for" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(ALL_EVENTS_URL, 403, DENIED_JSON)
+        let home = "http://localhost/api/v1/namespaces/tienda/events?limit=500"
+        let items = [event_json("Node", "n", "", "Killing", "bye", "") for _ in 0..500u64]
+        for i in 0..11u64 { serve(if i == 0 { home.clone() } else { "$home&continue=t$i" }, 200, events_page(items, "t${i + 1}")) }
+        assert events_told(2, 0) == "Eventos 1, hay más tienda|Eventos 1, hay más tienda"
+        assert requested().len() == 11
+    }
+}

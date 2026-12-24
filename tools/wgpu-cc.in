@@ -1,0 +1,19 @@
+#!/bin/sh
+# Clang para Blood + ui en Linux; install.sh lo copia a ~/.local/wgpu-native/bin/wgpu-cc.
+# Vive ahí porque Blood solo acepta cabeceras del sistema o del prefijo del compilador en
+# paquetes externos.
+prefix="$(dirname "$(dirname "$(readlink -f "$0")")")"
+link=1
+for a in "$@"; do
+    case "$a" in -c|-E|-S|-fsyntax-only|--version|-v|-\#\#\#|-print-*|--print-*) link=0 ;; esac
+done
+if [ "$link" = 1 ]; then
+    # -rpath: el programa encuentra libwgpu_native.so sin variables de entorno.
+    set -- "$@" "-L$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -Wl,--as-needed \
+        -lwgpu_native -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lharfbuzz -lfontconfig -lfreetype
+fi
+# openSUSE pone ahí las cabeceras de Wayland.
+[ -d /usr/include/wayland ] && set -- -isystem /usr/include/wayland "$@"
+# -U__ELF__: ui declara sus bibliotecas con ensamblador en línea, que Blood prohíbe en
+# paquetes externos. Así ui usa su alternativa y las bibliotecas se enlazan aquí.
+exec "@CLANG@" -DUI_LINUX_HAS_WGPU=1 -U__ELF__ "-I$prefix/include" "$@"

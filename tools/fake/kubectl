@@ -1,0 +1,4 @@
+#!/bin/sh
+# Pon esta carpeta la primera en PATH para que Venule use el kubectl de mentira.
+# No es un enlace simbólico porque Blood no admite enlaces dentro del paquete.
+exec "$(dirname "$0")/../fake_kubectl" "$@"

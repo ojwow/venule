@@ -1,0 +1,147 @@
+/// Los `jsonPath` de las columnas de un CRD. Se leen los que usa casi todo el mundo: `.a.b`, `.a\.b`, `['a.b']`,
+/// `[0]`, `[-1]`, `[*]` (el primero, como hace Kubernetes) y `[?(@.tipo=="x")]`. Los demás (`..`, `.*`, trozos de
+/// lista y otras comparaciones) no se adivinan: su columna sale vacía.
+namespace venule
+
+enum Step {
+    Key(str),
+    /// Desde el final si es negativo.
+    Index(i64),
+    All,
+    /// El primero de la lista en el que esto vale `value`.
+    Where { path: Vec<str>, value: str },
+}
+
+/// Los pasos de `text`; `.None` si no se sabe leer entero.
+fn parse_path(text: str) -> Option<Vec<Step>> {
+    let steps: Vec<Step> = Vec.new()
+    let at: u64 = 0
+    let path = if text.starts_with(".") || text.starts_with("[") { text.clone() } else { ".$text" }
+    while at < path.len {
+        if std.text.byte(path, at) == '[' {
+            let .Some((step, end)) = read_bracket(path, at) else { return .None }
+            steps.push(step)
+            at = end
+            continue
+        }
+        if std.text.byte(path, at) != '.' { return .None }
+        at += 1
+        // `.[0]` es lo mismo que `[0]`.
+        if at < path.len && std.text.byte(path, at) == '[' { continue }
+        let (name, end) = read_name(path, at)
+        if name == "" || name == "*" { return .None }
+        steps.push(Step.Key(name))
+        at = end
+    }
+    if steps.len() == 0 { .None } else { .Some(steps) }
+}
+
+/// Un nombre desde `at`, hasta el punto o el corchete siguientes, y dónde acaba. La barra invertida quita lo que
+/// signifique la letra de detrás.
+fn read_name(path: str, at: u64) -> (str, u64) {
+    let out: Vec<u8> = Vec.new()
+    let i = at
+    while i < path.len {
+        let b = std.text.byte(path, i)
+        if b == '.' || b == '[' { break }
+        if b == '\\' && i + 1 < path.len {
+            i += 1
+            b = std.text.byte(path, i)
+        }
+        out.push(b)
+        i += 1
+    }
+    (std.text.from_utf8_lossy(out.view_of()), i)
+}
+
+/// Lo que hay entre los corchetes que se abren en `at`, y dónde sigue el camino.
+fn read_bracket(path: str, at: u64) -> Option<(Step, u64)> {
+    let rest = path[at + 1..path.len].clone()
+    for quote in ["'", "\""] {
+        if !rest.starts_with(quote) { continue }
+        let end = std.text.find_from(rest, "$quote]", 1) ?? return .None
+        let name = rest[1..end].clone()
+        if name == "" || name.contains("\\") || name.contains(quote) { return .None }
+        return .Some((Step.Key(name), at + 1 + end + 2))
+    }
+    if rest.starts_with("?(") {
+        let end = std.text.find(rest, ")]") ?? return .None
+        let .Some(step) = read_filter(rest[2..end].trim()) else { return .None }
+        return .Some((step, at + 1 + end + 2))
+    }
+    let end = std.text.find(rest, "]") ?? return .None
+    let inside = rest[0..end].trim()
+    let next = at + 1 + end + 1
+    if inside == "*" { return .Some((.All, next)) }
+    let index: Option<i64> = try std.num.parse_i64(inside)
+    let .Some(n) = index else { return .None }
+    .Some((Step.Index(n), next))
+}
+
+/// `@.a.b == "x"`, con comillas de cualquiera de las dos.
+fn read_filter(text: str) -> Option<Step> {
+    let equals = std.text.find(text, "==") ?? return .None
+    let left = text[0..equals].trim()
+    let right = text[equals + 2..text.len].trim()
+    if !left.starts_with("@.") || right.len < 2 { return .None }
+    let quote = if right.starts_with("'") { "'" } else { "\"" }
+    // Antes de cortar: lo que hay en las puntas puede ocupar más de un byte.
+    if !right.starts_with(quote) || !right.ends_with(quote) { return .None }
+    let value = right[1..right.len - 1].clone()
+    if value.contains(quote) || value.contains("\\") { return .None }
+    let path: Vec<str> = Vec.new()
+    for name in std.text.split(left[2..left.len].clone(), ".") {
+        if name == "" || name.contains("[") || name.contains(" ") { return .None }
+        path.push(name.clone())
+    }
+    .Some(Step.Where { path, value })
+}
+
+/// Lo que hay al final del camino; `.None` si no hay nada o es `null`.
+fn value_at(v: std.json.Value, steps: Vec<Step>) -> Option<str> { walk(v, steps, 0) }
+
+fn walk(v: std.json.Value, steps: Vec<Step>, i: u64) -> Option<str> {
+    if i == steps.len() { return scalar_text(v) }
+    match steps[i] {
+        .Key(name) => {
+            let .Object { keys, values } = v else { return .None }
+            for k in 0..keys.len() { if keys[k] == name { return walk(values[k], steps, i + 1) } }
+            .None
+        },
+        .Index(n) => {
+            let .List { items } = v else { return .None }
+            let at = if n < 0 { items.len().to_i64() + n } else { n }
+            if at < 0 || at >= items.len().to_i64() { return .None }
+            walk(items[at.to_u64()], steps, i + 1)
+        },
+        .All => {
+            let .List { items } = v else { return .None }
+            for k in 0..items.len() { if walk(items[k], steps, i + 1) is .Some(found) { return .Some(found) } }
+            .None
+        },
+        .Where { path, value } => {
+            let .List { items } = v else { return .None }
+            for k in 0..items.len() { if name_at(items[k], path, 0) == value { return walk(items[k], steps, i + 1) } }
+            .None
+        },
+    }
+}
+
+/// El valor en `path`, por nombres; vacío si no hay.
+fn name_at(v: std.json.Value, path: Vec<str>, i: u64) -> str {
+    if i == path.len() { return scalar_text(v) ?? "" }
+    let .Object { keys, values } = v else { return "" }
+    for k in 0..keys.len() { if keys[k] == path[i] { return name_at(values[k], path, i + 1) } }
+    ""
+}
+
+/// Un valor suelto como está escrito, sin comillas; una lista o un objeto, en JSON.
+fn scalar_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        _ => .Some(std.json.Value.encode(v)),
+    }
+}

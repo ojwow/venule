@@ -1,0 +1,399 @@
+/// Tests de las dos tareas, con un `http.Client` de mentira y tiempo real.
+namespace venule
+
+const MS: u64 = 1_000_000
+const EVENTS_URL: str = "http://localhost/api/v1/namespaces/tienda/events?fieldSelector=involvedObject.kind%3DPod%2CinvolvedObject.name%3D"
+const TWO_DEPLOYS: str = r#"{"items":[{"metadata":{"name":"b","namespace":"x"}},{"metadata":{"name":"a","namespace":"x"}}]}"#
+
+fn rows_text(rows: Rows) -> str {
+    match rows {
+        .Workloads { kind, items } => "${list_name(.Es, list_for(kind))} ${items.len()}",
+        .Jobs { items } => "Jobs ${items.len()}",
+        .CronJobs { items } => "CronJobs ${items.len()}",
+        .Hpas { items } => "Autoescalado ${items.len()}",
+        .Pods { items, more } => "Pods ${items.len()}${if more { ", hay más" } else { "" }}",
+        .Nodes { items } => "Nodos ${items.len()}",
+        .NodeUsage { items } => "Uso ${items.len()}",
+        .Versions { items, failed } => "Versiones ${items.len()}, sin leer ${failed.len()}",
+        .Events { items, more, .. } => "Eventos ${items.len()}${if more { ", hay más" } else { "" }}",
+        .Own(rows) => own_text(rows),
+    }
+}
+
+/// Resume una respuesta en una línea.
+fn reply_text(r: Reply) -> str {
+    match r {
+        .Listed { rows, only, .. } => "${rows_text(rows)} $only".trim(),
+        .ProxyGone => "sin proxy",
+        .ListFailed { error, .. } => message(.Es, error),
+        .HistoryReady { history, .. } => "historial ${history.size()}",
+        .Keeping { saved } => if saved { "se guarda" } else { "solo en memoria" },
+        .Scheme { dark } => if dark { "oscuro" } else { "claro" },
+        .NotOpened { why } => tr(.Es, why),
+        .GraphReady { request, graph } => "mapa $request ${titles(graph)}",
+        .GraphFailed { request, error } => "mapa $request ${message(.Es, error)}",
+        .EventsReady { request, items } => "eventos $request ${items.len()}",
+        .VersionsReady { request, history } => "versiones $request ${history.versions.len()}",
+        .VersionsFailed { request, error } => "versiones $request ${message(.Es, error)}",
+        .EventsFailed { request, error } => "eventos $request ${message(.Es, error)}",
+    }
+}
+
+fn next_reply(out: std.sync.Channel<Reply>) -> str {
+    let .Ok(r) = out.recv_timeout(12_000 * MS) else { return "nada" }
+    reply_text(r)
+}
+
+fn graph_job(request: u64) -> Job { Job.LoadGraph { request, workload: deploy() } }
+
+fn events_job(request: u64, pod: str) -> Job {
+    Job.LoadEvents { request, r#namespace: "tienda", pod: pod.clone() }
+}
+
+test "only the newest jobs are done, events first" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_namespace(200, 200, 200)
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: "${EVENTS_URL}nuevo" }, 200, r#"{"items":[]}"#)
+        let jobs = std.sync.Channel.new<Job>(0)
+        let out = std.sync.Channel.new<Reply>(0)
+        let _ = jobs.try_send(graph_job(1))
+        let _ = jobs.try_send(events_job(1, "viejo"))
+        let _ = jobs.try_send(graph_job(2))
+        let _ = jobs.try_send(events_job(2, "nuevo"))
+        std.sync.Channel.close(jobs)
+        run_jobs(jobs, out)
+        assert next_reply(out) == "eventos 2 0"
+        assert next_reply(out) == "mapa 2 tienda.com pagos pagos-api p1"
+        assert out.len() == 0
+        assert requested().len() == 5
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move out)
+    }
+}
+
+test "failed jobs are answered too" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let jobs = std.sync.Channel.new<Job>(0)
+        let out = std.sync.Channel.new<Reply>(0)
+        let _ = jobs.try_send(graph_job(3))
+        let _ = jobs.try_send(events_job(4, "p1"))
+        std.sync.Channel.close(jobs)
+        run_jobs(jobs, out)
+        assert next_reply(out) == "eventos 4 El clúster no responde."
+        assert next_reply(out) == "mapa 3 El clúster no responde."
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move out)
+    }
+}
+
+test "the job worker waits for work and ends when cancelled or closed" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for way in 0..3u64 {
+            let jobs = std.sync.Channel.new<Job>(0)
+            let out = std.sync.Channel.new<Reply>(1)
+            let stopped_at: u64 = 0
+            scope {
+                let worker = fork { run_jobs(jobs, out) }
+                std.time.sleep(std.time.millis(150))
+                let _ = jobs.try_send(graph_job(1))
+                assert next_reply(out) == "mapa 1 El clúster no responde."
+                stopped_at = std.perf.now_ns()
+                if way == 0 { std.sync.Channel.close(jobs) }
+                if way == 1 { std.sync.Channel.close(out) }
+                if way == 2 { worker.cancel() } else { worker.join_ok() }
+            }
+            assert std.perf.now_ns() - stopped_at < 1_000 * MS
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move out)
+        }
+    }
+}
+
+test "a full reply channel does not hold a worker after closing" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for way in 0..2u64 {
+            let jobs = std.sync.Channel.new<Job>(0)
+            let out = std.sync.Channel.new<Reply>(1)
+            let _ = out.try_send(Reply.ListFailed { list: .Deployments, error: .Unreachable, at: 0 })
+            let _ = jobs.try_send(graph_job(1))
+            let stopped_at: u64 = 0
+            scope {
+                let worker = fork { run_jobs(jobs, out) }
+                std.time.sleep(std.time.millis(150))
+                stopped_at = std.perf.now_ns()
+                if way == 0 {
+                    std.sync.Channel.close(out)
+                    worker.join_ok()
+                } else {
+                    worker.cancel()
+                }
+            }
+            assert std.perf.now_ns() - stopped_at < 1_000 * MS
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move out)
+        }
+    }
+}
+
+test "the list comes at once, sorted, and again after five seconds" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(DEPLOYS_URL, 200, TWO_DEPLOYS)
+        let out = std.sync.Channel.new<Reply>(4)
+        let scribe = new_scribe()
+        let start = std.perf.now_ns()
+        let opened_at = wall_seconds()
+        let stopped_at: u64 = 0
+        scope {
+            let worker = fork { run_list(.Deployments, "tienda", scribe, out) }
+            let .Ok(.Listed { rows: .Workloads { items, .. }, at, only }) = out.recv_timeout(2_000 * MS) else { assert false; return worker.cancel() }
+            assert items[0].name == "a"
+            assert items[1].name == "b"
+            assert only == ""
+            assert at >= opened_at && at <= wall_seconds()
+            // Le quitan el permiso para todo el clúster.
+            http.ClientStubCtrl.clear_routes()
+            serve(DEPLOYS_URL, 403, DENIED_JSON)
+            serve(HOME_URL, 200, TWO_DEPLOYS)
+            assert next_reply(out) == "Deployments 2 tienda"
+            let waited = std.perf.now_ns() - start
+            assert waited >= 5_000 * MS
+            // Ya está en la espera siguiente.
+            std.time.sleep(std.time.millis(150))
+            stopped_at = std.perf.now_ns()
+            worker.cancel()
+        }
+        assert std.perf.now_ns() - stopped_at < 1_000 * MS
+        assert out.len() == 0
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+    }
+}
+
+test "a full reply channel does not hold the list worker" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let out = std.sync.Channel.new<Reply>(1)
+        let scribe = new_scribe()
+        let _ = out.try_send(Reply.ListFailed { list: .Deployments, error: .NoContext, at: 0 })
+        let stopped_at: u64 = 0
+        scope {
+            let worker = fork { run_list(.Deployments, "tienda", scribe, out) }
+            std.time.sleep(std.time.millis(150))
+            // En cuanto hay sitio, entrega lo que tenía.
+            assert next_reply(out) == "kubectl no tiene ningún clúster activo."
+            assert next_reply(out) == "El clúster no responde."
+            let _ = out.try_send(Reply.ListFailed { list: .Deployments, error: .NoContext, at: 0 })
+            stopped_at = std.perf.now_ns()
+            worker.cancel()
+        }
+        assert std.perf.now_ns() - stopped_at < 1_000 * MS
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+    }
+}
+
+test "a window that does not collect does not stop the notes" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(DEPLOYS_URL, 200, TWO_DEPLOYS)
+        let out = std.sync.Channel.new<Reply>(1)
+        let _ = out.try_send(Reply.ListFailed { list: .Jobs, error: .NoContext, at: 0 })
+        let scribe = new_scribe()
+        scope {
+            let worker = fork { run_list(.Deployments, "tienda", scribe, out) }
+            std.time.sleep(std.time.millis(5_800))
+            // Dos lecturas, y la ventana sigue sin haber recogido ni la primera.
+            let reads = scribe.with { mut s => s.trail.count { e => e is .Read { .. } } }
+            assert reads == 2
+            assert next_reply(out) == "kubectl no tiene ningún clúster activo."
+            assert next_reply(out) == "Deployments 2"
+            worker.cancel()
+        }
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+    }
+}
+
+test "closing the channel ends the list worker during its wait" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let out = std.sync.Channel.new<Reply>(4)
+        let scribe = new_scribe()
+        let stopped_at: u64 = 0
+        scope {
+            let worker = fork { run_list(.Deployments, "tienda", scribe, out) }
+            let .Ok(.ListFailed { error, at, .. }) = out.recv_timeout(2_000 * MS) else { assert false; return worker.cancel() }
+            assert error == .Unreachable
+            assert at >= wall_seconds() - 2 && at <= wall_seconds()
+            std.time.sleep(std.time.millis(150))
+            stopped_at = std.perf.now_ns()
+            std.sync.Channel.close(out)
+            worker.join_ok()
+        }
+        assert std.perf.now_ns() - stopped_at < 1_000 * MS
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+    }
+}
+
+test "the death of the proxy is told once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let proxy = std.sync.Mutex.new(proxy_of("sleep 0.3")?)
+        let out = std.sync.Channel.new<Reply>(4)
+        let start = std.perf.now_ns()
+        scope {
+            let worker = fork { keep_drained(proxy, out) }
+            assert next_reply(out) == "sin proxy"
+            assert std.perf.now_ns() - start >= 300 * MS
+            worker.join_ok()
+        }
+        assert out.len() == 0
+        Proxy.close(std.sync.Mutex.into_inner(move proxy))
+        std.sync.Channel.release(move out)
+    }
+}
+
+/// Pone respuesta a todas las listas que se piden cada poco, menos al uso de los nodos.
+fn serve_lists() needs { http.ClientStubCtrl } {
+    for list in [ListKind.Deployments, .StatefulSets, .DaemonSets, .Jobs, .CronJobs, .Hpas, .Nodes] {
+        serve("${list_url(list, "")}?limit=500", 200, page("uno", ""))
+    }
+}
+
+/// Las respuestas que llegan hasta que pasan `quiet` ms sin ninguna, en orden alfabético.
+fn replies_until_quiet(out: std.sync.Channel<Reply>, quiet: u64) -> str {
+    let got: Vec<str> = Vec.new()
+    loop {
+        let .Ok(r) = out.recv_timeout(quiet * MS) else { break }
+        got.push(reply_text(r))
+    }
+    got.sort()
+    std.text.join(got, "|")
+}
+
+fn no_lists() -> std.sync.Mutex<Vec<ListKind>> { std.sync.Mutex.new<Vec<ListKind>>(Vec.new()) }
+
+test "each list is asked for at its own pace" {
+    assert refresh_ms(.Deployments) == 5_000 && refresh_ms(.StatefulSets) == 5_000 && refresh_ms(.DaemonSets) == 5_000
+    assert refresh_ms(.Jobs) == 15_000 && refresh_ms(.CronJobs) == 15_000
+    assert refresh_ms(.Nodes) == 30_000
+}
+
+test "the lists of Latido are always asked for, and only those" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_lists()
+        serve(USAGE_URL, 200, page("uno", ""))
+        let out = std.sync.Channel.new<Reply>(8)
+        let scribe = new_scribe()
+        let wanted = no_lists()
+        scope {
+            let worker = fork { run_lists(wanted, "tienda", scribe, out) }
+            assert replies_until_quiet(out, 700) == "CronJobs 1|DaemonSets 1|Deployments 1|Jobs 1|Nodos 1|StatefulSets 1|Uso 1"
+            worker.cancel()
+        }
+        let asked = requested()
+        assert asked.len() == 7
+        for url in asked { assert !url.contains("pods") && !url.contains("autoscalers") }
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}
+
+test "a list that the screen wants is asked for at once, and not when it stops wanting it" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_lists()
+        let out = std.sync.Channel.new<Reply>(8)
+        let wanted = no_lists()
+        scope {
+            let worker = fork { run_wanted_list(.Hpas, wanted, "tienda", out) }
+            assert replies_until_quiet(out, 300) == ""
+            wanted.with { mut w => w.push(.Hpas) }
+            assert replies_until_quiet(out, 300) == "Autoescalado 1"
+            worker.cancel()
+        }
+        assert requested().len() == 1
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}
+
+test "a list that fails tells its own error and the others arrive" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for list in [ListKind.StatefulSets, .CronJobs] {
+            serve("${list_url(list, "")}?limit=500", 403, DENIED_JSON)
+            serve("${list_url(list, "tienda")}?limit=500", 403, DENIED_JSON)
+        }
+        serve("${list_url(.DaemonSets, "")}?limit=500", 403, DENIED_JSON)
+        serve("${list_url(.DaemonSets, "tienda")}?limit=500", 200, page("mio", ""))
+        serve(USAGE_URL, 404, "404 page not found")
+        // Las rutas que ya están puestas mandan.
+        serve_lists()
+        let out = std.sync.Channel.new<Reply>(8)
+        let scribe = new_scribe()
+        let wanted = no_lists()
+        scope {
+            let worker = fork { run_lists(wanted, "tienda", scribe, out) }
+            assert replies_until_quiet(out, 700) == "DaemonSets 1 tienda|Deployments 1|El clúster no ofrece el uso de los nodos.|Jobs 1|No tienes permiso para ver CronJobs.|No tienes permiso para ver StatefulSets.|Nodos 1"
+            worker.cancel()
+        }
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}
+
+test "a metrics-server that hangs does not hold the nodes" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()), StuckClient,
+    } {
+        // El uso se queda 5 s esperando.
+        serve(NODES_URL, 200, NODES_JSON)
+        let out = std.sync.Channel.new<Reply>(16)
+        let scribe = new_scribe()
+        let wanted = no_lists()
+        scope {
+            let worker = fork { run_lists(wanted, "tienda", scribe, out) }
+            assert replies_until_quiet(out, 700).contains("Nodos 2")
+            worker.cancel()
+        }
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}
+
+test "a slow list does not hold the others, and cancelling cuts it" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()), StuckClient,
+    } {
+        // Las demás se quedan 5 s esperando.
+        serve(DEPLOYS_URL, 200, TWO_DEPLOYS)
+        serve("${list_url(.Jobs, "")}?limit=500", 200, page("uno", ""))
+        let out = std.sync.Channel.new<Reply>(8)
+        let scribe = new_scribe()
+        let wanted = no_lists()
+        let stopped_at: u64 = 0
+        scope {
+            let worker = fork { run_lists(wanted, "tienda", scribe, out) }
+            assert replies_until_quiet(out, 700) == "Deployments 2|Jobs 1"
+            stopped_at = std.perf.now_ns()
+            worker.cancel()
+        }
+        assert std.perf.now_ns() - stopped_at < 1_000 * MS
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}
+
+test "cronjobs come with their next run" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve("${list_url(.CronJobs, "")}?limit=500", 200,
+            r#"{"items":[{"metadata":{"name":"a"},"spec":{"schedule":"* * * * *","timeZone":"UTC"}},{"metadata":{"name":"b"},"spec":{"schedule":"0 3 * * *"}}]}"#)
+        let only = ""
+        let .Listed { rows: .CronJobs { items }, .. } = read_list(.CronJobs, "tienda", mut only) else { assert false; return }
+        let now = wall_seconds()
+        assert items[0].next_at is .Some(at) && at > now - 5 && at <= now + 60
+        assert items[1].next_at is .None
+    }
+}

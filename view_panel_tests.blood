@@ -1,0 +1,239 @@
+/// Tests del panel del detalle: lo que dice de un pod y de cada una de las demás cajas.
+namespace venule
+
+/// `pagos-api` con el pod de `FULL_POD`, roto, y otro bien; el panel del primero está abierto.
+fn crashing(move events: Vec<Event>) -> State {
+    let full = full_pod(FULL_POD) ?? pod("nada", "")
+    // `FULL_POD` va con la hora de los otros tests.
+    let late = AT - NOW
+    for c in mut full.conditions { c.since = .Some((c.since ?? 0) + late) }
+    for c in mut full.containers {
+        if c.last is .Some(end) { c.last = .Some(Ending { at: .Some((end.at ?? 0) + late), ..end.clone() }) }
+        if c.state is .Running { .. } { c.state = ContainerState.Running { since: .Some(AT - 7200) } }
+    }
+    full.row.created_at = AT - 7200
+    with_events(with_map([full, pod("pagos-api-7f9c-t4m8n", "")], 1), "pagos-api-7f9c-x7k2p", move events)
+}
+
+/// El título del panel y sus filas, cada parte en su línea, antes de repartirlas en renglones.
+fn panel_text(s: State) -> str {
+    let d = s.detail.selected.clone() ?? deploy()
+    let g = s.detail.graph.clone() ?? lone_graph(d)
+    let (title, rows) = panel_rows(s, d, g)
+    let out: Vec<str> = [title]
+    for r in rows {
+        match r {
+            .Head(text) => out.push(text.clone()),
+            .Field { name, value, .. } => out.push("$name\n$value"),
+            .Pair { left, right, below, .. } => out.push(if below == "" { "$left\n$right" } else { "$left\n$right\n$below" }),
+            .Text { text, .. } => out.push(text.clone()),
+            .Link { pod, right } => out.push("$pod\n$right"),
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Lo que se lee en el panel, que va detrás de todo lo demás.
+fn panel_of(x: Screen) -> str {
+    let d = x.w.slab.v.decl
+    let from = d.find(panel_id()) ?? 0
+    let out: Vec<str> = Vec.new()
+    for i in from.to_u64()..d.len() {
+        if d.text_len[i] > 0 { out.push(std.text.from_utf8_lossy(d.bytes[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()])) }
+    }
+    std.text.join(out, "\n")
+}
+
+test "the panel of a pod says its fields, container by container" {
+    let text = panel_text(crashing(Vec.new()))
+    assert text.starts_with("pagos-api-7f9c-x7k2p\nEstado\nCrashLoopBackOff\nNodo\nnodo-5\nCreado\nhace 2 h\n")
+    assert text.contains("\napp\nEstado\nWaiting, CrashLoopBackOff\nÚltimo cierre\nError, exit 1, hace\u{a0}40\u{a0}s\nReintento\nen 4 min 20 s\nReinicios\n58\nImagen\npagos:2.4.1\nRequests\ncpu 250m, memory 256Mi\nLimits\ncpu 1, memory 512Mi\n")
+    assert text.contains("\nmigrar (de arranque)\nEstado\nTerminated, Completed, exit 0\n")
+    assert text.contains("\nregistro (sidecar)\nEstado\nRunning, Ready\nEmpezó\nhace 2 h\nReinicios\n0\n")
+    assert text.contains("\nLimits\nninguno\n")
+    assert text.contains("\nCondiciones\nReady\nFalse, hace 1 min\nContainersNotReady: containers with")
+    // Ni consejos ni explicaciones.
+    for word in ["una y otra vez", "Kubernetes", "prueba", "Revisa"] { assert !text.contains(word) }
+}
+
+test "equal events are one row with their count, the last time and the first" {
+    let all: Vec<Event> = [
+        Event { count: 58, first: AT - 14400, warning: true, ..event("BackOff", "Back-off restarting failed container", 5) },
+        Event { first: AT - 7200, ..event("Pulled", "Imagen lista", 7200) },
+    ]
+    let text = panel_text(crashing(all))
+    assert text.contains("Eventos\nBackOff\nx58, hace 5 s\nBack-off restarting failed container\nEl primero, hace 4 h\nPulled\nhace 2 h\nImagen lista")
+    assert !text.contains("Imagen lista\nEl primero")
+}
+
+test "a healthy pod says that it is running and ready only if its condition says so" {
+    let ok = pod("pod-c", "")
+    assert panel_text(with_events(with_map([ok.clone()], 0), "pod-c", Vec.new())).contains("Estado\nRunning\nNodo")
+    ok.conditions = [Condition { name: "Ready", status: "True", reason: "", message: "", since: .Some(AT - 60) }]
+    assert panel_text(with_events(with_map([ok], 0), "pod-c", Vec.new())).contains("Estado\nRunning, Ready\nNodo")
+}
+
+test "the panel says when its events are loading, are none or cannot be seen" {
+    let s = three_pods()
+    s.detail.open = .Some("pod/pod-b")
+    assert panel_text(s.clone()).contains("Cargando eventos…")
+    s.detail.events_request = 1
+    apply_reply(mut s, Reply.EventsFailed { request: 1, error: .Forbidden { list: .Events } })
+    let failed = panel_text(s)
+    assert failed.contains("No tienes permiso para ver Eventos.") && !failed.contains("Cargando")
+    assert panel_text(with_events(three_pods(), "pod-b", Vec.new())).contains("Sin eventos recientes.")
+}
+
+test "a pod that goes away while open keeps what was known, and does not pass it off as now" {
+    let s = crashing(Vec.new())
+    apply_reply(mut s, Reply.GraphReady { request: 1, graph: build_graph(deploy(), Around { pods: [pod("otro", "")] }) })
+    // Un segundo mapa sin él no lo borra.
+    apply_reply(mut s, Reply.GraphReady { request: 1, graph: build_graph(deploy(), Around { pods: [pod("otro", "")] }) })
+    let text = panel_text(s.clone())
+    assert text.contains("Este pod ya no existe.\nÚltimo estado\nCrashLoopBackOff") && text.contains("Error, exit 1, hace\u{a0}40\u{a0}s")
+    let x = screen(move s, 1280.0, 800.0)
+    x.input(.Key { key: .Escape })
+    assert x.log.s.detail.open is .None && x.w.eph.focus == page_id(x.log.s.route)
+}
+
+test "without anything open, a wide window tells about the workload and a narrow one shows only the map" {
+    let text = panel_text(three_pods())
+    assert text == "pagos-api\nEstado\nCrashLoopBackOff, ImagePullBackOff\nListos\n1 de 3\nActualizados\n3 de 3\nImagen\npagos:2.4.1\nCambió\n\nSelector\napp=pagos-api"
+    let x = screen(three_pods(), 700.0, 800.0)
+    assert !x.has(panel_id())
+    x.input(.Activate { id: box_id(WORKLOAD_KEY) })
+    assert x.has(panel_id()) && x.has(close_id())
+}
+
+fn opened_box(move s: State, key: str) -> str {
+    s.detail.open = .Some(key.clone())
+    panel_text(s)
+}
+
+test "the service, the ingress and the hpa say their own" {
+    let pagos = Service { kind: "NodePort", ports: ["80 → 8080"], ..service("pagos", [("app", "pagos-api")]) }
+    let around = Around {
+        pods: [pod("a", ""), pod("b", "Error"), pod("c", "")], services: [pagos],
+        ingresses: [Ingress { name: "tienda", backends: [Backend { port: "80", ..backend("tienda.com", "/pagos", "pagos") }, backend("tienda.com", "/web", "web")] }],
+        hpas: [HpaRow { target: "pagos-api", ..hpa("pagos-hpa", 3, 3) }],
+    }
+    let s = with_around(deploy(), around)
+    assert opened_box(s.clone(), "service/pagos") == "pagos\nTipo\nNodePort\nSelector\napp=pagos-api\nPuertos\n80 → 8080\nDe esta carga\n2 de 3 listos"
+    assert opened_box(s.clone(), "ingress/tienda") == "tienda\ntienda.com/pagos\npagos:80\ntienda.com/web\nweb"
+    assert opened_box(s.clone(), "hpa/pagos-hpa").contains("Objetivo\nDeployment pagos-api") 
+    assert opened_box(s, "service/ido").contains("Ya no está en el mapa.")
+    let wrong = with_around(deploy(), Around { services: [service("pagos-api", [("app", "x")])], answers: [("pagos-api", .Nothing)] })
+    assert opened_box(wrong, "service/pagos-api").ends_with("Puertos\nninguno\nPods\nno elige ningún pod")
+}
+
+test "a statefulset whose service does not exist says so" {
+    let d = redis_set()
+    assert panel_text(with_around(d, Around {})).ends_with("serviceName\nredis-red, no existe")
+    assert panel_text(with_around(d, Around { services: [service("redis-red", [])] })).ends_with("serviceName\nredis-red")
+    // Sin permiso para ver los Services no se sabe.
+    assert panel_text(with_around(d, Around { warnings: [denied(.Services)] })).ends_with("serviceName\nredis-red")
+}
+
+test "a service without ready pods of this workload says only that" {
+    let to_it: Vec<Service> = [service("pagos", [("app", "pagos-api")])]
+    let canary = with_around(deploy(), Around { pods: [pod("a", "Error"), pod("b", "Error")], services: to_it })
+    assert opened_box(canary, "service/pagos").ends_with(
+        "De esta carga\n0 de 2 listos\nElige 0 pods listos de esta carga.\nSi elige pods de otras cargas, no se leen aquí.",
+    )
+    let odd: Vec<Service> = [service("pagos-api", [("app", "x")])]
+    assert opened_box(with_around(deploy(), Around { services: odd.clone() }), "service/pagos-api").ends_with("no elige los de esta carga; no se sabe si elige otros")
+    assert opened_box(with_around(deploy(), Around { services: odd, answers: [("pagos-api", .Others)] }), "service/pagos-api").ends_with("elige otros pods, y ninguno de esta carga")
+}
+
+test "a finished pod says that it is, and is not among the ready ones of its service" {
+    let d = deploy()
+    let s = with_around(d, Around { pods: [pod("a", ""), finished_pod(d, "viejo")], services: [service("pagos", [("app", "pagos-api")])] })
+    assert opened_box(s.clone(), "service/pagos").contains("De esta carga\n1 de 1 listos")
+    assert opened_box(s, "pod/viejo").contains("Estado\nCompleted")
+}
+
+test "every pod of a group can be reached and opened, and escape goes back to its row" {
+    let s = with_map(many_pods(130, ""), 0)
+    s.detail.open = .Some("grupo/listos")
+    let text = panel_text(s)
+    assert text.starts_with("130 listos\npagos-api-abc-100\nnodo-1\n") && text.ends_with("pagos-api-abc-229\nnodo-1")
+    let x = screen(move s, 1280.0, 800.0)
+    x.input(.Focus { id: panel_body_id() })
+    for i in 0..130u64 {
+        x.input(.Key { key: .Down })
+        assert x.w.eph.focus == panel_row_id("pod/pagos-api-abc-${100 + i}")
+    }
+    x.input(.Key { key: .Up })
+    let scroll = x.log.s.detail.panel_scroll
+    assert scroll > 1000.0
+    x.input(.Key { key: .Enter })
+    assert x.log.s.detail.open == .Some("pod/pagos-api-abc-228") && x.log.s.detail.events_pending && x.w.eph.focus == panel_body_id()
+    x.input(.Key { key: .Escape })
+    assert x.log.s.detail.open == .Some("grupo/listos") && x.log.s.detail.panel_scroll == scroll
+    assert x.w.eph.focus == panel_row_id("pod/pagos-api-abc-228")
+    x.input(.Key { key: .Escape })
+    assert x.log.s.detail.open is .None && x.w.eph.focus == box_id("grupo/listos")
+    // Con el ratón, y a la izquierda se vuelve a la caja del grupo.
+    x.input(.Activate { id: box_id("grupo/listos") })
+    x.input(.Activate { id: panel_row_id("pod/pagos-api-abc-101") })
+    assert x.log.s.detail.open == .Some("pod/pagos-api-abc-101")
+    x.input(.Key { key: .Left })
+    assert x.w.eph.focus == box_id("grupo/listos")
+}
+
+test "the panel moves with the wheel and with the keyboard" {
+    let x = screen(crashing(Vec.new()), 1280.0, 500.0)
+    x.input(.Focus { id: panel_body_id() })
+    x.input(.Key { key: .PageDown })
+    let down = x.log.s.detail.panel_scroll
+    assert down > 100.0
+    x.input(.Key { key: .Up })
+    assert x.log.s.detail.panel_scroll < down
+    x.input(.Key { key: .End })
+    let end = x.log.s.detail.panel_scroll
+    assert panel_of(x).contains("Sin eventos recientes.")
+    let .Some(r) = x.w.rect_of(panel_body_id()) else { assert false; return }
+    x.input(.Wheel { x: r.x + 10.0, y: r.y + 10.0, dy: 5000.0 })
+    assert x.log.s.detail.panel_scroll == end
+    x.input(.Key { key: .Home })
+    assert x.log.s.detail.panel_scroll == 0.0
+    // Otra caja empieza por arriba.
+    x.input(.Key { key: .End })
+    x.input(.Activate { id: box_id(WORKLOAD_KEY) })
+    assert x.log.s.detail.panel_scroll == 0.0
+}
+
+test "a hostile text stays inside the panel and nothing overlaps" {
+    let word = std.text.repeat("registry", 40)
+    let long = std.text.repeat("x\n\u{202e}", 2000)
+    for w in [1280.0f32, 640.0] {
+        let full = own_pod(deploy(), "pagos-api-x-a", "Raro\nMotivo")
+        full.containers = [ContainerRow { name: word.clone(), image: word.clone(), limits: [Label { key: word.clone(), value: "1" }] }]
+        full.conditions = [Condition { name: word.clone(), status: "False", reason: word.clone(), message: long.clone(), since: .None }]
+        let x = screen(with_events(with_map([full], 0), "pagos-api-x-a", [event("Raro\nMotivo", long, 60), event(word, word, 60)]), w, 5000.0)
+        let .Some(frame) = x.w.rect_of(panel_id()) else { assert false; return }
+        assert panel_of(x).contains("Raro Motivo") && x.misplaced(w) == ""
+        let rows = panel_body_id().child("rows")
+        let top = frame.y
+        for i in 0..200u64 {
+            let .Some(r) = x.w.rect_of(rows.child("row-$i")) else { break }
+            for part in ["head", "field", "top"] {
+                let .Some(p) = x.w.rect_of(rows.child("row-$i").child(part)) else { continue }
+                assert p.x >= frame.x && p.x + p.w <= frame.x + frame.w && p.y + 0.01 >= top
+                top = p.y + p.h
+            }
+        }
+        assert top > frame.y + 200.0
+    }
+}
+
+test "long values are broken and never cut" {
+    let digest = "registry.example.com/un/camino/largo/pagos@sha256:9f1c0000000000000000000000000000000000000000000000000000e07"
+    let d = Workload { image: digest.clone(), ..deploy() }
+    let y = screen(with_around(d, Around {}), 1280.0, 800.0)
+    assert panel_of(y).replace("\n", "").contains(digest) && y.misplaced(1280.0) == ""
+}
+
+test "a selector goes one label per line" {
+    assert by_label("app=web,tier=front") == "app=web,\ntier=front"
+}

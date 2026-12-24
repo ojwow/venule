@@ -1,0 +1,734 @@
+/// Los logs abiertos sin dibujarlos: las líneas que se guardan, cuáles se enseñan, por dónde va el usuario y
+/// qué cambia cada mensaje. Los trae `stream_logs.blood` y los pinta `view_logs.blood`.
+namespace venule
+
+/// Lo que se guarda como mucho. Pasado cualquiera de los dos, se tira lo más viejo.
+const LOG_LINES_MAX: u64 = 50_000
+const LOG_BYTES_MAX: u64 = 32 * 1024 * 1024
+/// Lo que ocupa una línea además de su texto y sus colores.
+const LINE_COST: u64 = 160
+/// Lo que se espera a los demás pods antes de enseñar una línea.
+const REORDER_NS: u64 = 300_000_000
+/// Un renglón del log: 14 puntos con el interlineado del prototipo.
+const LOG_ROW_H: f32 = 23.0
+
+/// Con qué se ordena una línea y se la vuelve a encontrar.
+@derive(Copy, Eq)
+struct LineKey {
+    at: i64,
+    seq: u64,
+}
+
+fn LogLine.key(l: LogLine) -> LineKey { LineKey { at: l.at, seq: l.seq } }
+
+fn LineKey.before(a: LineKey, b: LineKey) -> bool { a.at < b.at || (a.at == b.at && a.seq < b.seq) }
+
+fn LogLine.cost(l: LogLine) -> u64 { l.text.len + l.hues.len() * 12 + LINE_COST }
+
+// Las líneas que se guardan.
+
+struct LogBuffer {
+    /// Por orden de hora. La primera es la número `base`: las de antes se han tirado.
+    lines: Vec<LogLine> = Vec.new(),
+    base: u64 = 0,
+    bytes: u64 = 0,
+}
+
+/// Añade unas líneas, ya ordenadas, y tira las más viejas si no caben. Devuelve el número de la primera que ya
+/// no es la que era: normalmente todas van detrás, pero la de un pod lento va a su sitio.
+fn LogBuffer.add(mut b: LogBuffer, move fresh: Vec<LogLine>) -> u64 {
+    if fresh.len() == 0 { return b.base + b.lines.len() }
+    let first = fresh[0].key()
+    let later: Vec<LogLine> = Vec.new()
+    while b.lines.len() > 0 && first.before(b.lines[b.lines.len() - 1].key()) {
+        if b.lines.try_pop() is .Some(l) { later.push(l) }
+    }
+    let changed = b.base + b.lines.len()
+    for l in move fresh {
+        b.bytes += l.cost()
+        while later.len() > 0 && later[later.len() - 1].key().before(l.key()) {
+            if later.try_pop() is .Some(old) { b.lines.push(old) }
+        }
+        b.lines.push(l)
+    }
+    later.reverse()
+    b.lines.append_move(move later)
+
+    let extra: u64 = if b.lines.len() > LOG_LINES_MAX { b.lines.len() - LOG_LINES_MAX } else { 0 }
+    let spare: u64 = 0
+    for i in 0..extra { spare += b.lines[i].cost() }
+    while b.bytes - spare > LOG_BYTES_MAX && extra < b.lines.len() {
+        spare += b.lines[extra].cost()
+        extra += 1
+    }
+    if extra > 0 {
+        b.lines.drop_front(extra)
+        b.base += extra
+        b.bytes -= spare
+    }
+    changed
+}
+
+/// Las que acaban de llegar de varios pods, que esperan un poco para salir en orden.
+struct LogSorter {
+    held: Vec<LogLine> = Vec.new(),
+    /// La hora más nueva que había llegado en cada momento del reloj monótono.
+    marks: Vec<(u64, i64)> = Vec.new(),
+}
+
+fn LogSorter.take(mut q: LogSorter, move fresh: Vec<LogLine>, now_ns: u64) {
+    if fresh.len() == 0 { return }
+    let newest = fresh[0].at
+    for l in fresh { newest = std.num.max(newest, l.at) }
+    if q.marks.len() > 0 { newest = std.num.max(newest, q.marks[q.marks.len() - 1].1) }
+    q.marks.push((now_ns, newest))
+    q.held.append_move(move fresh)
+}
+
+fn LogSorter.waiting(q: LogSorter) -> bool { q.held.len() > 0 }
+
+/// Las que ya no esperan más, en orden. Si solo se lee un contenedor, todas.
+fn LogSorter.ready(mut q: LogSorter, now_ns: u64, sources: u64) -> Vec<LogLine> {
+    let until: Option<i64> = .None
+    let past: u64 = 0
+    for m in q.marks {
+        if sources > 1 && m.0 + REORDER_NS > now_ns { break }
+        until = .Some(m.1)
+        past += 1
+    }
+    let .Some(limit) = until else { return Vec.new() }
+    q.marks.drop_front(past)
+    let out: Vec<LogLine> = Vec.new()
+    let rest: Vec<LogLine> = Vec.new()
+    for l in std.mem.take(mut q.held) { if l.at <= limit { out.push(l.clone()) } else { rest.push(l.clone()) } }
+    q.held = rest
+    out.sort_by { (a: LogLine, b: LogLine) -> std.Ordering => a.at.cmp(b.at).then(a.seq.cmp(b.seq)) }
+    out
+}
+
+// Los renglones de una línea.
+
+/// Cómo es de grande el log en pantalla: las columnas de texto que caben y su alto.
+@derive(Copy, Eq)
+struct LogFit {
+    cols: u64,
+    height: f32,
+}
+
+/// Los renglones de un texto, en bytes: cada uno ocupa `cols` columnas como mucho y ninguno parte una letra.
+fn text_rows(text: str, width: u32, cols: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let from: u64 = 0
+    if width.to_u64() == text.len {
+        while text.len - from > cols {
+            out.push((from, from + cols))
+            from += cols
+        }
+        out.push((from, text.len))
+        return out
+    }
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        let size = letter_size(std.text.byte(text, i))
+        let w = std.text.char_width(std.text.Char(scalar_at(text, i, size)))
+        if used + w > cols && i > from {
+            out.push((from, i))
+            from = i
+            used = 0
+        }
+        used += w
+        i += size
+    }
+    out.push((from, text.len))
+    out
+}
+
+fn count_rows(text: str, width: u32, cols: u64) -> u64 {
+    let w = width.to_u64()
+    if w <= cols { return 1 }
+    if w == text.len { (w + cols - 1) / cols } else { text_rows(text, width, cols).len() }
+}
+
+/// Lo que se lee de una línea en un renglón de su JSON desplegado.
+struct JsonRow {
+    text: str,
+    width: u32,
+}
+
+struct Unfolded {
+    key: LineKey,
+    rows: Vec<JsonRow>,
+}
+
+// Los logs como los tiene el usuario.
+
+/// De qué se leen: de todos los pods de una carga o de uno.
+@derive(Eq)
+enum LogSubject {
+    Workload { kind: Kind, r#namespace: str, name: str },
+    Pod { r#namespace: str, name: str },
+}
+
+fn LogSubject.name(s: LogSubject) -> str {
+    match s {
+        .Workload { name, .. } | .Pod { name, .. } => name.clone(),
+    }
+}
+
+fn LogSubject.place(s: LogSubject) -> str {
+    match s {
+        .Workload { r#namespace, .. } | .Pod { r#namespace, .. } => r#namespace.clone(),
+    }
+}
+
+@derive(Eq)
+enum LogPick {
+    /// El principal de cada pod.
+    Main,
+    Named(str),
+    All,
+}
+
+@derive(Copy, Eq)
+enum LogTimes { Local, Utc, Hidden }
+
+/// Los desplegables de la barra.
+@derive(Copy, Eq)
+enum LogMenu { Containers, Times }
+
+/// Adónde lleva una tecla.
+@derive(Copy, Eq)
+enum LogStep { Up, Down, PageUp, PageDown, Home, End }
+
+@derive(Copy, Eq)
+enum LogDrag { None, Lines, Bar }
+
+/// Por dónde empieza lo que se ve: qué línea y cuánto de ella queda por encima.
+@derive(Copy)
+struct LogTop {
+    place: u64,
+    off: f32,
+}
+
+/// De una línea a otra, las dos incluidas. En `to` está el teclado.
+@derive(Copy)
+struct LogRange {
+    from: LineKey,
+    to: LineKey,
+}
+
+/// Lo que se va a guardar en un archivo.
+struct SaveJob {
+    dir: str,
+    /// Sin la terminación.
+    name: str,
+    text: str,
+}
+
+/// Lo último que ha dicho Venule de lo que ha hecho el usuario.
+@derive(Eq)
+enum LogSaid {
+    Copied(u64),
+    Saving,
+    Saved(str),
+    NotSaved,
+}
+
+struct Logs {
+    /// Lo elegido en la sección Logs.
+    picked: Option<LogSubject> = .None,
+    /// Se está eligiendo, con lo escrito y el resultado señalado.
+    choosing: bool = true,
+    choice_text: str = "",
+    choice_at: u64 = 0,
+
+    /// Lo que se está leyendo, y cambia con cada lectura que se empieza.
+    open: Option<LogSubject> = .None,
+    request: u64 = 0,
+    container: LogPick = .Main,
+    /// El intento anterior de cada contenedor en vez del de ahora.
+    previous: bool = false,
+    /// Las líneas que se piden de antes de abrirlo, entre todos los contenedores.
+    tail: u64 = LOG_TAIL,
+    board: LogBoard = LogBoard {},
+    sorter: LogSorter = LogSorter {},
+    buffer: LogBuffer = LogBuffer {},
+    /// Las que se han tirado sin llegar a la ventana.
+    skipped: u64 = 0,
+
+    query: str = "",
+    only_hits: bool = false,
+    only_errors: bool = false,
+    /// Los números de las líneas que coinciden, y de las que se enseñan si hay algún filtro puesto.
+    hits: Vec<u64> = Vec.new(),
+    shown: Vec<u64> = Vec.new(),
+    /// La coincidencia a la que se ha ido.
+    hit: Option<LineKey> = .None,
+
+    wrap: bool = true,
+    times: LogTimes = .Local,
+    /// Columnas que quedan a la izquierda, sin ajustar las líneas.
+    pan: u64 = 0,
+    menu: Option<LogMenu> = .None,
+
+    /// Se ve siempre el final. Si no, lo que se ve empieza en `at`, y `fresh` son las que han llegado detrás de
+    /// `seen`, que era entonces la última.
+    follow: bool = true,
+    at: LineKey = LineKey { at: 0, seq: 0 },
+    off: f32 = 0.0,
+    fresh: u64 = 0,
+    seen: LineKey = LineKey { at: 0, seq: 0 },
+    selected: Option<LogRange> = .None,
+    /// Lo que se está arrastrando con el ratón.
+    drag: LogDrag = .None,
+    unfolded: Vec<Unfolded> = Vec.new(),
+
+    said: Option<LogSaid> = .None,
+    /// Lo que hay que copiar y guardar: lo hacen la ventana y su tarea.
+    clip: Option<str> = .None,
+    save: Option<SaveJob> = .None,
+    /// Dónde se guardan.
+    dir: str = "",
+    /// Cada cuánto se mira si hay líneas nuevas: ver `pace_after`.
+    pace_ms: i64 = LOG_PACE_MIN,
+}
+
+const LOG_TAIL: u64 = 5_000
+// Cada vez que se mira se redibuja la ventana entera, así que con pocas líneas se mira menos.
+const LOG_PACE_MIN: i64 = 80
+const LOG_PACE_SLOW: i64 = 200
+const LOG_PACE_MAX: i64 = 1_000
+/// Con estas líneas de una vez ya son muchas.
+const LOG_MANY: u64 = 40
+
+fn Logs.sifting(l: Logs) -> bool { l.only_errors || (l.only_hits && l.query != "") }
+
+/// Cuántas líneas se enseñan, estén o no a la vista.
+fn Logs.count(l: Logs) -> u64 { if l.sifting() { l.shown.len() } else { l.buffer.lines.len() } }
+
+/// La que se enseña en el puesto `place`.
+fn Logs.line(l: Logs, place: u64) -> view LogLine {
+    l.buffer.lines[if l.sifting() { l.shown[place] - l.buffer.base } else { place }]
+}
+
+/// El primer puesto cuya línea no va antes que `key`.
+fn Logs.place_of(l: Logs, key: LineKey) -> u64 {
+    let low: u64 = 0
+    let high = l.count()
+    while low < high {
+        let middle = (low + high) / 2
+        if l.line(middle).key().before(key) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+// Qué líneas hay.
+
+/// Añade unas líneas ya ordenadas.
+fn Logs.put(mut l: Logs, move fresh: Vec<LogLine>) {
+    if fresh.len() == 0 { return }
+    if !l.follow {
+        for x in fresh { if l.seen.before(x.key()) && l.passes(x) { l.fresh += 1 } }
+    }
+    let changed = l.buffer.add(move fresh)
+    l.sieve(std.num.max(changed, l.buffer.base))
+    if l.unfolded.len() > 0 && l.buffer.lines.len() > 0 {
+        let first = l.buffer.lines[0].key()
+        l.unfolded.retain { u => !u.key.before(first) }
+    }
+    // De lo que ya no está no queda nada seleccionado.
+    if l.selected is .Some(r) && l.buffer.lines.len() > 0 {
+        let first = l.buffer.lines[0].key()
+        if r.from.before(first) && r.to.before(first) { l.selected = .None }
+    }
+}
+
+/// Vuelve a mirar qué líneas coinciden y cuáles se enseñan, desde la número `from`.
+fn Logs.sieve(mut l: Logs, from: u64) {
+    let (hits, shown) = (std.mem.take(mut l.hits), std.mem.take(mut l.shown))
+    keep_between(mut hits, l.buffer.base, from)
+    keep_between(mut shown, l.buffer.base, from)
+    let sifting = l.sifting()
+    if l.query != "" || sifting {
+        for i in from - l.buffer.base..l.buffer.lines.len() {
+            let x = l.buffer.lines[i]
+            let found = l.query != "" && l.finds(x)
+            let passes = (!l.only_errors || x.level == .Error) && (!l.only_hits || l.query == "" || found)
+            if passes && found { hits.push(l.buffer.base + i) }
+            if passes && sifting { shown.push(l.buffer.base + i) }
+        }
+    }
+    l.hits = hits
+    l.shown = shown
+}
+
+/// Deja los números de `from` a `to`, sin incluirlo.
+fn keep_between(mut numbers: Vec<u64>, from: u64, to: u64) {
+    while numbers.len() > 0 && numbers[numbers.len() - 1] >= to { let _ = numbers.try_pop() }
+    let gone: u64 = 0
+    while gone < numbers.len() && numbers[gone] < from { gone += 1 }
+    if gone > 0 { numbers.drop_front(gone) }
+}
+
+/// Lleva lo que se busca, en el texto o en el nombre de su pod. Lo que dice Venule no se busca.
+fn Logs.finds(l: Logs, x: LogLine) -> bool {
+    if x.note.is_some() { return false }
+    has_words(x.text, l.query) || has_words(l.label(x), l.query)
+}
+
+/// `text` lleva `words`, sin distinguir mayúsculas.
+fn has_words(text: str, words: str) -> bool {
+    try { let _ = std.text.find_fold_from(text, words, 0)?; true } catch { std.NotFound { .. } => false }
+}
+
+fn Logs.passes(l: Logs, x: LogLine) -> bool {
+    (!l.only_errors || x.level == .Error) && (!l.only_hits || l.query == "" || l.finds(x))
+}
+
+/// Cómo se llama en pantalla el contenedor de una línea.
+fn Logs.label(l: Logs, x: LogLine) -> str {
+    let i = x.who.to_u64()
+    if i < l.board.sources.len() { l.board.sources[i].label.clone() } else { "" }
+}
+
+/// Hay más de un contenedor, así que cada línea dice de cuál es.
+fn Logs.named(l: Logs) -> bool { l.board.sources.len() > 1 }
+
+// Por dónde va el usuario.
+
+fn Logs.unfolded_rows(l: Logs, key: LineKey) -> Option<u64> { l.unfolded.find_index { u => u.key == key } }
+
+/// Los renglones que ocupa la línea del puesto `place`.
+fn Logs.rows_at(l: Logs, place: u64, cols: u64) -> u64 {
+    let x = l.line(place)
+    let rows: u64 = if x.lost > 0 { 1 } else { 0 }
+    if l.unfolded.len() > 0 && l.unfolded_rows(x.key()) is .Some(i) {
+        for r in l.unfolded[i].rows { rows += if l.wrap { count_rows(r.text, r.width, cols) } else { 1 } }
+        return rows
+    }
+    rows + if l.wrap { count_rows(x.text, x.width, cols) } else { 1 }
+}
+
+fn Logs.height_at(l: Logs, place: u64, fit: LogFit) -> f32 { l.rows_at(place, fit.cols).to_f32() * LOG_ROW_H }
+
+/// Lo más abajo que se puede ir: con la última línea al final.
+fn Logs.bottom(l: Logs, fit: LogFit) -> LogTop {
+    let place = l.count()
+    let used: f32 = 0.0
+    while place > 0 {
+        place -= 1
+        used += l.height_at(place, fit)
+        if used >= fit.height { return LogTop { place, off: used - fit.height } }
+    }
+    LogTop { place: 0, off: 0.0 }
+}
+
+fn LogTop.below(a: LogTop, b: LogTop) -> bool { a.place > b.place || (a.place == b.place && a.off >= b.off) }
+
+/// Por dónde empieza lo que se ve ahora.
+fn Logs.top(l: Logs, fit: LogFit) -> LogTop {
+    let end = l.bottom(fit)
+    if l.follow { return end }
+    let place = l.place_of(l.at)
+    let here = LogTop { place, off: 0.0 }
+    if place < l.count() && l.line(place).key() == l.at {
+        here.off = std.f32.min(l.off, l.height_at(place, fit) - LOG_ROW_H)
+    }
+    if here.below(end) { end } else { here }
+}
+
+/// La última línea que asoma.
+fn Logs.last_seen(l: Logs, fit: LogFit) -> u64 {
+    let top = l.top(fit)
+    let place = top.place
+    let used = l.height_at(place, fit) - top.off
+    while place + 1 < l.count() && used < fit.height {
+        place += 1
+        used += l.height_at(place, fit)
+    }
+    place
+}
+
+/// Pone arriba esa línea y deja de seguir el final.
+fn Logs.stay(mut l: Logs, top: LogTop) {
+    if l.count() == 0 { return }
+    if l.follow {
+        l.fresh = 0
+        l.seen = l.buffer.lines[l.buffer.lines.len() - 1].key()
+    }
+    l.follow = false
+    l.at = l.line(top.place).key()
+    l.off = top.off
+}
+
+fn Logs.resume(mut l: Logs) {
+    l.follow = true
+    l.fresh = 0
+}
+
+/// Mueve lo que se ve `dy` puntos. Al llegar al final, lo vuelve a seguir.
+fn Logs.scroll(mut l: Logs, dy: f32, fit: LogFit) {
+    let count = l.count()
+    if count == 0 { return }
+    let end = l.bottom(fit)
+    let top = l.top(fit)
+    top.off += dy
+    while top.off < 0.0 && top.place > 0 {
+        top.place -= 1
+        top.off += l.height_at(top.place, fit)
+    }
+    top.off = std.f32.max(top.off, 0.0)
+    loop {
+        let h = l.height_at(top.place, fit)
+        if top.off < h || top.place + 1 >= count || top.below(end) { break }
+        top.off -= h
+        top.place += 1
+    }
+    if top.below(end) { l.resume() } else { l.stay(top) }
+}
+
+/// Mueve lo justo para que se vea entera la línea de ese puesto.
+fn Logs.reveal(mut l: Logs, place: u64, fit: LogFit) {
+    let top = l.top(fit)
+    l.stay(top)
+    if place < top.place || (place == top.place && top.off > 0.0) { return l.stay(LogTop { place, off: 0.0 }) }
+    let used: f32 = 0.0 - top.off
+    for i in top.place..place + 1 {
+        used += l.height_at(i, fit)
+        // Ya se sabe que no cabe: se pone la última, contando desde ella hacia arriba.
+        if used > fit.height { break }
+    }
+    if used <= fit.height { return }
+    let from = place
+    let need = l.height_at(place, fit)
+    while from > 0 && need < fit.height {
+        from -= 1
+        need += l.height_at(from, fit)
+    }
+    l.stay(LogTop { place: from, off: if place == from { 0.0 } else { std.f32.max(need - fit.height, 0.0) } })
+}
+
+/// Una tecla de moverse. Con `extend` la selección crece hasta donde llegue.
+fn Logs.go(mut l: Logs, step: LogStep, extend: bool, fit: LogFit) {
+    let count = l.count()
+    if count == 0 { return }
+    if step == .End && !extend {
+        l.selected = .None
+        return l.resume()
+    }
+    if step == .Home && !extend {
+        l.selected = .None
+        return l.stay(LogTop { place: 0, off: 0.0 })
+    }
+    let page = std.num.max((fit.height / LOG_ROW_H).to_u64(), 1)
+    let to: u64 = 0
+    match l.selected {
+        .Some(range) => {
+            let here = std.num.min(l.place_of(range.to), count - 1)
+            to = match step {
+                .Up => if here == 0 { 0 } else { here - 1 },
+                .Down => here + 1,
+                .PageUp => if here < page { 0 } else { here - page },
+                .PageDown => here + page,
+                .Home => 0,
+                .End => count - 1,
+            }
+            if to >= count && !extend {
+                l.selected = .None
+                return l.resume()
+            }
+        },
+        .None => match step {
+            .PageUp => return l.scroll(LOG_ROW_H - fit.height, fit),
+            .PageDown => return l.scroll(fit.height - LOG_ROW_H, fit),
+            .Down => {
+                let top = l.top(fit)
+                to = if top.off > 0.0 { top.place + 1 } else { top.place }
+            },
+            _ => to = l.last_seen(fit),
+        },
+    }
+    to = std.num.min(to, count - 1)
+    l.select(l.line(to).key(), extend)
+    l.reveal(to, fit)
+}
+
+/// Señala una línea o, con `extend`, desde la que lo estaba hasta esa.
+fn Logs.select(mut l: Logs, key: LineKey, extend: bool) {
+    let from = if extend && l.selected is .Some(range) { range.from } else { key }
+    l.selected = .Some(LogRange { from, to: key })
+}
+
+fn Logs.is_selected(l: Logs, x: LogLine) -> bool {
+    let .Some(range) = l.selected else { return false }
+    let (a, b) = if range.to.before(range.from) { (range.to, range.from) } else { (range.from, range.to) }
+    !x.key().before(a) && !b.before(x.key())
+}
+
+// Buscar y filtrar.
+
+fn Logs.search(mut l: Logs, move query: str) {
+    if query == l.query { return }
+    // Lo que no llevaba lo de antes tampoco lleva lo de ahora, que es más largo.
+    let narrower = l.query != "" && query.starts_with(l.query)
+    let old = std.mem.replace(mut l.query, move query)
+    l.hit = .None
+    if !narrower || old == "" { return l.sieve(l.buffer.base) }
+    let hits = std.mem.take(mut l.hits)
+    let left: Vec<u64> = [n for n in hits if l.finds(l.buffer.lines[n - l.buffer.base])]
+    if l.only_hits { l.shown = left.clone() }
+    l.hits = left
+}
+
+fn Logs.sift(mut l: Logs, only_errors: bool, only_hits: bool, fit: LogFit) {
+    // Se sigue viendo lo mismo, aunque a su alrededor falten líneas.
+    if !l.follow { l.stay(l.top(fit)) }
+    l.only_errors = only_errors
+    l.only_hits = only_hits
+    l.sieve(l.buffer.base)
+}
+
+/// El número de la coincidencia a la que se ha ido; 0 si aún no se ha ido a ninguna.
+fn Logs.hit_number(l: Logs) -> u64 {
+    let .Some(key) = l.hit else { return 0 }
+    let i = l.hit_from(key)
+    if i < l.hits.len() && l.buffer.lines[l.hits[i] - l.buffer.base].key() == key { i + 1 } else { 0 }
+}
+
+/// La primera coincidencia que no va antes que `key`.
+fn Logs.hit_from(l: Logs, key: LineKey) -> u64 {
+    let low: u64 = 0
+    let high = l.hits.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if l.buffer.lines[l.hits[middle] - l.buffer.base].key().before(key) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Va a la coincidencia siguiente o a la anterior, y tras la última, a la primera. La primera vez, desde lo que se ve.
+fn Logs.next_hit(mut l: Logs, back: bool, fit: LogFit) {
+    let n = l.hits.len()
+    if n == 0 { return }
+    let here = l.hit_number()
+    let i = if here > 0 {
+        if back { here + n - 2 } else { here }
+    } else if back {
+        let last = l.line(l.last_seen(fit)).key()
+        l.hit_from(last) + n - 1
+    } else {
+        l.hit_from(l.line(l.top(fit).place).key())
+    }
+    let key = l.buffer.lines[l.hits[i % n] - l.buffer.base].key()
+    l.hit = .Some(key)
+    let place = l.place_of(key)
+    let top = l.top(fit)
+    if place > top.place && place < l.last_seen(fit) { return l.stay(top) }
+    // Si no se veía, al medio.
+    let from = place
+    let above: f32 = 0.0
+    let wanted = std.f32.max(fit.height / 2.0 - LOG_ROW_H, 0.0)
+    while from > 0 && above < wanted {
+        from -= 1
+        above += l.height_at(from, fit)
+    }
+    let to = LogTop { place: from, off: std.f32.max(above - wanted, 0.0) }
+    let end = l.bottom(fit)
+    l.stay(if to.below(end) { end } else { to })
+}
+
+/// Despliega una línea de JSON o la recoge.
+fn Logs.fold(mut l: Logs, key: LineKey) {
+    if l.unfolded_rows(key) is .Some(i) {
+        let _ = l.unfolded.try_remove(i)
+        return
+    }
+    let place = l.place_of(key)
+    if place >= l.count() || l.line(place).key() != key || !l.line(place).json { return }
+    let rows: Vec<JsonRow> = Vec.new()
+    for text in unfold_json(l.line(place).text) {
+        let width = text_columns(text)
+        rows.push(JsonRow { text: text.clone(), width })
+    }
+    l.unfolded.push(Unfolded { key, rows })
+}
+
+fn text_columns(text: str) -> u32 {
+    let w: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        let b = std.text.byte(text, i)
+        let size = letter_size(b)
+        w += if b < 128 { 1 } else { std.text.char_width(std.text.Char(scalar_at(text, i, size))) }
+        i += size
+    }
+    w.to_u32()
+}
+
+// Sacarlos de aquí.
+
+/// La hora de una línea como se ve: `18:45:00`, o con el día delante si `day`. `offset` son los segundos que va
+/// por delante de UTC.
+fn log_clock(at: i64, offset: i64, day: bool) -> str {
+    let t = std.time.at_offset(std.time.Timestamp { ns: at }, offset)
+    let clock = "${two_digits(t.time.hour.to_u64())}:${two_digits(t.time.minute.to_u64())}:${two_digits(t.time.second.to_u64())}"
+    if day { "${two_digits(t.date.day.to_u64())}/${two_digits(t.date.month.to_u64())} $clock" } else { clock }
+}
+
+/// `2026-12-24T18:45:00.120Z`.
+fn log_stamp(at: i64) -> str {
+    let t = std.time.at_offset(std.time.Timestamp { ns: at }, 0)
+    let ms = (at % 1_000_000_000 / 1_000_000).to_u64()
+    let day = "${t.date.year}-${two_digits(t.date.month.to_u64())}-${two_digits(t.date.day.to_u64())}"
+    "${day}T${log_clock(at, 0, false)}.${if ms < 100 { "0" } else { "" }}${two_digits(ms)}Z"
+}
+
+/// Los segundos que hay que sumar a UTC para la hora que se enseña.
+fn Logs.offset(l: Logs, local: i64) -> i64 { if l.times == .Utc { 0 } else { local } }
+
+/// Una línea tal como se ve, en un solo renglón.
+fn Logs.push_seen(l: Logs, mut out: str, x: LogLine, local: i64) {
+    if out != "" { out.push("\n") }
+    if l.times != .Hidden { out.push("${log_clock(x.at, l.offset(local), false)} ") }
+    if l.named() { out.push("${l.label(x)} ") }
+    out.push(x.text)
+}
+
+fn Logs.selected_text(l: Logs, local: i64) -> str { l.copied(LogFit { cols: 1, height: 0.0 }, local).0 }
+
+/// Lo que se copia y cuántas líneas son: las seleccionadas o, si no hay, las que se ven.
+fn Logs.copied(l: Logs, fit: LogFit, local: i64) -> (str, u64) {
+    let out = ""
+    if l.count() == 0 { return (out, 0) }
+    let (from, to) = match l.selected {
+        .Some(r) => {
+            let (a, b) = if r.to.before(r.from) { (r.to, r.from) } else { (r.from, r.to) }
+            (l.place_of(a), std.num.min(l.place_of(b), l.count() - 1))
+        },
+        .None => (l.top(fit).place, l.last_seen(fit)),
+    }
+    let n: u64 = 0
+    for i in from..to + 1 {
+        if l.line(i).note.is_some() { continue }
+        l.push_seen(mut out, l.line(i), local)
+        n += 1
+    }
+    (out, n)
+}
+
+/// Todas las que se enseñan, estén o no a la vista, con su hora entera, su pod y su contenedor.
+fn Logs.whole_text(l: Logs) -> str {
+    let out = std.text.with_capacity(std.num.min(l.buffer.bytes, LOG_BYTES_MAX))
+    for i in 0..l.count() {
+        let x = l.line(i)
+        if x.note.is_some() { continue }
+        out.push(log_stamp(x.at))
+        let who = x.who.to_u64()
+        if who < l.board.sources.len() { out.push(" ${clean(l.board.sources[who].pod)} ${clean(l.board.sources[who].container)}") }
+        out.push(" ")
+        out.push(x.text)
+        out.push("\n")
+    }
+    out
+}

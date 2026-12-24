@@ -1,0 +1,193 @@
+/// Tests de cómo se lee un log: de bytes a líneas, colores, niveles, JSON y los contenedores de un pod.
+namespace venule
+
+/// Las líneas que salen de unos trozos, como `texto` o `texto+LO QUE FALTA`.
+fn lines_from(chunks: Vec<str>) -> str {
+    let r = LineReader {}
+    let out: Vec<str> = Vec.new()
+    for c in chunks {
+        r.feed(c) { raw, lost => out.push(if lost == 0 { std.text.from_utf8_lossy(raw) } else { "${raw.len}+$lost" }) }
+    }
+    r.finish() { raw, lost => out.push(if lost == 0 { std.text.from_utf8_lossy(raw) } else { "${raw.len}+$lost" }) }
+    std.text.join(out, "|")
+}
+
+fn a_line(raw: [u8]) -> LogLine { read_line(raw, 0, 7) }
+
+/// `desde-hasta:color`, uno por tramo.
+fn hues_of(l: LogLine) -> str { std.text.join(["${h.from}-${h.to}:${h.ink}" for h in l.hues], " ") }
+
+test "lines are put together however they are cut" {
+    assert lines_from(["uno\ndo", "s\ntr", "", "es\n"]) == "uno|dos|tres"
+    assert lines_from(["\n\na\n"]) == "||a"
+    assert lines_from(["sin salto"]) == "sin salto"
+    assert lines_from([""]) == ""
+}
+
+test "a line of 1 MB does not pile up in memory and says how much is missing" {
+    let r = LineReader {}
+    let piece = std.text.repeat("x", 64 * 1024)
+    let seen: Vec<str> = Vec.new()
+    for _ in 0..16u64 {
+        r.feed(piece) { raw, lost => seen.push("${raw.len}+$lost") }
+        assert r.line.len() <= RAW_LINE_MAX
+    }
+    r.feed("\nfin\n") { raw, lost => seen.push("${raw.len}+$lost") }
+    assert std.text.join(seen, " ") == "$RAW_LINE_MAX+${1024 * 1024 - RAW_LINE_MAX} 3+0"
+}
+
+test "a long line keeps 16 KB, whole letters, and counts the rest" {
+    let text = std.text.repeat("ñ", 9_000)
+    let l = a_line("2026-12-24T18:45:00Z a$text")
+    // Una letra partida no se enseña a medias.
+    assert l.text.len == LOG_LINE_MAX - 1
+    assert l.lost == 18_001 - (LOG_LINE_MAX - 1)
+    assert !l.text.contains("\u{FFFD}")
+    let exact = a_line("2026-12-24T18:45:00Z ${std.text.repeat("x", LOG_LINE_MAX)}")
+    assert exact.lost == 0 && exact.text.len == LOG_LINE_MAX
+}
+
+test "the time of the server is read to the nanosecond, in any zone" {
+    let l = a_line("2026-12-24T18:45:00.123456789Z hola mundo")
+    assert l.at == 1_798_137_900_123_456_789
+    assert l.text == "hola mundo"
+    assert a_line("2026-12-24T19:45:00.123456789+01:00 hola").at == l.at
+    // Sin hora, la de la línea de antes; y no se pierde nada.
+    let bare = a_line("hola mundo")
+    assert bare.at == 7 && bare.text == "hola mundo"
+    let empty = a_line("2026-12-24T18:45:00Z ")
+    assert empty.text == "" && empty.at == 1_798_137_900_000_000_000
+    assert a_line("2026-12-24T18:45:00Z dos\r").text == "dos"
+}
+
+test "the 16 basic colours are read and every other sequence goes away" {
+    let l = a_line("2026-12-24T18:45:00Z a\u{1b}[31mrojo\u{1b}[0m b \u{1b}[1;92mverde\u{1b}[39mc")
+    assert l.text == "arojo b verdec"
+    assert hues_of(l) == "1-5:1 8-13:10"
+    let odd = a_line("\u{1b}[38;5;3mx\u{1b}[38;5;200my\u{1b}[38;2;1;2;3mz\u{1b}[44mw\u{1b}[2J\u{1b}[?25l!")
+    assert odd.text == "xyzw!"
+    assert hues_of(odd) == "0-1:3"
+    let link = a_line("\u{1b}]8;;http://x\u{1b}\\ver\u{1b}]8;;\u{7}!")
+    assert link.text == "ver!"
+    // El color que no se cierra llega hasta el final.
+    assert hues_of(a_line("\u{1b}[33mfin")) == "0-3:3"
+}
+
+test "control bytes are shown harmless" {
+    assert a_line("a\u{7}b\u{0}c\u{7f}d").text == "a^Gb^@c^?d"
+    assert a_line("a\rb").text == "a^Mb"
+    assert a_line("a\tb").text == "a       b"
+    assert a_line("a\u{202e}b\u{200b}c\u{85}d").text == "a<U+202E>b<U+200B>c<U+0085>d"
+    // Una secuencia a medias no se traga lo que viene detrás de ella en otra línea.
+    assert a_line("a\u{1b}").text == "a^["
+    assert !a_line("a\u{1b}[31").text.contains("\u{1b}")
+}
+
+test "bytes that are not UTF-8 become the replacement character" {
+    let raw: Vec<u8> = [97, 0xff, 98, 0xc3]
+    let l = a_line(raw.view_of())
+    assert l.text == "a\u{FFFD}b\u{FFFD}"
+    assert l.width == 4
+}
+
+test "the width counts columns and not bytes" {
+    assert a_line("ñandú").width == 5
+    assert a_line("日本").width == 4
+    assert a_line("abc").width == 3
+}
+
+fn level_word(text: str) -> str {
+    let l = a_line(text)
+    let word = l.text[l.level_from.to_u64()..l.level_to.to_u64()].clone()
+    match l.level {
+        .Plain => "-",
+        .Warn => "aviso $word",
+        .Error => "error $word",
+    }
+}
+
+test "levels are only the words that are there" {
+    assert level_word("ERROR falta la clave") == "error ERROR"
+    assert level_word("2026 [main] WARN lento") == "aviso WARN"
+    assert level_word("time=x level=error msg=y") == "error error"
+    assert level_word(r#"{"level":"warn","msg":"x"}"#) == "aviso warn"
+    assert level_word(r#"{"severity": "ERROR"}"#) == "error ERROR"
+    assert level_word("2026/12/24 [error] 31#31: x") == "error error"
+    assert level_word("error: no se puede") == "error error"
+    assert level_word("panic: runtime error") == "error panic"
+    assert level_word("Warning: viejo") == "aviso Warning"
+    // Esto no es un nivel.
+    assert level_word("0 errors, no error found") == "-"
+    assert level_word(r#"{"error":null}"#) == "-"
+    assert level_word("ERROR_CODE=0 TERRORES") == "-"
+    assert level_word("GET /error 200") == "-"
+    assert level_word("${std.text.repeat("x ", 400)}ERROR") == "-"
+}
+
+test "a JSON line unfolds without touching its values" {
+    let l = a_line(r#"{"n":12345678901234567890,"s":"a, {b}: \"c\"","v":[1,{"x":null}],"e":{},"l":[]}"#)
+    assert l.json
+    assert std.text.join(unfold_json(l.text), "\n") == std.text.join([
+        "{", r#"  "n": 12345678901234567890,"#, r#"  "s": "a, {b}: \"c\"","#, r#"  "v": ["#, "    1,", "    {",
+        r#"      "x": null"#, "    }", "  ],", r#"  "e": {},"#, r#"  "l": []"#, "}",
+    ], "\n")
+    for text in ["{sin comillas}", "[INFO] hola]", r#"{"a":1} y más"#, "{}", "[]", "hola", r#"{"a":1"#] { assert !a_line(text).json }
+}
+
+test "a JSON of thousands of levels stays small" {
+    let deep = "${std.text.repeat("[", 8_000)}${std.text.repeat("]", 8_000)}"
+    let total: u64 = 0
+    for row in unfold_json(deep) { total += row.len }
+    assert total < 2_000_000
+}
+
+test "the containers of a pod, with the sidecars and the ones that start it" {
+    let pods = parse_log_pods(r#"{"items":[{
+        "metadata":{"name":"web-1","creationTimestamp":"2026-12-24T18:45:00Z","annotations":{"kubectl.kubernetes.io/default-container":"web"}},
+        "spec":{"initContainers":[{"name":"migrar"},{"name":"malla","restartPolicy":"Always"}],"containers":[{"name":"proxy"},{"name":"web"}]},
+        "status":{"phase":"Running",
+            "initContainerStatuses":[{"name":"migrar","state":{"terminated":{"exitCode":0,"reason":"Completed"}}},{"name":"malla","state":{"running":{}}}],
+            "containerStatuses":[{"name":"proxy","state":{"running":{}}},
+                {"name":"web","restartCount":4,"state":{"waiting":{"reason":"CrashLoopBackOff"}},"lastState":{"terminated":{"exitCode":1,"reason":"Error"}}}]}},
+        {"metadata":{"name":"web-2","deletionTimestamp":"2026-12-24T18:45:00Z"},"spec":{"containers":[{"name":"proxy"}]},"status":{"phase":"Pending"}}
+    ]}"#)?
+    assert pods.len() == 2
+    let p = pods[0]
+    assert p.name == "web-1" && p.main == "web" && p.created_at == 1_798_137_900 && !p.leaving
+    assert std.text.join([c.name.clone() for c in p.containers], " ") == "proxy web malla migrar"
+    assert p.containers[0].role == .Main && p.containers[2].role == .Sidecar && p.containers[3].role == .Init
+    assert p.containers[1].restarts == 4 && p.containers[1].last == .Some(("Error", 1)) && p.containers[0].last is .None
+    assert p.containers[1].state == .Waiting("CrashLoopBackOff")
+    assert p.containers[0].state == .Running
+    assert p.containers[3].state == .Ended("Completed", 0)
+    // Sin la anotación, el primero; y sin estado todavía, esperando.
+    assert pods[1].main == "proxy" && pods[1].leaving
+    assert pods[1].containers[0].state == .Waiting("")
+    assert (try parse_log_pods("no es json")) is .Err(_)
+}
+
+fn status_body(message: str) -> str { r#"{"kind":"Status","message":"MSG","code":400}"#.replace("MSG", message) }
+
+test "every way of not giving a log is told apart" {
+    assert log_refusal(403, "x") == .Denied
+    assert log_refusal(404, status_body("pods x not found")) == .PodGone
+    assert log_refusal(400, status_body("container app in pod x is waiting to start: ContainerCreating")) == .Waiting("ContainerCreating")
+    assert log_refusal(400, status_body("container app in pod x is waiting to start: trying and failing to pull image")) == .Waiting("ImagePullBackOff")
+    assert log_refusal(400, status_body("container nada is not valid for pod x")) == .WrongContainer
+    assert log_refusal(400, status_body("previous terminated container app in pod x not found")) == .NoPrevious
+    assert log_refusal(500, status_body("Get https://10.0.0.1:10250/x: dial tcp: i/o timeout")) == .Failed("Get https://10.0.0.1:10250/x: dial tcp: i/o timeout")
+    assert log_refusal(502, "<html>") == .Failed("")
+}
+
+test "a level behind any letter is looked for without cutting that letter" {
+    for letter in ["é", "日", "🚀", "\u{FFFD}", "\u{202e}"] {
+        for n in 0..12u64 {
+            for pad in ["", "a", "ab", "abc"] {
+                let text = "${std.text.repeat(letter, n)}$pad"
+                assert level_word("$text error") == "-" || n == 0
+                assert level_word("$text level=error") == "error error"
+                assert level_word("$text WARN ${std.text.repeat(letter, 200)}") == "aviso WARN"
+            }
+        }
+    }
+}

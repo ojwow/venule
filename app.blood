@@ -1,0 +1,703 @@
+/// Estado de la ventana y cómo cambia. Nada de esto espera ni usa servicios.
+namespace venule
+
+/// Con qué se ha pulsado algo. Con el ratón el foco no se mueve, para no dejar un marco donde nadie
+/// lo ha llevado.
+@derive(Copy, Eq)
+enum Hand { Mouse, Keys }
+
+@derive(Eq)
+enum Msg {
+    /// Lleva el número de `State.tick`. Uno con otro número ya no pide el siguiente.
+    Tick(u64),
+    /// Va a otra pantalla. Con el teclado, el foco pasa a ella.
+    Go(Route, Hand),
+    /// Pliega o despliega un grupo del menú.
+    Fold(Text),
+    /// Saca o guarda el menú, que con la ventana estrecha no está siempre a la vista.
+    ToggleMenu(Hand),
+    /// El teclado pasa a este control.
+    Focus(ui.Id),
+    SwitchTheme,
+    /// Abre el buscador. Al cerrarlo, el teclado vuelve a este control.
+    OpenFinder(ui.Id),
+    CloseFinder,
+    /// Lo escrito en el buscador.
+    Find(str),
+    /// Señala un resultado del buscador.
+    FinderAt(u64),
+    /// Lo escrito en el filtro de la lista abierta.
+    Filter(str),
+    /// Borra el filtro y deja el teclado en él.
+    ClearFilter,
+    /// El teclado entra en el filtro o sale de él.
+    Typing(bool),
+    SortBy(Sort),
+    /// Vacío: todos los namespaces.
+    PickNamespace(str),
+    ClosePicker,
+    /// Abre el desplegable, en una ventana de este alto. Sus opciones se buscan entonces y no en cada fotograma.
+    OpenPicker(f32),
+    /// El teclado pasa a esta opción del desplegable, que se abre si no lo estaba, y sus
+    /// opciones suben lo indicado.
+    FocusOption(str, f32),
+    ScrollPicker(f32),
+    /// La lista abierta se ha movido.
+    Scroll(Spot),
+    /// El teclado pasa a esta fila y la lista sube lo indicado.
+    FocusRow(str, Spot),
+    /// Va a donde lleve esta fila o, si no lleva a ningún sitio, la despliega o la recoge.
+    OpenRow(str, Spot, Hand),
+    /// Despliega esta fila ahí mismo, o la recoge.
+    Unfold(str, Spot, bool),
+    /// El usuario está en la lista abierta, o deja de estarlo.
+    Touch(Touch, Spot),
+    /// Lo que pasa dentro de Latido.
+    Latido(LatidoMsg),
+    /// Lo que pasa dentro de las pantallas de operadores.
+    Operators(OperatorMsg),
+    /// Lo que pasa dentro de los logs.
+    Logs(LogsMsg),
+    /// Lo que pasa dentro del detalle de una carga.
+    Detail(DetailMsg),
+    /// Lo que pasa dentro de Eventos.
+    Events(EventMsg),
+    /// Cierra lo último que se abrió: el panel o, si no hay, la carga.
+    Back,
+    /// Vuelve a donde se abrió la carga, haya o no un panel abierto.
+    Leave,
+}
+
+// Cada tick redibuja la ventana entera, así que sin nada pendiente van espaciados.
+/// Esperando una respuesta.
+const TICK_MS: i64 = 100
+/// Sin esperar nada.
+const IDLE_TICK_MS: i64 = 1_000
+/// El primero después de pedir algo con un clic.
+const CLICK_TICK_MS: i64 = 40
+
+/// Una lista del clúster, como llegó la última vez.
+struct Listing<T> {
+    items: Vec<T> = Vec.new(),
+    /// El único namespace que hay permiso para ver; vacío si se ven todos.
+    only: str = "",
+    /// Cuándo se leyó, en segundos Unix; 0 si aún no ha llegado.
+    last_ok: i64 = 0,
+    /// Por qué falló la última vez.
+    error: Option<KubeError> = .None,
+}
+
+struct State {
+    theme: Theme = Theme.of(true),
+    lang: Lang = .Es,
+    /// El tema que toca. Si no es el que hay, la ventana lo cambia: aquí no se pueden pintar iconos.
+    want_dark: bool = true,
+    /// Lo ha elegido el usuario, así que ya no sigue al sistema.
+    theme_picked: bool = false,
+
+    route: Route = .Latido,
+    /// Los grupos del menú plegados.
+    folded: Vec<Text> = Vec.new(),
+    /// El menú está sacado. Solo cuenta con la ventana estrecha.
+    menu_open: bool = false,
+    /// El buscador: lo escrito y el resultado señalado.
+    finder_open: bool = false,
+    finder_text: str = "",
+    finder_at: u64 = 0,
+    /// Dónde estaba el teclado al abrirlo.
+    finder_from: ui.Id = ui.Id.none(),
+
+    /// Las cargas, en el orden en que se enseñan.
+    deployments: Listing<Workload> = Listing {},
+    statefulsets: Listing<Workload> = Listing {},
+    daemonsets: Listing<Workload> = Listing {},
+    jobs: Listing<JobRow> = Listing {},
+    cronjobs: Listing<CronRow> = Listing {},
+    /// Solo si está en `wanted`.
+    hpas: Listing<HpaRow> = Listing {},
+    nodes: Listing<NodeRow> = Listing {},
+    /// Como `hpas`. Si `more_pods`, el clúster tiene más de los que hay aquí.
+    pods: Listing<PodRow> = Listing {},
+    more_pods: bool = false,
+    events: Events = Events {},
+    /// Lo último que ha cambiado en cada carga, y lo que no se ha podido leer de ello.
+    latest: Listing<LatestVersion> = Listing {},
+    /// El namespace de cada carga que no ha cambiado desde que se creó: no salen en el historial, solo se cuentan.
+    latest_unchanged: Vec<str> = Vec.new(),
+    latest_failed: Vec<KubeError> = Vec.new(),
+    /// El uso de los nodos, que `place_usage` pone en `nodes`.
+    usage: Listing<NodeUsage> = Listing {},
+    operators: Operators = Operators {},
+    /// Las listas que necesita la pantalla abierta, además de las que se piden siempre
+    /// (`LATIDO_LISTS`). Las pone cada `Route`, y al cambiarlas se empiezan o se dejan de pedir.
+    wanted: Vec<ListKind> = Vec.new(),
+    namespace_filter: str = "",
+    /// La lista abierta o, con una carga abierta, la de detrás. De qué sección es y las de las demás.
+    table: Table = Table {},
+    table_of: Text = .Latido,
+    tables: Vec<(Text, Table)> = Vec.new(),
+    /// El teclado está en el filtro, así que las letras son texto y no órdenes.
+    typing: bool = false,
+    /// Desde dónde se ha abierto la carga, si no es desde su lista. Ahí se vuelve.
+    came_from: Option<Route> = .None,
+    /// El desplegable de namespaces está abierto.
+    picker_open: bool = false,
+    picker_scroll: f32 = 0.0,
+    /// El contexto de kubectl; vacío si no hay conexión.
+    cluster: str = "",
+    /// Segundos que la hora local va por delante de UTC.
+    utc_offset: i64 = 0,
+    /// El proxy ha muerto. Todo lo demás falla por eso, así que es lo único que se dice.
+    proxy_gone: bool = false,
+
+    /// La carga abierta y lo que se sabe de ella.
+    detail: Detail = Detail {},
+    /// Latido como lo tiene el usuario.
+    latido: Latido = Latido {},
+    /// Los logs abiertos.
+    logs: Logs = Logs {},
+    /// Lo que se ha visto de cada carga: lo de otras veces, cuando se acaba de leer (`history_read`), y lo de
+    /// ahora. Mientras, lo nuevo se guarda también en `early`, para ponerlo detrás.
+    history: History = History {},
+    history_read: bool = false,
+    early: Vec<Entry> = Vec.new(),
+    /// Se está guardando en el disco.
+    history_saved: bool = true,
+    /// Cuándo se olvidó lo viejo por última vez.
+    history_cut: i64 = 0,
+
+    /// Número del último tick pedido, el único que cuenta.
+    tick: u64 = 0,
+    /// Reloj monótono del último mensaje.
+    now_ns: u64 = 0,
+    /// La última hora que se supo, en segundos Unix, y el reloj monótono de entonces. La dan las
+    /// respuestas, porque el monótono se para con el PC suspendido.
+    clock_at: i64 = 0,
+    clock_ns: u64 = 0,
+}
+
+fn State.new() -> State { State {} }
+
+/// Para cuando no se ha podido ni abrir la conexión.
+fn State.failed(error: KubeError) -> State {
+    let s = State {}
+    fail_all(mut s, error)
+    s
+}
+
+/// La hora en segundos Unix. Solo vale si ya ha llegado alguna lista o su fallo.
+fn State.now(s: State) -> i64 { s.clock_at + ((s.now_ns - s.clock_ns) / 1_000_000_000).to_i64() }
+
+/// Se ha pedido algo que aún no ha llegado. Los refrescos de las listas no cuentan: los pide
+/// su tarea por su cuenta.
+fn State.waiting(s: State) -> bool {
+    s.first_time(.Deployments) || s.first_time(s.route.lists()[0]) || s.reading_pods() || s.detail.graph_pending || s.detail.events_pending || s.detail.versions.pending
+}
+
+/// Una lista de la que aún no se sabe nada.
+fn State.first_time(s: State, list: ListKind) -> bool {
+    let info = s.list_info(list)
+    info.last_ok == 0 && info.error is .None
+}
+
+/// Van llegando las páginas de los pods. Con el máximo, ya no llegan más.
+fn State.reading_pods(s: State) -> bool {
+    s.route == .Pods && s.more_pods && s.pods.error is .None && s.pods.items.len() < POD_LIMIT
+}
+
+/// La lista que hay detrás: la abierta o, con una carga abierta, a la que se vuelve.
+fn State.behind(s: State) -> Route {
+    // Los objetos de un recurso son una lista, aunque su sección sea la de los recursos.
+    if s.route == .Objects { return .Objects }
+    if s.came_from is .Some(route) { return route.clone() }
+    s.route.section().route.clone()
+}
+
+/// Lo que se sabe de una lista, sea de lo que sea.
+struct ListInfo {
+    last_ok: i64 = 0,
+    error: Option<KubeError> = .None,
+    only: str = "",
+}
+
+fn Listing.info<T>(l: Listing<T>) -> ListInfo {
+    ListInfo { last_ok: l.last_ok, error: l.error.clone(), only: l.only.clone() }
+}
+
+fn State.list_info(s: State, list: ListKind) -> ListInfo {
+    match list {
+        .Deployments => s.deployments.info(),
+        .StatefulSets => s.statefulsets.info(),
+        .DaemonSets => s.daemonsets.info(),
+        .Jobs => s.jobs.info(),
+        .CronJobs => s.cronjobs.info(),
+        .Hpas => s.hpas.info(),
+        .Nodes => s.nodes.info(),
+        .Pods => s.pods.info(),
+        .NodeUsage => s.usage.info(),
+        .Events => s.events.all.info(),
+        .Versions => s.latest.info(),
+        .Services | .Ingresses | .ReplicaSets | .Revisions => ListInfo {},
+        .Operators | .Releases | .Crds | .Objects => s.operators.info(list),
+    }
+}
+
+/// Las tres listas que se piden más a menudo: son las primeras en notar que el clúster no contesta.
+const QUICK_LISTS: [ListKind; 3] = [.Deployments, .StatefulSets, .DaemonSets]
+
+/// Un fallo de la conexión o de la sesión, no de una lista.
+fn is_outage(e: KubeError) -> bool {
+    match e {
+        .NoKubectl | .NoSetpriv | .NoPrivateDir | .NoContext | .NoProxy { .. } => true,
+        .ProxyGone | .Unreachable | .Login => true,
+        .Forbidden { .. } | .Missing { .. } | .Unavailable { .. } | .Kubectl { .. } | .Expired | .BadData => false,
+    }
+}
+
+/// Por qué no hay conexión, si no la hay: no va ninguna de las listas rápidas o, en una pantalla de
+/// una sola lista, no va esa. Que falle una de varias no basta.
+fn State.outage(s: State) -> Option<KubeError> {
+    let own = s.route.lists()
+    if own.len() == 1 && s.list_info(own[0]).error is .Some(e) && is_outage(e) { return .Some(e.clone()) }
+    let found: Option<KubeError> = .None
+    for list in QUICK_LISTS {
+        let .Some(e) = s.list_info(list).error else { return .None }
+        if is_outage(e) { found = .Some(e.clone()) }
+    }
+    found
+}
+
+/// De cuándo es lo más viejo que enseña la pantalla abierta, que siempre tiene al menos el menú;
+/// 0 si aún no ha llegado nada.
+fn State.data_at(s: State) -> i64 {
+    if s.route is .Detail { .. } && s.detail.graph.is_some() { return s.detail.graph_at }
+    let own = s.oldest(s.route.lists().view_of())
+    if own != 0 { own } else { s.oldest(QUICK_LISTS) }
+}
+
+fn State.oldest(s: State, lists: [ListKind]) -> i64 {
+    let out: i64 = 0
+    for list in lists {
+        let at = s.list_info(list).last_ok
+        if at != 0 && (out == 0 || at < out) { out = at }
+    }
+    out
+}
+
+/// Las cargas de un tipo, como llegaron la última vez.
+fn State.workloads(s: State, kind: Kind) -> [Workload] from { s } {
+    match kind {
+        .Deployment => s.deployments.items.view_of(),
+        .StatefulSet => s.statefulsets.items.view_of(),
+        .DaemonSet => s.daemonsets.items.view_of(),
+    }
+}
+
+/// El `on` de la ventana. El tick en vigor pide el siguiente; el primero lo
+/// pone quien la abre. Un clic que pide algo adelanta el siguiente y deja sin efecto el que
+/// había, así que nunca hay dos cadenas de ticks.
+fn on(
+    mut s: State,
+    move msg: Msg,
+    replies: std.sync.Channel<Reply>,
+    jobs: std.sync.Channel<Job>,
+    wanted: std.sync.Mutex<Vec<ListKind>>,
+    scribe: std.sync.Mutex<Scribe>,
+    move cmds: ui.Cmds<Msg>,
+) -> ui.Cmds<Msg> {
+    take_notes(mut s, scribe.with { mut w => std.mem.take(mut w.trail) })
+    if msg is .OpenPicker(h) { msg = open_picker(s, h) }
+    let live = msg is .Tick(n) && n == s.tick
+    let asked = s.detail.request + s.detail.events_request + s.logs.request
+    let asked_lists = s.wanted.clone()
+    let asked_versions = s.detail.versions.pending
+    let before = s.route.clone()
+    let by_keys = msg is .OpenRow(_, _, .Keys) || msg is .Latido(.Open(_, _, _, .Keys))
+    let restyled = msg is .Latido(.Range(_) | .Only(_) | .By(_) | .Fold(_) | .Whole(_))
+    let leaving = msg is .Leave || (msg is .Back && !s.panel_open())
+    let box_at: Option<u64> = if msg is .Tick(_) { s.box_at() } else { .None }
+    let was_on = if msg is .Tick(_) && s.table.index_of(s.table.selected) is .Some(_) { s.table.selected.clone() } else { "" }
+    match msg {
+        .Focus(id) => cmds.focus(id),
+        .OpenFinder(_) => cmds.focus(finder_field_id()),
+        .CloseFinder => cmds.focus(s.finder_from),
+        // En los logs, si hay que elegir, donde se escribe.
+        .Go(route, .Keys) => cmds.focus(if route == .Logs && s.logs.choosing { log_choice_id() } else { page_id(route) }),
+        .ToggleMenu(.Keys) => cmds.focus(if s.menu_open { menu_button_id() } else { nav_id(true, menu()[0].sections[0].title) }),
+        .FocusRow(key, _) => cmds.focus(row_id(key)),
+        .Latido(.FocusStrip(key, _, _)) => cmds.focus(row_id(key)),
+        .Latido(.OpenChoice(_)) => cmds.focus(choice_id(s.latido.by)),
+        .Latido(.CloseChoice) | .Latido(.By(_)) => cmds.focus(s.latido.button),
+        .Latido(.FocusChoice(by)) => cmds.focus(choice_id(by)),
+        .ClearFilter => cmds.focus(filter_id()),
+        .FocusOption(name, _) => cmds.focus(option_id(name)),
+        .PickNamespace(_) | .ClosePicker => cmds.focus(picker_id()),
+        .Operators(m) => if operator_focus(s, m) is .Some(id) { cmds.focus(id) },
+        .Logs(m) => if logs_focus(s, m) is .Some(id) { cmds.focus(id) },
+        .Detail(.Show(tab, .Keys)) => cmds.focus(tab_id(tab)),
+        .Detail(.Focus(key, _)) => cmds.focus(box_id(key)),
+        .Detail(.FocusPanel) => cmds.focus(panel_body_id()),
+        .Events(.OfWorkload(.Keys)) => cmds.focus(page_id(.Events)),
+        // El teclado vuelve a la caja del panel que se cierra, si sigue en el mapa.
+        .Detail(.FocusRow(key, _)) => cmds.focus(panel_row_id(key)),
+        // La fila desaparece con su lista: el teclado sigue en el panel.
+        .Detail(.OpenRow(_, _)) => cmds.focus(panel_body_id()),
+        .Back => if s.panel_open() {
+            let key = s.detail.open.clone() ?? ""
+            cmds.focus(if s.detail.group is .Some(_) { panel_row_id(key) } else if s.has_box(key) { box_id(key) } else { page_id(s.route) })
+        },
+        _ => (),
+    }
+    update(mut s, move msg, replies, jobs, std.perf.now_ns())
+    tend_logs(mut s, scribe, live)
+    // Solo `run_window` puede copiar.
+    if s.logs.clip.is_some() { cmds.quit() }
+    if s.route != before {
+        // Un CronJob abierto desde Latido es una fila de su lista.
+        if by_keys { cmds.focus(if s.route == .CronJobs { row_id(s.table.selected) } else { page_id(s.route) }) }
+        if leaving { cmds.focus(s.landing()) }
+    }
+    if box_at is .Some(i) { follow_box(mut s, i, mut cmds) }
+    if was_on != "" && s.table.index_of(was_on) is .None { follow_heir(mut s, was_on, mut cmds) }
+    leave_errands(mut s, scribe)
+    wanted.with { mut w => w = s.wanted.clone() }
+    if restyled {
+        let look = s.latido.look()
+        scribe.with { mut w => w.ink.push(Ink.Look(look.clone())) }
+    }
+    // `run_window` pone el tema nuevo y sigue con la misma ventana.
+    if s.want_dark != s.theme.dark { cmds.quit() }
+    let clicked = s.detail.request + s.detail.events_request + s.logs.request != asked || (s.detail.versions.pending && !asked_versions) || (s.wanted != asked_lists && s.waiting())
+    if live || clicked {
+        let wait = if clicked { CLICK_TICK_MS } else if s.waiting() { TICK_MS } else { IDLE_TICK_MS }
+        if s.logs.open.is_some() { wait = std.num.min(wait, s.logs.pace_ms) }
+        s.tick += 1
+        cmds.after(std.time.millis(wait), Msg.Tick(s.tick))
+    }
+    move cmds
+}
+
+/// Dónde va el teclado al volver a una lista: a la fila de la que se salió o, si no se ve, al nombre de la pantalla.
+fn State.landing(s: State) -> ui.Id {
+    // De una carga que se ha borrado mientras tanto solo se dibuja el enlace para volver.
+    if s.route is .Detail { .. } { return if s.detail.selected is .None { back_id() } else { page_id(s.route) } }
+    let (seen, key) = if s.route == .Latido { (s.latido.selected_in_view(), s.latido.selected.clone()) } else { (s.table.selected_in_view(), s.table.selected.clone()) }
+    if seen { row_id(key) } else { page_id(s.route) }
+}
+
+fn State.has_box(s: State, key: str) -> bool {
+    let .Some(g) = s.detail.graph else { return false }
+    g.index_of(key).is_some()
+}
+
+/// El sitio en el mapa de la caja que tiene el teclado, si la tiene alguna.
+fn State.box_at(s: State) -> Option<u64> {
+    let .Some(g) = s.detail.graph else { return .None }
+    g.index_of(s.detail.at)
+}
+
+/// Si la caja `i`, en la que estaba el teclado, ya no existe, pasa a la que ocupa su sitio.
+fn follow_box(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) {
+    if s.detail.at == "" || s.box_at() is .Some(_) { return }
+    let .Some(g) = s.detail.graph else { return }
+    let was = box_id(s.detail.at)
+    let heir = g.nodes[std.num.min(i, g.nodes.len() - 1)].key.clone()
+    s.detail.at = heir.clone()
+    s.detail.follow = heir.clone()
+    if s.finder_open { if s.finder_from == was { s.finder_from = box_id(heir) } } else { cmds.focus(box_id(heir)) }
+}
+
+/// Cada cuánto se olvida lo viejo del historial.
+const FORGET_SECS: i64 = 6 * 3600
+
+/// Recoge lo que han apuntado las tareas.
+fn take_notes(mut s: State, move notes: Vec<Entry>) {
+    for e in move notes {
+        if !s.history_read { s.early.push(e.clone()) }
+        s.history.apply(move e)
+    }
+    if s.history_read && s.now() - s.history_cut > FORGET_SECS {
+        s.history_cut = s.now()
+        s.history.forget(s.history_cut - KEPT_SECS)
+    }
+}
+
+/// `now_ns` es el reloj monótono, que nunca retrocede.
+fn update(
+    mut s: State,
+    move msg: Msg,
+    replies: std.sync.Channel<Reply>,
+    jobs: std.sync.Channel<Job>,
+    now_ns: u64,
+) {
+    s.now_ns = now_ns
+    match move msg {
+        .Tick(_) => receive(mut s, replies, jobs),
+        .Go(route, _) => go(mut s, move route, jobs),
+        .Fold(title) => {
+            if s.folded.contains(title) { s.folded.retain { f => f != title } } else { s.folded.push(title) }
+        },
+        .ToggleMenu(_) => s.menu_open = !s.menu_open,
+        .SwitchTheme => {
+            s.want_dark = !s.theme.dark
+            s.theme_picked = true
+        },
+        // Lo mismo que dirá el propio filtro, pero antes de la primera letra.
+        .Focus(id) => if id == filter_id() { s.typing = true },
+        .OpenFinder(from) => {
+            s.finder_open = true
+            s.finder_from = from
+            s.menu_open = false
+            s.finder_text = ""
+            s.finder_at = 0
+            s.picker_open = false
+        },
+        .CloseFinder => {
+            s.finder_open = false
+            s.typing = s.finder_from == filter_id()
+        },
+        .Find(text) => {
+            s.finder_text = text
+            s.finder_at = 0
+        },
+        .FinderAt(i) => s.finder_at = i,
+        .Filter(text) => set_filter(mut s, move text),
+        .ClearFilter => {
+            set_filter(mut s, "")
+            s.typing = true
+        },
+        .Typing(on) => s.typing = on,
+        .SortBy(sort) => {
+            s.table.sort = .Some(sort)
+            from_the_top(mut s)
+        },
+        .PickNamespace(name) => {
+            s.namespace_filter = name
+            s.picker_open = false
+            from_the_top(mut s)
+        },
+        .ClosePicker => s.picker_open = false,
+        .FocusOption(_, y) => {
+            s.picker_open = true
+            s.picker_scroll = y
+        },
+        .ScrollPicker(y) => s.picker_scroll = y,
+        // `on` ya lo ha cambiado por el foco en su opción.
+        .OpenPicker(_) => (),
+        .Scroll(spot) => move_table(mut s, spot),
+        .FocusRow(key, spot) => touch(mut s, Touch.KeysIn(key), spot),
+        .Touch(how, spot) => touch(mut s, move how, spot),
+        .Unfold(key, spot, on) => {
+            move_table(mut s, spot)
+            unfold(mut s, move key, on)
+        },
+        .OpenRow(key, spot, hand) => {
+            move_table(mut s, spot)
+            open_row(mut s, move key, hand, jobs)
+        },
+        .Latido(msg) => update_latido(mut s, move msg, jobs),
+        .Operators(msg) => update_operators(mut s, move msg, jobs),
+        .Logs(msg) => update_logs(mut s, move msg),
+        .Detail(msg) => update_detail(mut s, move msg, jobs),
+        .Events(msg) => update_events(mut s, move msg, jobs),
+        .Leave => leave(mut s, jobs),
+        .Back => if s.panel_open() { step_back(mut s) } else { leave(mut s, jobs) },
+    }
+}
+
+/// Cambia de pantalla.
+fn go(mut s: State, move route: Route, jobs: std.sync.Channel<Job>) {
+    s.menu_open = false
+    s.finder_open = false
+    s.picker_open = false
+    if route == s.route { return }
+    if route is .Detail { tab, .. } && route.same_workload(s.route) { return show_tab(mut s, tab, jobs) }
+    // A una carga solo se llega así con el buscador, que se abre en cualquier pantalla: ahí se vuelve.
+    let from: Option<Route> = if route is .Detail { .. } { .Some(if s.route is .Detail { .. } { s.behind() } else { s.route.clone() }) } else { .None }
+    let trail = std.mem.take(mut s.detail.trail)
+    if s.route is .Detail { .. } && s.detail.selected.is_some() { trail.push(s.route.clone()) }
+    close_workload(mut s)
+    if route is .Detail { kind, r#namespace, name, .. } {
+        s.detail.trail = trail
+        open_workload(mut s, kind, r#namespace, name, jobs)
+    }
+    enter(mut s, move route, move from)
+}
+
+/// Recoge todo lo que haya llegado. El refresco va al final: así un mapa que venía detrás
+/// de la lista ya no cuenta como pendiente.
+fn receive(mut s: State, replies: std.sync.Channel<Reply>, jobs: std.sync.Channel<Job>) {
+    // Con cada lista suya, la carga abierta se vuelve a leer.
+    let listed = false
+    loop {
+        let .Ok(reply) = replies.try_recv() else { break }
+        if reply is .Listed { rows: .Workloads { kind, .. }, .. } && s.route is .Detail { kind: open, .. } && kind == open { listed = true }
+        apply_reply(mut s, move reply)
+    }
+    settle(mut s)
+    if listed && !s.detail.gone {
+        ask_graph(mut s, jobs)
+        ask_events(mut s, jobs)
+        ask_versions(mut s, jobs)
+    }
+}
+
+fn apply_reply(mut s: State, move r: Reply) {
+    match move r {
+        .Listed { rows, at, only } => {
+            set_clock(mut s, at)
+            keep_rows(mut s, move rows, at, only)
+        },
+        .ProxyGone => {
+            s.proxy_gone = true
+            fail_all(mut s, .ProxyGone)
+            if s.detail.graph_error.is_some() { s.detail.graph_error = .Some(.ProxyGone) }
+            if s.detail.events_error.is_some() { s.detail.events_error = .Some(.ProxyGone) }
+            if s.detail.versions.error.is_some() { s.detail.versions.error = .Some(.ProxyGone) }
+        },
+        .ListFailed { list, error, at } => {
+            set_clock(mut s, at)
+            let cause = s.cause(error)
+            fail_list(mut s, list, cause)
+            // Lo que falla ocupa una línea en su grupo.
+            if s.behind() == .Latido { arrange(mut s, true) }
+        },
+        .HistoryReady { history, at } => {
+            set_clock(mut s, at)
+            s.history = history
+            s.history_read = true
+            s.history_cut = at
+            for e in std.mem.take(mut s.early) { s.history.apply(e.clone()) }
+        },
+        .Keeping { saved } => s.history_saved = saved,
+        .Scheme { dark } => if !s.theme_picked { s.want_dark = dark },
+        .NotOpened { why } => s.operators.trouble = .Some(why),
+        .GraphReady { request, graph } => graph_ready(mut s, request, move graph),
+        .GraphFailed { request, error } => graph_failed(mut s, request, error),
+        .EventsReady { request, items } => events_ready(mut s, request, move items),
+        .EventsFailed { request, error } => events_failed(mut s, request, error),
+        .VersionsReady { request, history } => versions_ready(mut s, request, move history),
+        .VersionsFailed { request, error } => versions_failed(mut s, request, error),
+    }
+}
+
+/// Cambia una lista por la que acaba de llegar y, si es la abierta, vuelve a ponerla en orden.
+fn keep_rows(mut s: State, move rows: Rows, at: i64, only: str) {
+    let list = rows.list()
+    keep_fields(mut s, list)
+    store_rows(mut s, move rows, at, only)
+    if s.behind().lists().contains(list) || (list == .NodeUsage && s.behind() == .Latido) { arrange(mut s, true) }
+}
+
+fn store_rows(mut s: State, move rows: Rows, at: i64, only: str) {
+    let error: Option<KubeError> = if s.proxy_gone { .Some(.ProxyGone) } else { .None }
+    match move rows {
+        .Workloads { kind, items } => {
+            let fresh = Listing { items, only: only.clone(), last_ok: at, error }
+            match kind {
+                .Deployment => s.deployments = fresh,
+                .StatefulSet => s.statefulsets = fresh,
+                .DaemonSet => s.daemonsets = fresh,
+            }
+            update_selected(mut s, kind)
+        },
+        .Jobs { items } => s.jobs = Listing { items, only: only.clone(), last_ok: at, error },
+        .CronJobs { items } => s.cronjobs = Listing { items, only: only.clone(), last_ok: at, error },
+        .Hpas { items } => s.hpas = Listing { items, only: only.clone(), last_ok: at, error },
+        .Pods { items, more } => {
+            s.pods = Listing { items, only: only.clone(), last_ok: at, error }
+            s.more_pods = more
+        },
+        .Nodes { items } => {
+            s.nodes = Listing { items, last_ok: at, error }
+            place_usage(mut s, at)
+        },
+        .NodeUsage { items } => {
+            s.usage = Listing { items, last_ok: at, error }
+            place_usage(mut s, at)
+        },
+        .Events { items, more, oldest } => {
+            s.events.all = Listing { items, only: only.clone(), last_ok: at, error }
+            s.events.more = more
+            s.events.oldest = oldest
+        },
+        .Versions { items, failed } => {
+            s.latest_unchanged = [r.r#namespace.clone() for r in items if first_and_only(r.version)]
+            items.retain { r => !first_and_only(r.version) }
+            s.latest = Listing { items, only: only.clone(), last_ok: at, error }
+            s.latest_failed = failed
+        },
+        .Own(rows) => s.operators.store(move rows, at, only, error),
+    }
+}
+
+/// Pone a los nodos su uso. El de hace demasiado ya no dice nada: se quedan sin él.
+fn place_usage(mut s: State, at: i64) {
+    if at - s.usage.last_ok > max_silence(.NodeUsage) { s.usage.items.clear() }
+    add_usage(mut s.nodes.items, s.usage.items.view_of())
+}
+
+/// Apunta un fallo en su lista. Lo que hubiera llegado antes se queda.
+fn fail_list(mut s: State, list: ListKind, error: KubeError) {
+    let why: Option<KubeError> = .Some(error.clone())
+    match list {
+        .Deployments => s.deployments.error = why,
+        .StatefulSets => s.statefulsets.error = why,
+        .DaemonSets => s.daemonsets.error = why,
+        .Jobs => s.jobs.error = why,
+        .CronJobs => s.cronjobs.error = why,
+        .Hpas => s.hpas.error = why,
+        .Nodes => s.nodes.error = why,
+        .Pods => s.pods.error = why,
+        .NodeUsage => s.usage.error = why,
+        .Events => s.events.all.error = why,
+        .Operators | .Releases | .Crds | .Objects => s.operators.fail(list, why),
+        // Estas no se piden cada poco: su fallo llega con lo que las pidió.
+        .Versions => s.latest.error = why,
+        .Services | .Ingresses | .ReplicaSets | .Revisions => (),
+    }
+}
+
+/// Un fallo que es de todo el clúster.
+fn fail_all(mut s: State, error: KubeError) {
+    for list in LATIDO_LISTS { fail_list(mut s, list, error) }
+    fail_list(mut s, .NodeUsage, error)
+    for list in SCREEN_LISTS { fail_list(mut s, list, error) }
+}
+
+fn set_clock(mut s: State, at: i64) {
+    s.clock_at = at
+    s.clock_ns = s.now_ns
+}
+
+/// Lo que hay que decir de un fallo: sin proxy, siempre eso.
+fn State.cause(s: State, error: KubeError) -> KubeError { if s.proxy_gone { .ProxyGone } else { error.clone() } }
+
+/// Los namespaces de todo lo que ha llegado, ordenados y sin repetir.
+fn namespaces(s: State) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for kind in [Kind.Deployment, Kind.StatefulSet, Kind.DaemonSet] {
+        for d in s.workloads(kind) { out.push(d.r#namespace.clone()) }
+    }
+    for j in s.jobs.items { out.push(j.r#namespace.clone()) }
+    for c in s.cronjobs.items { out.push(c.r#namespace.clone()) }
+    for h in s.hpas.items { out.push(h.r#namespace.clone()) }
+    for g in s.events.all.items { out.push(g.r#namespace.clone()) }
+    s.operators.add_namespaces(mut out)
+    // Pueden ser miles, y vienen ordenados.
+    for p in s.pods.items {
+        if out.len() == 0 || out[out.len() - 1] != p.r#namespace { out.push(p.r#namespace.clone()) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Cuántas cargas de un tipo están rotas, en el namespace elegido.
+fn failing_count(s: State, kind: Kind) -> u64 {
+    let count: u64 = 0
+    for d in s.workloads(kind) {
+        if d.health == .Broken && (s.namespace_filter == "" || d.r#namespace == s.namespace_filter) { count += 1 }
+    }
+    count
+}

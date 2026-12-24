@@ -1,0 +1,370 @@
+/// Las cargas de trabajo y su autoescalado, del JSON de la API al modelo.
+namespace venule
+
+fn parse_workloads(kind: Kind, json: str, now: i64) -> Vec<Workload> fails { ParseError } {
+    let body: ApiList<ApiWorkload> = decode_list<ApiWorkload>(json)?
+    [to_workload(kind, item, now) for item in body.items.all]
+}
+
+fn parse_hpas(json: str) -> Vec<HpaRow> fails { ParseError } {
+    let body: ApiList<ApiHpa> = decode_list<ApiHpa>(json)?
+    [to_hpa(item) for item in body.items.all]
+}
+
+fn to_workload(kind: Kind, w: ApiWorkload, now: i64) -> Workload {
+    let meta = w.metadata ?? ApiMeta {}
+    let spec = w.spec ?? ApiWorkloadSpec {}
+    let status = w.status ?? ApiWorkloadStatus {}
+    let desired: u32 = spec.replicas ?? 1
+    let ready: u32 = status.readyReplicas ?? 0
+    let updated: u32 = status.updatedReplicas ?? 0
+    // Un DaemonSet lleva la cuenta por nodos.
+    if kind == .DaemonSet {
+        desired = status.desiredNumberScheduled ?? 0
+        ready = status.numberReady ?? 0
+        updated = status.updatedNumberScheduled ?? 0
+    }
+    let generation: i64 = meta.generation ?? 0
+    let observed: i64 = status.observedGeneration ?? 0
+
+    let progressed_at: Option<str> = .None
+    let rollout_done = false
+    let deadline_exceeded = false
+    let replica_failure = false
+    let failure = ""
+    // Solo los Deployments tienen estas condiciones.
+    for c in status.conditions ?? Vec.new() {
+        let name = c.kind ?? ""
+        if name == "Progressing" {
+            let reason = c.reason ?? ""
+            progressed_at = c.lastUpdateTime.clone()
+            rollout_done = reason == "NewReplicaSetAvailable"
+            deadline_exceeded = reason == "ProgressDeadlineExceeded"
+        } else if name == "ReplicaFailure" {
+            replica_failure = is_true(c)
+            // También sale cuando lo que falla es borrar pods.
+            if replica_failure && (c.reason ?? "") != "FailedDelete" { failure = c.message.clone() ?? "" }
+        }
+    }
+    let rollout = Rollout {
+        ready,
+        desired,
+        updated,
+        observed_current: observed >= generation,
+        deadline_exceeded,
+        replica_failure,
+        rollout_done,
+        paused: spec.paused ?? false,
+        changed_at: seconds(first_of(progressed_at, meta.creationTimestamp)),
+    }
+    let changed_at = rollout.changed_at
+    if kind != .Deployment {
+        changed_at = last_write(meta, false)
+        // Van pod a pod y cuentan cada uno como actualizado al crearlo, así que nada de la lista
+        // distingue el último que arranca de uno que se ha caído. El estado solo se escribe cuando
+        // cambia: mientras se mueva siguen en ello, y si se para 2 minutos con pods de menos, no.
+        rollout.changed_at = std.num.max(changed_at, last_write(meta, true))
+        if updated >= updates_wanted(spec.updateStrategy ?? ApiStrategy {}, desired) { rollout.updated = desired }
+    }
+
+    let template = spec.template ?? ApiTemplate {}
+    let template_meta = template.metadata ?? ApiMeta {}
+
+    Workload {
+        kind,
+        r#namespace: meta.r#namespace ?? "",
+        name: meta.name ?? "",
+        image: first_image(template.spec ?? ApiPodSpec {}),
+        ready,
+        desired,
+        updated,
+        changed_at,
+        health: health(rollout, now),
+        selector: selector_of(spec.selector ?? ApiSelector {}),
+        pod_labels: to_labels(template_meta.labels),
+        service: spec.serviceName ?? "",
+        failure,
+    }
+}
+
+/// Cuántos pods tiene que cambiar solo un StatefulSet o un DaemonSet con la versión nueva. Con
+/// `OnDelete`, ninguno: espera a que alguien los borre. Con `partition`, los que vayan detrás.
+fn updates_wanted(s: ApiStrategy, desired: u32) -> u32 {
+    if (s.kind ?? "") == "OnDelete" { return 0 }
+    let rolling = s.rollingUpdate ?? ApiRollingUpdate {}
+    desired - std.num.min(rolling.partition ?? 0, desired)
+}
+
+/// Cuándo se escribió por última vez en el objeto: en su estado o en todo lo demás. Sin
+/// `managedFields`, cuando se creó. Es lo único que dice cuándo cambió un StatefulSet o un
+/// DaemonSet, que no lo apuntan en ninguna condición.
+fn last_write(meta: ApiMeta, status: bool) -> i64 {
+    let last = seconds(meta.creationTimestamp)
+    for m in meta.managedFields ?? Vec.new() {
+        if ((m.subresource ?? "") == "status") == status { last = std.num.max(last, seconds(m.time)) }
+    }
+    last
+}
+
+fn to_hpa(h: ApiHpa) -> HpaRow {
+    let meta = h.metadata ?? ApiMeta {}
+    let spec = h.spec ?? ApiHpaSpec {}
+    let status = h.status ?? ApiHpaStatus {}
+    let target = spec.scaleTargetRef ?? ApiOwner {}
+    let failure = ""
+    for c in status.conditions ?? Vec.new() {
+        let name = c.kind ?? ""
+        if (name != "AbleToScale" && name != "ScalingActive") || (c.status ?? "") != "False" { continue }
+        // Se apaga solo si lo que escala está a 0 réplicas.
+        if (c.reason ?? "") == "ScalingDisabled" { continue }
+        failure = (c.message ?? (c.reason ?? name)).clone()
+    }
+    HpaRow {
+        r#namespace: meta.r#namespace ?? "",
+        name: meta.name ?? "",
+        target_kind: target.kind ?? "",
+        target: target.name ?? "",
+        min: spec.minReplicas ?? 1,
+        max: spec.maxReplicas ?? 0,
+        current: status.currentReplicas ?? 0,
+        desired: status.desiredReplicas ?? 0,
+        metrics: hpa_metrics(spec.metrics ?? Vec.new(), status.currentMetrics ?? Vec.new()),
+        health: if failure == "" { .Healthy } else { .Broken },
+        failure,
+    }
+}
+
+/// Cada medida que busca, con su valor de ahora. Los dos vienen en listas distintas, sin orden fijo.
+fn hpa_metrics(goals: Vec<ApiMetric>, current: Vec<ApiMetric>) -> Vec<HpaMetric> {
+    let out: Vec<HpaMetric> = Vec.new()
+    for goal in goals {
+        let wanted = metric_source(goal)
+        let target = wanted.target ?? ApiMetricValue {}
+        let now = Amount.Unknown
+        let found: u64 = 0
+        for c in current {
+            if metric_key(c) != metric_key(goal) { continue }
+            found += 1
+            let value = metric_source(c).current ?? ApiMetricValue {}
+            // En la unidad en la que se busca, y no en otra.
+            now = amount_of(value, target.kind ?? "")
+        }
+        // Con dos iguales no se sabe cuál es la suya.
+        if found > 1 { now = .Unknown }
+        let name = source_name(wanted)
+        out.push(HpaMetric {
+            name: if name == "" { goal.kind.clone() ?? "" } else { name },
+            container: wanted.container.clone() ?? "",
+            now,
+            goal: amount_of(target, target.kind ?? ""),
+        })
+    }
+    out
+}
+
+/// Lo que distingue una medida de las demás: el tipo, el nombre y de qué contenedor, objeto o serie es.
+fn metric_key(m: ApiMetric) -> str {
+    let source = metric_source(m)
+    let object = source.describedObject ?? ApiOwner {}
+    let series = selector_of((source.metric ?? ApiMetricName {}).selector ?? ApiSelector {})
+    "${m.kind ?? ""} ${source_name(source)} ${source.container ?? ""} ${object.kind ?? ""}/${object.name ?? ""} $series"
+}
+
+/// Lo que dice una medida, sea del tipo que sea.
+fn metric_source(m: ApiMetric) -> ApiMetricSource {
+    let found = m.resource ?? (m.containerResource ?? (m.pods ?? (m.object ?? (m.external ?? ApiMetricSource {}))))
+    found.clone()
+}
+
+fn source_name(s: ApiMetricSource) -> str {
+    let metric = s.metric ?? ApiMetricName {}
+    (s.name ?? (metric.name ?? "")).clone()
+}
+
+/// `kind` es cómo se mide: `Utilization`, `AverageValue` o `Value`.
+fn amount_of(v: ApiMetricValue, kind: str) -> Amount {
+    if kind == "Utilization" {
+        return if v.averageUtilization is .Some(n) { Amount.Percent(n) } else { .Unknown }
+    }
+    let text = if kind == "Value" { v.value.clone() } else { v.averageValue.clone() }
+    if text is .Some(q) { Amount.Quantity(q) } else { .Unknown }
+}
+
+/// El texto para `labelSelector`, sin codificar para URL.
+fn selector_of(selector: ApiSelector) -> str {
+    let parts: Vec<str> = Vec.new()
+    for l in to_labels(selector.matchLabels) { parts.push("${l.key}=${l.value}") }
+    for e in selector.matchExpressions ?? Vec.new() {
+        let key = e.key ?? ""
+        let values = std.text.join(e.values ?? Vec.new(), ",")
+        match e.operator ?? "" {
+            "In" => parts.push("$key in ($values)"),
+            "NotIn" => parts.push("$key notin ($values)"),
+            "Exists" => parts.push(key.clone()),
+            "DoesNotExist" => parts.push("!$key"),
+            _ => {}
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+/// La de su primer contenedor, acortada; vacía si no tiene.
+fn first_image(spec: ApiPodSpec) -> str {
+    let containers: Vec<ApiContainer> = spec.containers ?? Vec.new()
+    if containers.len() == 0 { "" } else { short_image(containers[0].image ?? "") }
+}
+
+/// La imagen sin registro ni ruta; un digest se queda en sus 12 primeros dígitos.
+fn short_image(image: str) -> str {
+    let short = try {
+        std.text.rsplit_once(image, "/")?.after
+    } catch {
+        NotFound { .. } => image.clone(),
+    }
+    let digits = try {
+        std.text.find(short, "@sha256:")? + 8 + 12
+    } catch {
+        NotFound { .. } => short.len,
+    }
+    if digits < short.len { short[0..digits].clone() } else { short }
+}
+
+@derive(std.Json)
+struct ApiWorkload {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiWorkloadSpec> = .None,
+    status: Option<ApiWorkloadStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiWorkloadSpec {
+    replicas: Option<u32> = .None,
+    selector: Option<ApiSelector> = .None,
+    template: Option<ApiTemplate> = .None,
+    paused: Option<bool> = .None,
+    updateStrategy: Option<ApiStrategy> = .None,
+    /// Solo los StatefulSets.
+    serviceName: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiStrategy {
+    @std.Json(rename: "type") kind: Option<str> = .None,
+    rollingUpdate: Option<ApiRollingUpdate> = .None,
+}
+
+@derive(std.Json)
+struct ApiRollingUpdate {
+    partition: Option<u32> = .None,
+}
+
+@derive(std.Json)
+struct ApiSelector {
+    matchLabels: Option<std.Map<str, str>> = .None,
+    matchExpressions: Option<Vec<ApiExpression>> = .None,
+}
+
+@derive(std.Json)
+struct ApiExpression {
+    key: Option<str> = .None,
+    operator: Option<str> = .None,
+    values: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+struct ApiTemplate {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiPodSpec> = .None,
+}
+
+@derive(std.Json)
+struct ApiPodSpec {
+    /// Solo lo tienen los pods, y no la plantilla de una carga.
+    nodeName: Option<str> = .None,
+    containers: Option<Vec<ApiContainer>> = .None,
+    initContainers: Option<Vec<ApiContainer>> = .None,
+}
+
+@derive(std.Json)
+struct ApiContainer {
+    name: Option<str> = .None,
+    image: Option<str> = .None,
+    /// `Always` en uno de arranque: sigue en marcha con los demás.
+    restartPolicy: Option<str> = .None,
+    resources: Option<ApiNeeds> = .None,
+}
+
+@derive(std.Json)
+struct ApiNeeds {
+    requests: Option<std.Map<str, ApiWord>> = .None,
+    limits: Option<std.Map<str, ApiWord>> = .None,
+}
+
+@derive(std.Json)
+struct ApiWorkloadStatus {
+    observedGeneration: Option<i64> = .None,
+    readyReplicas: Option<u32> = .None,
+    updatedReplicas: Option<u32> = .None,
+    desiredNumberScheduled: Option<u32> = .None,
+    numberReady: Option<u32> = .None,
+    updatedNumberScheduled: Option<u32> = .None,
+    conditions: Option<Vec<ApiCondition>> = .None,
+}
+
+@derive(std.Json)
+struct ApiHpa {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiHpaSpec> = .None,
+    status: Option<ApiHpaStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiHpaSpec {
+    scaleTargetRef: Option<ApiOwner> = .None,
+    minReplicas: Option<u32> = .None,
+    maxReplicas: Option<u32> = .None,
+    metrics: Option<Vec<ApiMetric>> = .None,
+}
+
+@derive(std.Json)
+struct ApiHpaStatus {
+    currentReplicas: Option<u32> = .None,
+    desiredReplicas: Option<u32> = .None,
+    currentMetrics: Option<Vec<ApiMetric>> = .None,
+    conditions: Option<Vec<ApiCondition>> = .None,
+}
+
+@derive(std.Json)
+struct ApiMetric {
+    @std.Json(rename: "type") kind: Option<str> = .None,
+    resource: Option<ApiMetricSource> = .None,
+    containerResource: Option<ApiMetricSource> = .None,
+    pods: Option<ApiMetricSource> = .None,
+    object: Option<ApiMetricSource> = .None,
+    external: Option<ApiMetricSource> = .None,
+}
+
+/// Las de recursos llevan `name`, y las demás, `metric`.
+@derive(std.Json)
+struct ApiMetricSource {
+    name: Option<str> = .None,
+    metric: Option<ApiMetricName> = .None,
+    container: Option<str> = .None,
+    describedObject: Option<ApiOwner> = .None,
+    target: Option<ApiMetricValue> = .None,
+    current: Option<ApiMetricValue> = .None,
+}
+
+@derive(std.Json)
+struct ApiMetricName {
+    name: Option<str> = .None,
+    selector: Option<ApiSelector> = .None,
+}
+
+@derive(std.Json)
+struct ApiMetricValue {
+    @std.Json(rename: "type") kind: Option<str> = .None,
+    averageUtilization: Option<u32> = .None,
+    averageValue: Option<str> = .None,
+    value: Option<str> = .None,
+}

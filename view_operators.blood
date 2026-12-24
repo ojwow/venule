@@ -1,0 +1,587 @@
+/// Las pantallas de operadores: los instalados, las versiones de Helm, los recursos propios y sus objetos. Las
+/// cuatro son la tabla de siempre; aquí está lo que dice cada fila, y el menú con las direcciones de un operador.
+namespace venule
+
+/// Una fila de los instalados, con la raya de debajo: lleva dos renglones.
+const OPERATOR_H: f32 = 75.0
+/// Los recursos de un operador que se cuentan en su fila. Todos salen al desplegarla.
+const SHOWN_KINDS: u64 = 3
+
+fn draw_operators(s: State, mut v: ui.View<Msg>, area: Area) {
+    let o = s.operators
+    match s.route {
+        .Helm => draw_table(s, mut v, area, o.releases.items.view_of(), release_columns(), false),
+        .OwnResources => draw_table(s, mut v, area, o.crds.items.view_of(), crd_columns(), o.more_crds),
+        .Objects => {
+            v.key(.Escape, ui.Mods {}, Msg.Operators(.Leave(.Keys)))
+            draw_table(s, mut v, area, o.objects.items.view_of(), object_columns(s), o.more_objects)
+        },
+        _ => draw_table(s, mut v, area, o.installed.items.view_of(), [Column { title: .Name, min: 300.0, share: 1.0 }], false),
+    }
+}
+
+/// Cómo se llama la pantalla abierta. Casi siempre, como su sección.
+fn screen_title(s: State) -> str {
+    match s.route {
+        .Operators => tr(s.lang, .Operators),
+        .Objects => if s.operators.crd is .Some(c) { "${plural_kind(c.reference())}, ${clean(c.group)}/${clean(c.version)}" } else { tr(s.lang, .Objects) },
+        _ => tr(s.lang, s.route.section().title),
+    }
+}
+
+fn leave_id() -> ui.Id { body_id().child("head").child("back") }
+
+/// De los objetos de un recurso, a la lista de recursos.
+fn draw_leave(s: State, mut v: ui.View<Msg>, t: Theme) {
+    let label = tr(s.lang, .Back)
+    let style = v.style(ui.Style { text_align: .Some(.Center), ..button_style(t, leave_id()) })
+    let w = std.f32.ceil(v.measure_text(label, t.font(TEXT_PT))) + 26.0
+    v.button_box("back", label, .Fixed(w), .Fixed(CONTROL_H), style, Msg.Operators(.Leave(.Mouse)))
+    v.on_input { move e => key_input(e, leave_id(), .Some(Msg.Operators(.Leave(.Keys)))) }
+}
+
+/// Lo que no se ha podido mirar, si por eso pueden faltar operadores en la lista, y por qué no se abrió una
+/// dirección.
+fn operator_notes(s: State) -> Vec<Note> {
+    let notes: Vec<Note> = Vec.new()
+    if s.operators.trouble is .Some(why) { if s.route == .Operators { notes.push(Note { what: tr(s.lang, why), ink: s.theme.bad, age: "" }) } }
+    // Sin ninguno, cada sitio dice lo suyo en la propia pantalla.
+    if s.route != .Operators || s.operators.installed.items.len() == 0 { return notes }
+    for place in looked_places(s) {
+        if place.look is .Denied | .Failed(_) { notes.push(Note { what: "${place.name}: ${place.said} ${tr(s.lang, .MayBeMore)}", ink: s.theme.muted, age: "" }) }
+    }
+    let others = unmarked_releases(s)
+    if others > 0 && s.operators.looked.crds is .Found(_) { notes.push(Note { what: fill(tr(s.lang, .SomeInHelm), ["$others"]), ink: s.theme.muted, age: "" }) }
+    notes
+}
+
+/// Las versiones de Helm que no están en la lista porque ningún recurso propio lleva su marca.
+fn unmarked_releases(s: State) -> u64 {
+    let .Found(n) = s.operators.looked.helm else { return 0 }
+    let shown = s.operators.installed.items.count { o => o.source == .Helm }
+    if n > shown { n - shown } else { 0 }
+}
+
+/// Un sitio en el que se ha buscado y qué ha salido.
+struct LookedPlace {
+    name: str,
+    look: Look,
+    said: str,
+}
+
+fn looked_places(s: State) -> Vec<LookedPlace> {
+    let l = s.operators.looked
+    let out: Vec<LookedPlace> = [
+        LookedPlace { name: "OLM", look: l.olm.clone(), said: look_text(s, l.olm, "ClusterServiceVersion") },
+        LookedPlace { name: "OLM v1", look: l.olm_v1.clone(), said: look_text(s, l.olm_v1, "ClusterExtension") },
+    ]
+    // Una versión de Helm se reconoce como operador por los CRD que ha creado: sin verlos no se sabe.
+    let blind = l.helm is .Found(_) && l.crds is .Denied | .Failed(_)
+    let helm = if blind { l.crds.clone() } else { l.helm.clone() }
+    let said = if blind {
+        look_text(s, l.crds, "CustomResourceDefinition")
+    } else if l.helm is .Found(n) {
+        if n == 0 { tr(s.lang, .NoReleases) } else { fill(tr(s.lang, .ReleasesWithoutCrds), ["${unmarked_releases(s)}"]) }
+    } else {
+        look_text(s, l.helm, tr(s.lang, .HelmSecrets))
+    }
+    out.push(LookedPlace { name: "Helm", look: helm, said })
+    out
+}
+
+fn look_text(s: State, look: Look, thing: str) -> str {
+    match look {
+        .Unread => tr(s.lang, .GapLoading),
+        .Absent => tr(s.lang, .NotInstalled),
+        .Denied => fill(tr(s.lang, .Forbidden), [thing.clone()]),
+        .Failed(e) => message(s.lang, e),
+        .Found(_) => fill(tr(s.lang, .InstalledButEmpty), [thing.clone()]),
+    }
+}
+
+/// Un clúster en el que no se ha encontrado ninguno: qué se ha buscado y qué ha dado cada sitio.
+fn draw_nothing_installed(s: State, mut v: ui.View<Msg>, t: Theme, area: Area) {
+    let room = area.w - 2.0 * area.pad
+    v.col("empty", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.xy(area.pad, 4.0) }) { mut v =>
+        paragraph(mut v, "text", tr(s.lang, .NothingInstalled), room, t.faces.text, t.ink)
+        for place in looked_places(s) {
+            v.row(place.name, ui.Box {}) { mut v =>
+                cell(mut v, "name", place.name, 80.0, t.strong(TEXT_PT), t.ink, .Left)
+                paragraph(mut v, "said", place.said, room - 80.0, t.faces.text, t.muted)
+            }
+        }
+        paragraph(mut v, "more", tr(s.lang, .OthersByHand), room, t.faces.text, t.muted)
+    }
+}
+
+// Los instalados.
+
+fn version_line(lang: Lang, o: OperatorRow) -> str {
+    let version = if o.version != "" { o.version.clone() } else if o.source == .Helm { fill(tr(lang, .RevisionOf), ["${o.revision}"]) } else { "" }
+    if o.r#namespace == "" { return version }
+    if version == "" { fill(tr(lang, .InNamespace), [clean(o.r#namespace)]) } else { fill(tr(lang, .VersionIn), [version, clean(o.r#namespace)]) }
+}
+
+/// Cómo está, si no es como tiene que estar.
+fn trouble_line(lang: Lang, o: OperatorRow) -> str {
+    if o.next != "" && o.health == .Rolling { return fill(tr(lang, .UpdatingTo), [o.next.clone()]) }
+    let word = if o.phase == "" || (o.source == .OlmV1 && o.reason != "") { o.reason.clone() } else { o.phase.clone() }
+    let why = if word == o.reason { o.message.clone() } else { o.reason.clone() }
+    if why == "" { word } else if word == "" { why } else { "$word: $why" }
+}
+
+/// `14 Applications`, o solo el nombre si no se sabe cuántos hay.
+fn count_words(o: Owned) -> str {
+    let name = if o.crd.kind == "" { o.crd.plural.clone() } else if o.count == .Some(1) { o.crd.kind.clone() } else { plural_kind(o.crd) }
+    if o.count is .Some(n) { "$n $name" } else { name }
+}
+
+/// Lo que gestiona: los recursos de los que hay alguno.
+fn owned_line(lang: Lang, o: OperatorRow) -> str {
+    let some: Vec<str> = [count_words(x) for x in o.owned if x.count is .Some(n) && n > 0]
+    if some.len() == 0 {
+        let known = o.owned.len() > 0 && o.owned.all { x => x.count.is_some() }
+        return tr(lang, if known { .NothingCreated } else if o.owned.len() == 0 { .OwnsNothing } else { .CountUnknown })
+    }
+    let more = some.len()
+    some.truncate(std.num.min(some.len(), SHOWN_KINDS))
+    more -= some.len()
+    let list = std.text.join(some, ", ")
+    if more == 0 { list } else if more == 1 { fill(tr(lang, .OneKindMore), [list]) } else { fill(tr(lang, .KindsMore), [list, "$more"]) }
+}
+
+/// Las direcciones de uno de sus dos botones.
+fn links_of(o: OperatorRow, panel: bool) -> Vec<Link> {
+    if !panel { return o.web.clone() }
+    if o.panel is .Found(links) { links.clone() } else { Vec.new() }
+}
+
+fn installed_with(lang: Lang, o: OperatorRow) -> str {
+    match o.source {
+        .Olm => "OLM (ClusterServiceVersion ${o.id})",
+        .OlmV1 => "OLM v1 (ClusterExtension ${o.id})",
+        .Helm => fill(tr(lang, .HelmRelease), [o.id.clone(), "${o.revision}"]),
+        .Labels => fill(tr(lang, .FromLabels), [o.chart.clone()]),
+    }
+}
+
+/// Las direcciones, una por línea, o por qué no hay ninguna. Las que no se abren también se dicen.
+fn link_fields(s: State, name: str, links: Vec<Link>, none: str) -> Vec<Field> {
+    if links.len() == 0 { return [Field { name: name.clone(), value: none.clone() }] }
+    let out: Vec<Field> = Vec.new()
+    for l in links {
+        let value = match check_address(l.url) {
+            .Ok(a) => if l.name == "" { a.url.clone() } else { "${a.url} (${l.name})" },
+            .Err(why) => fill(tr(s.lang, .NotOpenedBecause), [shorten(clean(l.url), 120), refusal(s.lang, why)]),
+        }
+        out.push(Field { name: if out.len() == 0 { name.clone() } else { "" }, value })
+        if l.proof is .Some(p) { out.push(Field { name: "", value: fill(tr(s.lang, .OwnedBecause), [p.workload.clone(), p.owner.clone()]) }) }
+    }
+    out
+}
+
+impl TableRow for OperatorRow {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    fn state(r: Self) -> Health { r.health }
+    /// El filtro mira también su versión, quién lo hace y lo que gestiona.
+    fn image(r: Self) -> str { "${r.id} ${r.version} ${r.provider} ${std.text.join([o.crd.kind.clone() for o in r.owned], " ")}" }
+    fn sort_key(r: Self, _column: Text, _now: i64) -> SortKey { SortKey.Words(r.name.clone()) }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, _column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        v.row(key, ui.Box { w: .Fixed(w), h: .Fill, align: .Center }) { mut v =>
+            v.spacer("left", .Fixed(4.0), .Fixed(0.0))
+            draw_icon(mut v, t, "icon", .Operators, 26, .Own)
+            v.spacer("gap", .Fixed(14.0), .Fixed(0.0))
+            let room = w - 4.0 - 26.0 - 14.0 - 4.0
+            for panel in [true, false] {
+                if links_of(r, panel).len() > 0 { room -= links_button_w(mut v, s, panel) + 8.0 }
+            }
+            v.col("text", ui.Box { w: .Fixed(room), gap: 3.0 }) { mut v =>
+                v.row("top", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                    let name = fit(mut v, r.name, t.strong(16.0), room)
+                    let name_w = std.f32.ceil(v.measure_text(name, t.strong(16.0))) + 1.0
+                    cell(mut v, "name", name, name_w, t.strong(16.0), ink, .Left)
+                    let left = room - name_w - 5.0
+                    if left > 40.0 { cell(mut v, "version", version_line(s.lang, r), left, t.font(TEXT_PT), t.muted, .Left) }
+                }
+                v.row("bottom", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    if r.health == .Healthy {
+                        cell(mut v, "owns", owned_line(s.lang, r), room, t.font(TEXT_PT), t.muted, .Left)
+                    } else {
+                        draw_status(mut v, t, "status", r.health)
+                        cell(mut v, "trouble", trouble_line(s.lang, r), room - 22.0, t.font(TEXT_PT), t.status(r.health), .Left)
+                    }
+                }
+            }
+            v.space()
+            for panel in [true, false] {
+                if links_of(r, panel).len() == 0 { continue }
+                v.spacer(if panel { "gap-panel" } else { "gap-web" }, .Fixed(8.0), .Fixed(0.0))
+                draw_links_button(mut v, s, row_key(r.r#namespace, r.name), panel)
+            }
+            v.spacer("right", .Fixed(4.0), .Fixed(0.0))
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        let state = std.text.join([x.clone() for x in [r.phase.clone(), r.reason.clone(), r.message.clone()] if x != ""], ". ")
+        let version = if r.next != "" { fill(tr(s.lang, .UpdatingFromTo), [r.version.clone(), r.next.clone()]) } else { r.version.clone() }
+        let out: Vec<Field> = [
+            Field { name: tr(s.lang, .Status), value: if r.source == .Labels { tr(s.lang, .LabelMissing) } else { state } },
+            Field { name: tr(s.lang, .Version), value: if version == "" { tr(s.lang, .NotSaid) } else { version } },
+            Field { name: tr(s.lang, .InstalledWith), value: installed_with(s.lang, r) },
+        ]
+        if r.source == .Labels { out.push(Field { name: tr(s.lang, .Namespace), value: tr(s.lang, .LabelMissing) }) }
+        if r.source == .Olm { out.push(Field { name: tr(s.lang, .Provider), value: r.provider.clone() }) }
+        if r.source == .Helm { out.push(Field { name: "Chart", value: if r.chart == "" { fill(tr(s.lang, .InsideSecret), [APP_NAME]) } else { r.chart.clone() } }) }
+        out.push(Field { name: tr(s.lang, .OwnResources), value: std.text.join([count_words(o) for o in r.owned], ", ") })
+        // De estos no se sabe cuáles son sus pods ni su web: no se busca ni se dice nada.
+        if r.source == .Labels { return out }
+        let place = clean(r.r#namespace)
+        let no_panel = match r.panel {
+            .Unread => tr(s.lang, .GapLoading),
+            .Unsure(e) => fill(tr(s.lang, .PanelUnsure), [message(s.lang, e)]),
+            .NoPods => fill(tr(s.lang, .PanelNoPods), [place.clone()]),
+            .NotAll(all, some) => fill(tr(s.lang, .PanelNotAll), ["$all", "$some"]),
+            .NoAddress(name) => fill(tr(s.lang, .PanelNoAddress), [name.clone()]),
+            .Nothing(places) => fill(tr(s.lang, .NoPanel), [clean(std.text.join(places, ", "))]),
+            .Found(_) => "",
+        }
+        out.append_move(link_fields(s, tr(s.lang, .Panel), links_of(r, true), no_panel))
+        let no_web = match r.source {
+            .Olm => tr(s.lang, .NoWebInCsv),
+            .OlmV1 => tr(s.lang, .NoWebInExtension),
+            .Helm | .Labels => fill(tr(s.lang, .InsideSecret), [APP_NAME]),
+        }
+        out.append_move(link_fields(s, tr(s.lang, .ProjectWeb), r.web, no_web))
+        out
+    }
+}
+
+// Los botones y el menú de las direcciones.
+
+fn links_key(panel: bool) -> str { if panel { "panel" } else { "web" } }
+
+/// El botón de la fila `key`.
+fn links_button_id(key: str, panel: bool) -> ui.Id { row_id(key).child("body").child("cells").child("cell-0").child(links_key(panel)) }
+
+fn links_label(s: State, panel: bool) -> str { tr(s.lang, if panel { .OpenPanel } else { .ProjectWeb }) }
+
+fn links_button_w(mut v: ui.View<Msg>, s: State, panel: bool) -> f32 { std.f32.ceil(v.measure_text(links_label(s, panel), s.theme.font(TEXT_PT))) + 26.0 }
+
+fn draw_links_button(mut v: ui.View<Msg>, s: State, key: str, panel: bool) {
+    let t = s.theme
+    let id = links_button_id(key, panel)
+    let style = v.style(ui.Style { text_align: .Some(.Center), ..button_style(t, id) })
+    let w = links_button_w(mut v, s, panel)
+    v.button_box(links_key(panel), links_label(s, panel), .Fixed(w), .Fixed(CONTROL_H), style, Msg.Operators(.OpenLinks(key.clone(), panel, 0.0)))
+    v.on_input { move e => links_button_input(e, id, key, panel) }
+}
+
+/// Al pulsarlo se sabe dónde está, y el menú sale debajo.
+fn links_button_input(e: ui.InputEvent, id: ui.Id, key: str, panel: bool) -> ui.Reply<Msg> {
+    let open = Msg.Operators(.OpenLinks(key.clone(), panel, e.rect.y + e.rect.h))
+    if e.kind is .Down { button: .Left, .. } { return .Send(open) }
+    key_input(e, id, .Some(open))
+}
+
+const LINKS_W: f32 = 500.0
+const LINK_LINE_H: f32 = 19.0
+const LINK_PAD: f32 = 8.0
+
+fn link_id(i: u64) -> ui.Id { ui.key("root").child("links").child("place").child("panel").child("link-$i") }
+
+/// Una dirección lista para enseñarse: adónde va, cómo la llama quien la escribió y entera, en renglones.
+struct ShownLink {
+    /// La que se abre; `.None` si no se abre.
+    address: Option<Address>,
+    title: str,
+    name: str,
+    /// Por qué no se abre; vacío si se abre.
+    why: str,
+    lines: Vec<str>,
+}
+
+fn ShownLink.height(l: ShownLink) -> f32 { 2.0 * LINK_PAD + 22.0 + (l.lines.len() + (if l.why == "" { 0 } else { 1 })).to_f32() * LINK_LINE_H }
+
+fn shown_link(s: State, l: Link, chars: u64) -> ShownLink {
+    match check_address(l.url) {
+        .Ok(a) => ShownLink { title: a.host.clone(), name: l.name.clone(), why: "", lines: cut_lines(a.url, chars), address: .Some(a) },
+        .Err(why) => ShownLink {
+            address: .None, title: tr(s.lang, .NotOpened), name: l.name.clone(), why: refusal(s.lang, why), lines: cut_lines(shorten(clean(l.url), 200), chars),
+        },
+    }
+}
+
+/// Un texto sin espacios, partido cada `chars` letras.
+fn cut_lines(text: str, chars: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let total = char_start(text, text.len).1
+    let at: u64 = 0
+    while at < total {
+        out.push(text[char_start(text, at).0..char_start(text, at + chars).0].clone())
+        at += chars
+    }
+    out
+}
+
+/// El menú, debajo de su botón: cada dirección entera, con su sitio aparte. Nada se abre sin haberla visto.
+fn draw_links(s: State, mut v: ui.View<Msg>, t: Theme, f: Frame, top: f32) {
+    let .Some(m) = s.operators.links else { return }
+    let found = s.operators.installed.items.find { o => row_key(o.r#namespace, o.name) == m.key }
+    let .Some(o) = found else { return }
+    let w = std.f32.min(LINKS_W, f.w - 2.0 * f.pad)
+    let inner = w - 2.0 - 2.0 * MENU_PAD - 2.0 * LINK_PAD - 4.0
+    let mono = t.mono(SMALL_PT)
+    let chars = std.num.max((inner / v.measure_text("0", mono)).to_u64(), 10)
+    let links: Vec<ShownLink> = [shown_link(s, l, chars) for l in links_of(o, m.panel)]
+    let all: f32 = 0.0
+    for l in links { all += l.height() }
+    let height = std.f32.min(all, f.h - HEADER_H - 2.0 * MENU_PAD - 16.0)
+    // Si debajo no cabe, sube lo que haga falta.
+    let y = std.f32.max(std.f32.min((if m.y > 0.0 { m.y } else { top + 60.0 }) + 4.0, f.h - height - 2.0 * MENU_PAD - 10.0), 8.0)
+    let count = links.len()
+    v.stack("links", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.Operators(.CloseLinks))
+        v.key(.Char { ch: 'k' }, ctrl(), Msg.OpenFinder(links_button_id(m.key, m.panel)))
+        for key in [ui.KeyIn.Down, ui.KeyIn.Tab] { v.key(key, ui.Mods {}, Msg.Operators(.FocusLink(0))) }
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(Msg.Operators(.CloseLinks))
+        v.decorative()
+        let place = ui.Insets { left: f.w - f.pad - w, top: y, right: 0.0, bottom: 0.0 }
+        let panel = v.style(ui.Style { radius: RADIUS, pad: ui.Insets.all(MENU_PAD), clip_children: true, ..floating(t) })
+        v.col("place", ui.Box { pad: place }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(height + 2.0 * MENU_PAD + 2.0), style: panel }) { mut v =>
+                for i in 0..count { draw_link(s, mut v, t, links[i], i, count, inner) }
+            }
+        }
+    }
+}
+
+fn draw_link(s: State, mut v: ui.View<Msg>, t: Theme, l: ShownLink, i: u64, count: u64, w: f32) {
+    let look = ui.Style { pad: ui.Insets.all(LINK_PAD), radius: 3.0, border_w: 2.0, border: .Some(ui.Color.clear()), pressed_border: .Some(t.muted) }
+    if l.address.is_some() { look.hover_bg = .Some(t.sur) }
+    v.col("link-$i", ui.Box { h: .Fixed(l.height()), style: v.style(look) }) { mut v =>
+        if l.address is .Some(a) {
+            v.on_click(Msg.Operators(.Visit(a.url.clone())))
+            v.describe(0, "${tr(s.lang, .OpensInBrowser)} ${a.url}")
+        }
+        v.row("top", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+            let title = fit(mut v, l.title, t.strong(TEXT_PT), w)
+            let title_w = std.f32.ceil(v.measure_text(title, t.strong(TEXT_PT))) + 1.0
+            cell(mut v, "host", title, title_w, t.strong(TEXT_PT), if l.address.is_some() { t.ink } else { t.bad }, .Left)
+            let left = w - title_w - 8.0
+            if left > 40.0 && l.name != "" { cell(mut v, "name", l.name, left, t.font(TEXT_PT), t.muted, .Left) }
+        }
+        if l.why != "" { cell(mut v, "why", l.why, w, t.font(TEXT_PT), t.ink, .Left) }
+        let mono = v.style(ui.Style { font: t.mono(SMALL_PT), color: .Some(t.muted) })
+        for j in 0..l.lines.len() { v.text_box("line-$j", l.lines[j], .Hug, .Fixed(LINK_LINE_H), mono) }
+    }
+    let enter: Option<Msg> = if l.address is .Some(a) { .Some(Msg.Operators(.Visit(a.url.clone()))) } else { .None }
+    v.on_input { move e => address_input(e, i, count, enter) }
+}
+
+/// Las flechas y el tabulador dan la vuelta entre las direcciones.
+fn address_input(e: ui.InputEvent, i: u64, count: u64, enter: Option<Msg>) -> ui.Reply<Msg> {
+    let next = Msg.Operators(.FocusLink((i + 1) % count))
+    let previous = Msg.Operators(.FocusLink((i + count - 1) % count))
+    match e.kind {
+        .Key { key: .Down, .. } => .Send(next),
+        .Key { key: .Up, .. } => .Send(previous),
+        .Key { key: .Tab, .. } => .Send(if e.mods.shift { previous } else { next }),
+        .Key { key: .Enter | .Space, repeat: true } => .Take,
+        _ => key_input(e, link_id(i), enter.clone()),
+    }
+}
+
+// Helm.
+
+fn release_columns() -> Vec<Column> {
+    [
+        Column { title: .Name, min: 150.0, share: 2.0 },
+        Column { title: .Namespace, min: 110.0, share: 1.0 },
+        Column { title: .Status, min: 160.0, share: 1.0 },
+        Column { title: .Revision, min: 90.0, align: .Right, big_first: true },
+        Column { title: .OperatorUpdated, min: 120.0, share: 0.6 },
+    ]
+}
+
+impl TableRow for ReleaseRow {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    fn state(r: Self) -> Health { r.health }
+    fn image(r: Self) -> str { r.status.clone() }
+    fn sort_key(r: Self, column: Text, _now: i64) -> SortKey {
+        match column {
+            .Namespace => SortKey.Words(r.r#namespace.clone()),
+            .Status => state_key(r.health, r.status),
+            .Revision => SortKey.Number(r.revision.to_i64()),
+            .OperatorUpdated => age_key(.Some(r.at)),
+            _ => SortKey.Words(r.name.clone()),
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        match column {
+            .Name => cell(mut v, key, r.name, w, t.strong(TEXT_PT), ink, .Left),
+            .Namespace => text_cell(mut v, t, key, clean(r.r#namespace), w, ink, .Left),
+            .Status => if r.status == "" { text_cell(mut v, t, key, "", w, ink, .Left) } else { status_cell(mut v, t, key, r.health, r.status, w, ink) },
+            .Revision => text_cell(mut v, t, key, "${r.revision}", w, ink, .Right),
+            _ => text_cell(mut v, t, key, ago_text(s, .Some(r.at)), w, ink, .Left),
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        [
+            Field { name: tr(s.lang, .Status), value: if r.status == "" { tr(s.lang, .LabelMissing) } else { r.status.clone() } },
+            Field { name: tr(s.lang, .Revision), value: "${r.revision}" },
+            Field { name: tr(s.lang, .OperatorUpdated), value: if r.at == 0 { tr(s.lang, .LabelMissing) } else { ago_text(s, .Some(r.at)) } },
+            Field { name: "Chart", value: fill(tr(s.lang, .InsideSecret), [APP_NAME]) },
+            Field { name: tr(s.lang, .ProjectWeb), value: fill(tr(s.lang, .InsideSecret), [APP_NAME]) },
+        ]
+    }
+}
+
+// Los recursos propios.
+
+fn crd_columns() -> Vec<Column> {
+    [
+        Column { title: .Name, min: 140.0, share: 1.4 },
+        Column { title: .Group, min: 150.0, share: 1.6 },
+        Column { title: .Versions, min: 100.0, share: 0.8, drop: 2 },
+        Column { title: .Scope, min: 96.0, drop: 3 },
+        Column { title: .Objects, min: 76.0, align: .Right, big_first: true },
+        Column { title: .Operator, min: 130.0, share: 1.2, drop: 1 },
+    ]
+}
+
+fn scope_word(s: State, c: CrdRow) -> str { tr(s.lang, if c.namespaced { .Namespace } else { .ClusterGroup }) }
+
+impl TableRow for CrdRow {
+    /// Van por grupos.
+    fn place(r: Self) -> str { r.group.clone() }
+    fn name(r: Self) -> str { r.plural.clone() }
+    fn state(_r: Self) -> Health { .Healthy }
+    fn image(r: Self) -> str { "${r.kind} ${r.owner}" }
+    fn sort_key(r: Self, column: Text, _now: i64) -> SortKey {
+        match column {
+            .Group => SortKey.Words(r.group.clone()),
+            .Versions => SortKey.Words(r.version.clone()),
+            .Scope => SortKey.Number(if r.namespaced { 1 } else { 0 }),
+            .Objects => if r.count is .Some(n) { SortKey.Number(n.to_i64()) } else { .Unknown },
+            .Operator => if r.owner == "" { .Unknown } else { SortKey.Words(r.owner.clone()) },
+            _ => SortKey.Words(r.plural.clone()),
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        match column {
+            .Name => cell(mut v, key, clean(r.plural), w, t.strong(TEXT_PT), ink, .Left),
+            .Group => text_cell(mut v, t, key, clean(r.group), w, ink, .Left),
+            .Versions => text_cell(mut v, t, key, clean(std.text.join(r.versions, ", ")), w, ink, .Left),
+            .Scope => text_cell(mut v, t, key, scope_word(s, r), w, ink, .Left),
+            .Objects => text_cell(mut v, t, key, if r.count is .Some(n) { "$n" } else { "" }, w, ink, .Right),
+            _ => text_cell(mut v, t, key, r.owner, w, ink, .Left),
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        let out: Vec<Field> = [
+            Field { name: tr(s.lang, .Kind), value: r.kind.clone() },
+            Field { name: tr(s.lang, .Group), value: clean(r.group) },
+            Field { name: tr(s.lang, .Versions), value: clean(std.text.join(r.versions, ", ")) },
+            Field { name: tr(s.lang, .Scope), value: scope_word(s, r) },
+            Field { name: tr(s.lang, .Objects), value: if r.count is .Some(n) { "$n" } else { tr(s.lang, .CountUnknown) } },
+            Field { name: tr(s.lang, .Operator), value: if r.owner == "" { tr(s.lang, .OwnerUnknown) } else { r.owner.clone() } },
+        ]
+        if r.owner == "" && r.mark.managed_by != "" { out.push(Field { name: tr(s.lang, .ManagedBy), value: r.mark.managed_by.clone() }) }
+        // Quien convierte sus versiones suele ser su operador, pero eso solo apunta a él.
+        if r.owner == "" && r.converter != "" { out.push(Field { name: tr(s.lang, .Hint), value: fill(tr(s.lang, .ConverterHint), [r.converter.clone()]) }) }
+        out
+    }
+}
+
+// Los objetos de un recurso, con las columnas que trae su definición.
+
+/// Las suyas que caben en la tabla. Las demás salen al desplegar la fila.
+const OWN_COLUMNS: [Text; 6] = [.Own1, .Own2, .Own3, .Own4, .Own5, .Own6]
+
+/// Qué columna de la definición es esta de la tabla.
+fn own_index(column: Text) -> Option<u64> {
+    for i in 0..OWN_COLUMNS.len { if OWN_COLUMNS[i] == column { return .Some(i) } }
+    .None
+}
+
+/// El título de una columna: el de siempre o, si es de un recurso propio, el que trae su definición.
+fn column_title(s: State, column: Text) -> str {
+    if own_index(column) is .Some(i) { if s.operators.crd is .Some(c) { if i < c.columns.len() { return c.columns[i].name.clone() } } }
+    tr(s.lang, column)
+}
+
+fn object_columns(s: State) -> Vec<Column> {
+    let out: Vec<Column> = [Column { title: .Name, min: 150.0, share: 2.0 }]
+    let .Some(c) = s.operators.crd else { return out }
+    if c.namespaced { out.push(Column { title: .Namespace, min: 100.0, share: 1.0 }) }
+    for i in 0..std.num.min(OWN_COLUMNS.len, c.columns.len()) {
+        if c.columns[i].wide { break }
+        let number = c.columns[i].kind == "integer" || c.columns[i].kind == "number"
+        out.push(Column { title: OWN_COLUMNS[i], min: 104.0, share: 1.0, align: if number { .Right } else { .Left }, drop: i.to_u32() + 1, big_first: number })
+    }
+    out.push(Column { title: .Created, min: 114.0, share: 0.3, drop: 7 })
+    out
+}
+
+fn cell_words(s: State, c: Cell) -> str {
+    match c {
+        .Empty => "",
+        .Words(text) | .Amount(text, _) => text.clone(),
+        // Una fecha puede ser de lo que está por venir, como cuándo caduca un certificado.
+        .When(at) => if at > s.now() { until(s.lang, at, s.now()) } else { ago_text(s, .Some(at)) },
+    }
+}
+
+fn cell_key(c: Cell) -> SortKey {
+    match c {
+        .Empty => .Unknown,
+        .Words(text) => SortKey.Words(text.clone()),
+        .Amount(_, n) => SortKey.Number(n),
+        .When(at) => age_key(.Some(at)),
+    }
+}
+
+impl TableRow for ObjectRow {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    /// Cada recurso dice a su manera cómo está: aquí no se interpreta.
+    fn state(_r: Self) -> Health { .Healthy }
+    fn image(r: Self) -> str { std.text.join([if c is .Words(text) { text.clone() } else { "" } for c in r.cells], " ") }
+    fn sort_key(r: Self, column: Text, _now: i64) -> SortKey {
+        match column {
+            .Namespace => SortKey.Words(r.r#namespace.clone()),
+            .Created => age_key(.Some(r.created_at)),
+            _ => if own_index(column) is .Some(i) { if i < r.cells.len() { cell_key(r.cells[i]) } else { .Unknown } } else { SortKey.Words(r.name.clone()) },
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        match column {
+            .Name => cell(mut v, key, r.name, w, t.strong(TEXT_PT), ink, .Left),
+            .Namespace => text_cell(mut v, t, key, clean(r.r#namespace), w, ink, .Left),
+            .Created => text_cell(mut v, t, key, ago_text(s, .Some(r.created_at)), w, ink, .Left),
+            _ => {
+                let i = own_index(column) ?? 0
+                let shown = if i < r.cells.len() { r.cells[i].clone() } else { Cell.Empty }
+                text_cell(mut v, t, key, cell_words(s, shown), w, ink, if shown is .Amount(_, _) { .Right } else { .Left })
+            },
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        let out: Vec<Field> = Vec.new()
+        if s.operators.crd is .Some(c) {
+            for k in 0..std.num.min(c.columns.len(), r.cells.len()) {
+                let x = c.columns[k]
+                out.push(Field { name: x.name.clone(), value: if x.path is .None { fill(tr(s.lang, .PathNotRead), [x.text.clone()]) } else { cell_words(s, r.cells[k]) } })
+            }
+        }
+        out.push(Field { name: tr(s.lang, .Created), value: ago_text(s, .Some(r.created_at)) })
+        out
+    }
+}

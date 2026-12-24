@@ -1,0 +1,277 @@
+/// Tests de qué contenedores se leen y de qué se hace cuando uno arranca, acaba, se reinicia o desaparece.
+namespace venule
+
+const WEB: LogSubject = LogSubject.Workload { kind: .Deployment, r#namespace: "tienda", name: "web" }
+
+fn ask_for(move container: LogPick, previous: bool) -> LogAsk {
+    LogAsk { request: 1, subject: WEB, selector: "app=web", container, previous, tail: 1000 }
+}
+
+fn running(name: str) -> LogContainer { LogContainer { name: name.clone(), role: .Main, restarts: 0, state: .Running } }
+
+fn pod_of(name: str, move containers: Vec<LogContainer>) -> LogPod {
+    let main = containers[0].name.clone()
+    LogPod { name: name.clone(), main, containers }
+}
+
+fn web_pod(tail: str) -> LogPod { pod_of("web-5d9f-$tail", [running("app")]) }
+
+/// Cada contenedor con su estado: `a:abriendo b:leyendo`.
+fn board_text(b: LogBoard) -> str {
+    std.text.join(["${s.label}:${source_text(s.state)}" for s in b.sources], " ")
+}
+
+fn source_text(s: SourceState) -> str {
+    match s {
+        .Opening => "abriendo",
+        .Live => "leyendo",
+        .Ended(why, code) => "acabado($why,$code)",
+        .Waiting(why) => "esperando($why)",
+        .Denied => "sin-permiso",
+        .WrongContainer => "no-lo-tiene",
+        .NoPrevious => "sin-anterior",
+        .PodGone => "ya-no-existe",
+        .Read => "leído",
+        .Cut => "cortado",
+        .Failed(why) => "fallo($why)",
+    }
+}
+
+/// Lo que va a decir el log de cada uno.
+fn notes_text(notes: Vec<(u64, LogNote)>) -> str {
+    std.text.join([match n.1 {
+        .Ended(why, code) => "${n.0} acaba $why $code",
+        .Restarted => "${n.0} reinicio",
+        .PodGone => "${n.0} no existe",
+        .Missed(k) => "${n.0} faltan $k",
+    } for n in notes], ", ")
+}
+
+/// Un reparto en el que ya se están leyendo todos.
+fn reading(ask: LogAsk, move pods: Vec<LogPod>) -> LogDesk {
+    let d = LogDesk {}
+    d.start(ask)
+    let _ = d.board.plan(ask, move pods, 0)
+    while d.claim(1) is .Some(who) { d.opened(1, who) }
+    d
+}
+
+test "every pod is opened once and new ones join" {
+    let ask = ask_for(.Main, false)
+    let d = LogDesk {}
+    d.start(ask)
+    let _ = d.board.plan(ask, [web_pod("b2"), web_pod("a1")], 0)
+    assert board_text(d.board) == "a1:abriendo b2:abriendo"
+    assert d.claim(1) == .Some(0) && d.claim(1) == .Some(1) && d.claim(1) is .None
+    d.opened(1, 0)
+    let _ = d.board.plan(ask, [web_pod("b2"), web_pod("a1"), web_pod("c3")], 1)
+    assert board_text(d.board) == "a1:leyendo b2:abriendo c3:abriendo"
+    assert d.claim(1) == .Some(2) && d.claim(1) is .None
+}
+
+test "at most 20 pods, the newest, and the rest are counted" {
+    let ask = ask_for(.Main, false)
+    let pods: Vec<LogPod> = [LogPod { created_at: (100 + i).to_i64(), ..web_pod("p${10 + i}") } for i in 0..27u64]
+    let d = reading(ask, pods.clone())
+    assert d.board.sources.len() == LOG_PODS && d.board.left_out == 7
+    assert d.board.sources[0].label == "p17"
+    // Los que ya se leen siguen, aunque lleguen otros más nuevos.
+    pods.push(LogPod { created_at: 500, ..web_pod("p99") })
+    let _ = d.board.plan(ask, move pods, 1)
+    assert d.board.sources.len() == LOG_PODS && d.board.left_out == 8
+}
+
+test "a pod that goes away stays and says so once" {
+    let ask = ask_for(.Main, false)
+    let d = reading(ask, [web_pod("a1"), web_pod("b2")])
+    d.heard(1, 0, [line_at(1, 0, "uno")])
+    // Mientras se lee, no se corta: se acaba solo.
+    assert notes_text(d.board.plan(ask, [web_pod("b2")], 1)) == ""
+    assert board_text(d.board) == "a1:leyendo b2:leyendo"
+    d.closed(1, 0, .Cut, 2, .None)
+    assert notes_text(d.board.plan(ask, [web_pod("b2")], 3)) == "0 no existe"
+    assert board_text(d.board) == "a1:ya-no-existe b2:leyendo"
+    assert notes_text(d.board.plan(ask, [web_pod("b2")], 4)) == ""
+}
+
+fn crashed(restarts: u32) -> LogContainer {
+    LogContainer { state: .Waiting("CrashLoopBackOff"), restarts, last: .Some(("Error", 1)), ..running("app") }
+}
+
+fn one(move c: LogContainer) -> Vec<LogPod> { [pod_of("web-5d9f-a1", [c])] }
+
+/// Lo que se abre después de mirar: `intento`, si es con `previous`, y los avisos.
+fn LogDesk.look(mut d: LogDesk, move c: LogContainer, now_ns: u64) -> str {
+    let ask = d.ask ?? ask_for(.Main, false)
+    let notes = notes_text(d.board.plan(ask, one(move c), now_ns))
+    let s = d.board.sources[0]
+    let what = if s.state == .Opening { "abre ${s.restarts}${if s.old { " previous" } else { "" }}${if s.final { " final" } else { "" }}" } else { source_text(s.state) }
+    if s.state == .Opening && d.claim(1) is .Some(who) { d.opened(1, who) }
+    if notes == "" { what } else { "$what: $notes" }
+}
+
+test "a container that restarts while it is followed: the end of one attempt and then the other" {
+    let d = reading(ask_for(.Main, false), [web_pod("a1")])
+    d.heard(1, 0, [line_at(50, 0, "uno"), line_at(51, 0, "dos"), line_at(51, 0, "tres")])
+    d.closed(1, 0, .Read, 2, .None)
+    // Entre el final de la lectura y el del contenedor pudo escribir algo más.
+    let again = LogContainer { restarts: 1, last: .Some(("Error", 1)), ..running("app") }
+    assert d.look(again.clone(), 3) == "abre 0 previous final"
+    d.closed(1, 0, .Read, 4, .None)
+    assert d.look(again, 5) == "abre 1: 0 acaba Error 1, 0 reinicio"
+    assert d.board.sources[0].last_at == 51_000_000_000 && d.board.sources[0].same == 2
+}
+
+test "every new attempt of a crash loop is read once, without ever seeing it running" {
+    let d = reading(ask_for(.Main, false), one(crashed(3)))
+    d.heard(1, 0, [line_at(50, 0, "uno")])
+    d.closed(1, 0, .Read, 1, .None)
+    assert d.look(crashed(3), 2) == "esperando(CrashLoopBackOff): 0 acaba Error 1"
+    assert d.look(crashed(3), 3) == "esperando(CrashLoopBackOff)"
+    assert d.look(crashed(4), 4) == "abre 4 final: 0 reinicio"
+    d.closed(1, 0, .Read, 5, .None)
+    assert d.look(crashed(4), 6) == "esperando(CrashLoopBackOff): 0 acaba Error 1"
+    assert d.look(crashed(4), 90_000_000_000) == "esperando(CrashLoopBackOff)"
+    // Han pasado tres: solo se guarda el último.
+    assert d.look(crashed(7), 7) == "abre 7 final: 0 faltan 2, 0 reinicio"
+    d.closed(1, 0, .Read, 8, .None)
+    assert d.look(crashed(7), 8) == "esperando(CrashLoopBackOff): 0 acaba Error 1"
+    // En marcha, también se guarda el de antes.
+    let up = LogContainer { restarts: 10, last: .Some(("Error", 1)), ..running("app") }
+    assert d.look(up.clone(), 9) == "abre 9 previous final: 0 faltan 1, 0 reinicio"
+    d.closed(1, 0, .Read, 10, .None)
+    assert d.look(up, 11) == "abre 10: 0 acaba Error 1, 0 reinicio"
+}
+
+test "an attempt that changed while it was read is not taken for read" {
+    let d = reading(ask_for(.Main, false), one(crashed(3)))
+    d.closed(1, 0, .Read, 1, .None)
+    let up = LogContainer { restarts: 4, last: .Some(("Error", 1)), ..running("app") }
+    assert d.look(up, 2) == "abre 3 previous final"
+}
+
+test "one that ends for good says how, once read to its end" {
+    let d = reading(ask_for(.Main, false), [web_pod("a1")])
+    d.closed(1, 0, .Read, 1, .None)
+    let ended = LogContainer { state: .Ended("Completed", 0), ..running("app") }
+    assert d.look(ended.clone(), 2) == "abre 0 final"
+    // Un corte no es un final.
+    d.closed(1, 0, .Cut, 3, .None)
+    assert d.look(ended.clone(), 4) == "cortado"
+    assert d.look(ended.clone(), 60_000_000_000) == "abre 0 final"
+    d.closed(1, 0, .Read, 5, .None)
+    assert d.look(ended.clone(), 6) == "acabado(Completed,0): 0 acaba Completed 0"
+    assert d.look(ended, 7) == "acabado(Completed,0)"
+}
+
+test "a cut is tried again, more and more slowly" {
+    let ask = ask_for(.Main, false)
+    let d = reading(ask, [web_pod("a1")])
+    let sec: u64 = 1_000_000_000
+    d.closed(1, 0, .Cut, 0, .None)
+    let _ = d.board.plan(ask, [web_pod("a1")], 0)
+    assert board_text(d.board) == "a1:cortado"
+    let _ = d.board.plan(ask, [web_pod("a1")], sec)
+    assert board_text(d.board) == "a1:abriendo"
+    let _ = d.claim(1)
+    d.closed(1, 0, .Cut, sec, .None)
+    let _ = d.board.plan(ask, [web_pod("a1")], sec + sec / 2)
+    assert board_text(d.board) == "a1:cortado"
+    for _ in 0..10u64 {
+        let _ = d.board.plan(ask, [web_pod("a1")], 1000 * sec)
+        let _ = d.claim(1)
+        d.closed(1, 0, .Cut, 1000 * sec, .None)
+    }
+    let _ = d.board.plan(ask, [web_pod("a1")], 1011 * sec)
+    assert board_text(d.board) == "a1:abriendo"
+}
+
+test "one that is still being created is opened when it starts" {
+    let ask = ask_for(.Main, false)
+    let creating = LogContainer { state: .Waiting("ContainerCreating"), ..running("app") }
+    let d = LogDesk {}
+    d.start(ask)
+    let _ = d.board.plan(ask, [pod_of("web-5d9f-a1", [creating])], 0)
+    assert board_text(d.board) == "a1:esperando(ContainerCreating)" && d.claim(1) is .None
+    let _ = d.board.plan(ask, [web_pod("a1")], 1)
+    assert d.claim(1) == .Some(0)
+}
+
+test "containers are chosen by name, all or the main one" {
+    let pod = LogPod { main: "app", ..pod_of("web-5d9f-a1", [running("app"), LogContainer { role: .Sidecar, ..running("malla") }, LogContainer { role: .Init, state: .Ended("Completed", 0), ..running("migrar") }]) }
+    assert board_text(reading(ask_for(.All, false), [pod.clone()]).board) == "a1/app:leyendo a1/malla:leyendo a1/migrar:leyendo"
+    assert board_text(reading(ask_for(.Named("malla"), false), [pod.clone()]).board) == "a1:leyendo"
+    assert board_text(reading(ask_for(.Named("nada"), false), [pod.clone()]).board) == "a1:no-lo-tiene"
+    assert board_text(reading(ask_for(.Main, true), [pod.clone()]).board) == "a1:sin-anterior"
+}
+
+test "the previous attempt is read once, and a cut does not pass for its end" {
+    let ask = ask_for(.All, true)
+    let up = LogContainer { restarts: 3, last: .Some(("OOMKilled", 137)), ..running("app") }
+    let d = reading(ask, [pod_of("web-5d9f-a1", [up.clone(), running("malla")])])
+    // De los que no tienen, con todos elegidos no se dice nada.
+    assert board_text(d.board) == "a1/app:leyendo"
+    d.closed(1, 0, .Cut, 1, .None)
+    assert d.look(up.clone(), 2) == "cortado"
+    assert d.look(up.clone(), 60_000_000_000) == "abre 3 final"
+    d.closed(1, 0, .Read, 3, .None)
+    assert d.look(up.clone(), 4) == "acabado(OOMKilled,137): 0 acaba OOMKilled 137"
+    // Si se reinicia a medias, el que se leía ya no se guarda.
+    let e = reading(ask, one(up.clone()))
+    e.closed(1, 0, .Cut, 1, .None)
+    assert e.look(LogContainer { restarts: 4, ..up }, 60_000_000_000) == "acabado(OOMKilled,137): 0 faltan 1"
+}
+
+test "the last line, without its jump, is kept only if the pod is gone" {
+    let ask = ask_for(.Main, false)
+    let d = reading(ask, [web_pod("a1")])
+    d.closed(1, 0, .Read, 1, .Some(line_at(9, 0, "a med")))
+    assert d.lines.len() == 0
+    let _ = d.settle(ask, .Ok(Vec.new()), 2)
+    assert seen_lines(d.lines) == "a med|[no existe]"
+}
+
+test "names are short but never the same" {
+    assert short_name(WEB, "web-5d9f-x7k2p", Vec.new()) == "x7k2p"
+    assert short_name(WEB, "web-7c11-x7k2p", ["x7k2p"]) == "7c11-x7k2p"
+    assert short_name(LogSubject.Workload { kind: .StatefulSet, r#namespace: "datos", name: "redis" }, "redis-0", Vec.new()) == "redis-0"
+    assert short_name(LogSubject.Workload { kind: .DaemonSet, r#namespace: "x", name: "agente" }, "agente-9zz4k", Vec.new()) == "9zz4k"
+    assert short_name(LogSubject.Pod { r#namespace: "x", name: "depurar" }, "depurar", Vec.new()) == "depurar"
+    assert short_name(WEB, "otro", Vec.new()) == "otro"
+}
+
+test "what belongs to another request is not heard" {
+    let ask = ask_for(.Main, false)
+    let d = reading(ask, [web_pod("a1")])
+    d.heard(1, 0, [line_at(1, 0, "mía")])
+    d.heard(2, 0, [line_at(2, 0, "de otra")])
+    d.closed(2, 0, .Denied, 0, .None)
+    assert d.lines.len() == 1 && board_text(d.board) == "a1:leyendo"
+    d.start(LogAsk { request: 2, ..ask })
+    assert d.lines.len() == 0 && d.board.sources.len() == 0
+}
+
+test "if the window does not pick the lines up, the oldest go and are counted" {
+    let d = reading(ask_for(.Main, false), [web_pod("a1")])
+    for i in 0..60u64 { d.heard(1, 0, some_lines((i * 1000).to_i64(), 1_000)) }
+    assert d.lines.len() <= LOG_LINES_MAX && d.lines.len() + d.skipped == 60_000
+    assert d.lines[d.lines.len() - 1].seq == 59_999
+}
+
+test "a clock that goes back does not mix the lines of a container" {
+    let d = reading(ask_for(.Main, false), [web_pod("a1")])
+    d.heard(1, 0, [line_at(10, 0, "a"), line_at(8, 0, "b"), line_at(11, 0, "c")])
+    assert d.lines[1].at == d.lines[0].at && d.lines[1].seq > d.lines[0].seq
+}
+
+test "the address asks only for what is missing" {
+    let ask = LogAsk { container: .Main, ..ask_for(.Main, false) }
+    let s = LogSource { pod: "web-a", container: "app" }
+    assert log_url(ask, s, 500) == "http://localhost/api/v1/namespaces/tienda/pods/web-a/log?timestamps=true&container=app&follow=true&tailLines=500"
+    assert log_url(ask, LogSource { last_at: 1_798_137_900_500_000_000, ..s.clone() }, 500) ==
+        "http://localhost/api/v1/namespaces/tienda/pods/web-a/log?timestamps=true&container=app&follow=true&sinceTime=2026-12-24T18%3A45%3A00Z"
+    assert log_url(ask_for(.Main, true), s, 9) == "http://localhost/api/v1/namespaces/tienda/pods/web-a/log?timestamps=true&container=app&previous=true&tailLines=9"
+    assert log_url(ask, LogSource { old: true, final: true, ..s.clone() }, 9).contains("&container=app&previous=true&")
+    assert !log_url(ask, LogSource { final: true, ..s.clone() }, 9).contains("follow")
+    assert log_url(ask, LogSource { container: "", ..s.clone() }, 9).contains("log?timestamps=true&follow=true")
+}

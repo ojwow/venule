@@ -1,0 +1,224 @@
+/// Tests de la tabla con filas que no son de Kubernetes: orden, filtro, lo que no se mueve y las medidas.
+namespace venule
+
+struct Fruit {
+    name: str,
+    place: str = "huerto",
+    kind: str = "",
+    state: Health = .Healthy,
+    /// `.None`: no se sabe.
+    weight: Option<i64> = .None,
+}
+
+impl TableRow for Fruit {
+    fn place(r: Self) -> str { r.place.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    fn state(r: Self) -> Health { r.state }
+    fn image(r: Self) -> str { r.kind.clone() }
+    fn sort_key(r: Self, column: Text, _now: i64) -> SortKey {
+        if column == .Name { return SortKey.Words(r.name.clone()) }
+        if r.weight is .Some(n) { SortKey.Number(n) } else { .Unknown }
+    }
+    fn draw_cell(_r: Self, _s: State, mut _v: ui.View<Msg>, _key: str, _column: Text, _w: f32, _ink: ui.Color) {}
+    fn fields(_r: Self, _s: State) -> Vec<Field> { Vec.new() }
+}
+
+fn fruit(name: str, state: Health) -> Fruit { Fruit { name: name.clone(), state } }
+
+/// Los nombres de las filas, en orden.
+fn Table.names(t: Table) -> str { std.text.join([std.text.split(r.key, "/")[1].clone() for r in t.rows], " ") }
+
+/// Tal como llegan los datos: `fresh`.
+fn arranged(move t: Table, items: Vec<Fruit>, fresh: bool) -> Table {
+    arrange_rows(mut t, items.view_of(), "", fresh, 0)
+    t
+}
+
+test "at first, what is broken goes first, then what moves, then by namespace and name" {
+    let items: Vec<Fruit> = [
+        fruit("pera", .Healthy), Fruit { name: "uva", place: "almacen" }, fruit("kiwi", .Broken), fruit("higo", .Healthy),
+        fruit("mora", .Rolling), Fruit { name: "ajo", place: "zoco", state: .Broken },
+    ]
+    let t = arranged(Table {}, items, true)
+    assert t.names() == "kiwi ajo mora uva higo pera"
+    assert t.rows[1].key == "zoco/ajo" && t.rows[1].at == 5
+}
+
+fn weights() -> Vec<Fruit> {
+    [
+        Fruit { name: "a", weight: .Some(10) }, Fruit { name: "b" }, Fruit { name: "c", weight: .Some(9) },
+        Fruit { name: "d", weight: .Some(100) }, Fruit { name: "e", weight: .Some(9), state: .Broken },
+    ]
+}
+
+test "a column sorts numbers as numbers, both ways, and what is not known is always last" {
+    let up = arranged(Table { sort: .Some(Sort { column: .Ready, down: false }) }, weights(), false)
+    // Los que empatan, como de entrada.
+    assert up.names() == "e c a d b"
+    let down = arranged(Table { sort: .Some(Sort { column: .Ready, down: true }) }, weights(), false)
+    assert down.names() == "d a e c b"
+    let names = arranged(Table { sort: .Some(Sort { column: .Name, down: true }) }, weights(), false)
+    assert names.names() == "e d c b a"
+}
+
+test "the filter looks at the name, the namespace and the image, in any case" {
+    let items: Vec<Fruit> = [Fruit { name: "Pera", kind: "conferencia:1.2" }, Fruit { name: "uva", place: "bodega" }, Fruit { name: "kiwi" }]
+    let found: Vec<(str, str)> = [("  per ", "Pera"), ("BODE", "uva"), ("conferencia:1", "Pera"), ("huerto", "Pera kiwi"), ("", "uva Pera kiwi"), ("nada", "")]
+    for f in found { assert arranged(Table { filter: f.0.clone() }, items, false).names() == f.1 }
+    let t = Table {}
+    arrange_rows(mut t, items.view_of(), "bodega", false, 0)
+    assert t.names() == "uva"
+}
+
+/// Cien filas, de `f100` a `f199`, sanas menos las de `broken`.
+fn hundred(broken: Vec<str>) -> Vec<Fruit> {
+    let out: Vec<Fruit> = Vec.new()
+    for i in 0..100u64 {
+        let name = "f${100 + i}"
+        out.push(fruit(name, if broken.contains(name) { .Broken } else { .Healthy }))
+    }
+    out
+}
+
+/// A qué altura de la pantalla está una fila.
+fn Table.screen_y(t: Table, name: str) -> f32 { t.span(t.spot).top(t.index_of("huerto/$name") ?? 9999) - t.spot.scroll }
+
+test "new data never moves the row the user is on" {
+    let t = arranged(Table {}, hundred(Vec.new()), true)
+    t.selected = "huerto/f150"
+    t.spot = Spot { scroll: 50.0 * ROW_H - 130.0, height: 400.0 }
+    assert t.screen_y("f150") == 130.0
+    // Dos se rompen y pasan delante; luego se arreglan.
+    t = arranged(move t, hundred(["f180", "f190"]), true)
+    assert t.rows[0].key == "huerto/f180" && t.screen_y("f150") == 130.0
+    t = arranged(move t, hundred(Vec.new()), true)
+    assert t.screen_y("f150") == 130.0
+    // Si es la suya la que se rompe, la lista va con ella.
+    t = arranged(move t, hundred(["f150"]), true)
+    assert t.index_of("huerto/f150") == .Some(0) && t.spot.scroll == 0.0
+}
+
+test "if the row of the user is not in view, the first ones in view do not move" {
+    let t = arranged(Table {}, hundred(Vec.new()), true)
+    t.selected = "huerto/f110"
+    t.spot = Spot { scroll: 50.0 * ROW_H - 10.0, height: 400.0 }
+    t = arranged(move t, hundred(["f180"]), true)
+    assert t.screen_y("f150") == 10.0
+    // La primera desaparece: manda la siguiente.
+    let left = hundred(["f180"])
+    left.retain { f => f.name != "f150" }
+    t = arranged(move t, left, true)
+    assert t.screen_y("f151") == 10.0 + ROW_H
+}
+
+test "at the top, what has just broken is seen" {
+    let t = arranged(Table { spot: Spot { scroll: 0.0, height: 400.0 } }, hundred(Vec.new()), true)
+    t = arranged(move t, hundred(["f180"]), true)
+    assert t.spot.scroll == 0.0 && t.names().starts_with("f180 f100")
+}
+
+test "when the row of the user goes away, the user is on the one that takes its place" {
+    let t = arranged(Table { selected: "huerto/f110", spot: Spot { scroll: 0.0, height: 400.0 } }, hundred(Vec.new()), true)
+    let left = hundred(Vec.new())
+    left.retain { f => f.name != "f110" }
+    t = arranged(move t, left, true)
+    assert t.selected == "huerto/f111"
+    // Que la tape un filtro no la cambia: al quitarlo, ahí sigue.
+    t.filter = "f12"
+    t = arranged(move t, hundred(Vec.new()), false)
+    assert t.selected == "huerto/f111" && t.index_of(t.selected) is .None
+}
+
+/// Diez filas a la vista de cien, con la quinta desplegada.
+fn unfolded_span() -> Span { Span { count: 100, open: .Some(4), fold: 100.0, height: 10.0 * ROW_H } }
+
+test "an unfolded row pushes the ones below, and nothing is lost" {
+    let p = unfolded_span()
+    assert p.top(4) == 4.0 * ROW_H && p.bottom(4) == 5.0 * ROW_H + 100.0 && p.top(5) == p.bottom(4)
+    for i in 0..100u64 {
+        assert p.row_at(p.top(i)) == i && p.row_at(p.bottom(i) - 1.0) == i
+    }
+    assert p.clamp(1_000_000.0) == 100.0 * ROW_H + 100.0 - p.height
+    assert p.clamp(0.0 - 5.0) == 0.0
+    assert p.row_at(1_000_000.0) == 99
+    assert (Span { count: 0, open: .None, fold: 0.0, height: 100.0 }).clamp(50.0) == 0.0
+}
+
+test "the rows that are drawn cover all that is seen, wherever the list is" {
+    let p = unfolded_span()
+    for step in 0..700u64 {
+        let y = p.clamp(step.to_f32() * 7.0)
+        let at = p.window(y)
+        assert p.top(at.first) <= y && p.bottom(at.end - 1) >= std.f32.min(y + p.height, p.bottom(99))
+        assert at.end - at.first <= 16
+        assert at.top == p.top(at.anchor) - y
+    }
+}
+
+test "going to a row moves the list just enough" {
+    let p = unfolded_span()
+    assert p.reveal(3, 0.0) == 0.0
+    // Con lo que lleva desplegado.
+    assert p.reveal(4, 0.0) == 0.0
+    assert p.reveal(4, p.top(8)) == p.top(4)
+    assert p.reveal(20, 0.0) == p.bottom(20) - p.height
+    let small = Span { height: 80.0, ..p }
+    assert small.reveal(4, 0.0) == p.top(4)
+    assert p.first_whole(0.0) == 0 && p.first_whole(1.0) == 1 && p.first_whole(p.top(5) - 3.0) == 5
+}
+
+fn total(columns: Vec<Column>, widths: Vec<f32>) -> f32 {
+    let out: f32 = 0.0
+    let gap: f32 = 0.0
+    for i in 0..columns.len() {
+        if widths[i] == 0.0 { continue }
+        out += gap + widths[i]
+        gap = columns[i].gap()
+    }
+    out
+}
+
+test "the columns of every list fit, and the ones that matter are always there" {
+    let lists: Vec<Vec<Column>> = [workload_columns(), pod_columns(), job_columns(), cron_columns(), hpa_columns()]
+    for columns in lists {
+        let shown: u64 = 0
+        for room in 608..1800u64 {
+            let widths = column_widths(columns, room.to_f32())
+            assert total(columns, widths) <= room.to_f32()
+            let now = widths.count { w => w > 0.0 }
+            assert widths[0] >= columns[0].min
+            for i in 0..columns.len() {
+                assert widths[i] == 0.0 || widths[i] >= columns[i].min
+                assert columns[i].drop > 0 || widths[i] > 0.0
+            }
+            // Con más sitio nunca se ven menos.
+            assert now >= shown
+            shown = now
+        }
+        assert shown == columns.len()
+    }
+}
+
+test "columns go away in order, and the spare room is shared" {
+    let columns: Vec<Column> = [
+        Column { title: .Name, min: 100.0, share: 3.0 }, Column { title: .Node, min: 100.0, drop: 2 }, Column { title: .Image, min: 100.0, share: 1.0, drop: 1 },
+    ]
+    assert column_widths(columns, 428.0) == ([175.0, 100.0, 125.0])
+    assert column_widths(columns, 327.0) == ([184.0, 0.0, 128.0])
+    assert column_widths(columns, 213.0) == ([213.0, 0.0, 0.0])
+}
+
+test "the spare room goes first to the columns that are below what their content asks for" {
+    let columns: Vec<Column> = [
+        Column { title: .Name, min: 100.0, share: 1.0, want: 250.0 }, Column { title: .Node, min: 100.0, share: 1.0 },
+    ]
+    assert column_widths(columns, 314.0) == ([200.0, 100.0])
+    // Lo que sobra después se reparte como siempre.
+    assert column_widths(columns, 514.0) == ([325.0, 175.0])
+}
+
+test "the names kept to measure are the widest ones, without repeating" {
+    let kept: Vec<str> = Vec.new()
+    for name in ["iiiiiiiiii", "mmmmmmmm", "abc", "mmmmmmmm", "a", "abcdefgh", "ab", "abcd", "abcde", "abcdef"] { keep_widest(mut kept, name.clone()) }
+    assert kept.len() == WIDEST_KEPT && kept[0] == "mmmmmmmm" && !kept.contains("a")
+}

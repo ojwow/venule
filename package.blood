@@ -1,0 +1,14 @@
+Package {
+    name: "venule"
+    toolchain: "0.0.19"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

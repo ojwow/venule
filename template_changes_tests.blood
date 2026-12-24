@@ -1,0 +1,121 @@
+/// Tests de en qué se diferencian dos plantillas.
+namespace venule
+
+fn value_said(v: Option<FieldValue>) -> str {
+    let .Some(x) = v else { return "·" }
+    if x.secret { "SECRETO" } else if x.reference { "(${x.text})" } else { x.text.clone() }
+}
+
+fn changes_said(all: Vec<Change>) -> str {
+    std.text.join([("${c.container}|${c.field}: ${value_said(c.before)} > ${value_said(c.after)}") for c in all], "\n")
+}
+
+/// Lo que cambia entre dos `spec` de pod.
+fn between(a: str, b: str) -> str fails { std.json.Bad } {
+    changes_said(template_changes(std.json.Value.parse(r#"{"metadata":{"creationTimestamp":null},"spec":X}"#.replace("X", a))?, std.json.Value.parse(r#"{"spec":X}"#.replace("X", b))?))
+}
+
+/// Lo mismo entre dos contenedores `app`.
+fn in_app(a: str, b: str) -> str fails { std.json.Bad } {
+    let one = r#"{"containers":[{"name":"app",X}]}"#
+    between(one.replace("X", a), one.replace("X", b))?
+}
+
+test "images, variables and resources, each with its field, before and after" {
+    let a = r#""image":"pagos:2.4.0","env":[{"name":"PASARELA","value":"a"},{"name":"NIVEL","value":"info"}],"resources":{"limits":{"memory":"256Mi"}}"#
+    let b = r#""resources":{"limits":{"memory":"512Mi"}},"image":"pagos:2.4.1","env":[{"name":"NIVEL","value":"debug"},{"name":"PASARELA_URL","valueFrom":{"configMapKeyRef":{"name":"pagos-config","key":"url"}}}]"#
+    assert in_app(a, b)? == """
+        app|image: pagos:2.4.0 > pagos:2.4.1
+        app|env.NIVEL: info > debug
+        app|env.PASARELA: a > ·
+        app|env.PASARELA_URL: · > (ConfigMap pagos-config/url)
+        app|resources.limits.memory: 256Mi > 512Mi
+        """.trim()
+}
+
+test "order counts only where kubernetes looks at it" {
+    let two = r#"{"containers":[{"name":"a","image":"x"},{"name":"b","image":"y"}],"tolerations":[{"key":"p"},{"key":"q"}],"volumes":[{"name":"v","emptyDir":{}},{"name":"w","secret":{"secretName":"s"}}]}"#
+    let swapped = r#"{"containers":[{"name":"b","image":"y"},{"image":"x","name":"a"}],"tolerations":[{"key":"q"},{"key":"p"}],"volumes":[{"name":"w","secret":{"secretName":"s"}},{"name":"v","emptyDir":{}}]}"#
+    assert between(two, swapped)? == ""
+    // Los de arranque van uno detrás de otro, y los argumentos también.
+    let init = r#"{"initContainers":[{"name":"a"},{"name":"b"}]}"#
+    assert between(init, r#"{"initContainers":[{"name":"b"},{"name":"a"}]}"#)? == "|initContainers: a b > b a"
+    assert in_app(r#""args":["-a","-b"]"#, r#""args":["-b","-a"]"#)? == "app|args: -a -b > -b -a"
+    assert in_app(r#""args":["-a","-b"]"#, r#""args":["-a","-n","-b","-b"]"#)? == "app|args: · > -n\napp|args: · > -b"
+    // Una variable que usa otra tiene que ir detrás de ella.
+    let plain = r#""env":[{"name":"A","value":"1"},{"name":"B","value":"2"}]"#
+    assert in_app(plain, r#""env":[{"name":"B","value":"2"},{"name":"A","value":"1"}]"#)? == ""
+    let uses = r#""env":[{"name":"A","value":"1"},{"name":"B","value":"$(A)"}]"#
+    assert in_app(uses, r#""env":[{"name":"B","value":"$(A)"},{"name":"A","value":"1"}]"#)? == "app|env: A B > B A"
+}
+
+test "lists are matched by their key" {
+    let a = r#""ports":[{"containerPort":53,"protocol":"UDP","name":"dns"},{"containerPort":53,"protocol":"TCP","name":"dns-tcp"}],"volumeMounts":[{"name":"v","mountPath":"/etc/x"}]"#
+    let b = r#""ports":[{"containerPort":53,"name":"dns-tcp2"},{"containerPort":53,"protocol":"UDP","name":"dns"}],"volumeMounts":[{"name":"v","mountPath":"/etc/x","readOnly":true}]"#
+    assert in_app(a, b)? == "app|ports.53/TCP.name: dns-tcp > dns-tcp2\napp|volumeMounts./etc/x.readOnly: · > true"
+    assert between(r#"{"imagePullSecrets":[{"name":"uno"}]}"#, r#"{"imagePullSecrets":[{"name":"dos"}]}"#)? == "|imagePullSecrets: · > dos\n|imagePullSecrets: uno > ·"
+        || between(r#"{"imagePullSecrets":[{"name":"uno"}]}"#, r#"{"imagePullSecrets":[{"name":"dos"}]}"#)? == "|imagePullSecrets: uno > ·\n|imagePullSecrets: · > dos"
+}
+
+test "probes, selectors, tolerations, volumes and containers that come and go" {
+    let a = r#"{"nodeSelector":{"disk":"hdd"},"containers":[{"name":"app","readinessProbe":{"httpGet":{"path":"/ok","port":80}}}],"volumes":[{"name":"d","emptyDir":{}}]}"#
+    let b = r#"{"nodeSelector":{"disk":"ssd"},"containers":[{"name":"app","readinessProbe":{"httpGet":{"path":"/ok","port":"80"}}},{"name":"proxy","image":"envoy:1","terminationMessagePath":"/dev/termination-log"}],"tolerations":[{"key":"gpu","effect":"NoSchedule"}],"volumes":[{"name":"d","configMap":{"name":"c"}}]}"#
+    assert between(a, b)? == """
+        proxy|: · > containers
+        proxy|image: · > envoy:1
+        |nodeSelector.disk: hdd > ssd
+        |tolerations: · > effect: NoSchedule, key: gpu
+        |volumes.d.configMap.name: · > c
+        |volumes.d.emptyDir: {} > ·
+        app|readinessProbe.httpGet.port: 80 > "80"
+        """.trim()
+}
+
+test "what only looks different is not a change" {
+    assert in_app(r#""image":"x""#, r#""image":"x","env":[],"resources":{},"securityContext":{},"command":null"#)? == ""
+    assert in_app(r#""resources":{"limits":{"cpu":"0.5","memory":"1Gi"}}"#, r#""resources":{"limits":{"cpu":"500m","memory":"1024Mi"}}"#)? == ""
+    let patch = std.json.Value.parse(r#"{"$patch":"replace","metadata":{"labels":{"app":"x","pod-template-hash":"1"}}}"#)?
+    let own = std.json.Value.parse(r#"{"metadata":{"creationTimestamp":null,"labels":{"app":"x","pod-template-hash":"2"}}}"#)?
+    assert changes_said(template_changes(patch, own)) == ""
+    assert template_changes(.Null, .Null).len() == 0
+}
+
+test "literal values that sound like a secret are not said, and references are" {
+    let a = r#""env":[{"name":"DB_PASSWORD","value":"uno"},{"name":"API_TOKEN","value":"x"},{"name":"URL","value":"a"}],"args":["--api-key=abc","--token","t1","--level=1"]"#
+    let b = r#""env":[{"name":"DB_PASSWORD","value":"dos"},{"name":"API_TOKEN","valueFrom":{"secretKeyRef":{"name":"api","key":"token"}}},{"name":"URL","value":"postgres://ana:clave@db/x"}],"args":["--api-key=abd","--token","t2","--level=2"]"#
+    let said = in_app(a, b)?
+    assert said.contains("app|env.DB_PASSWORD: SECRETO > SECRETO") && said.contains("app|env.API_TOKEN: SECRETO > (Secret api/token)")
+    assert said.contains("app|env.URL: a > SECRETO") && said.contains("app|args: --level=1 > ·")
+    for hidden in ["uno", "dos", "clave", "abc", "abd", "t1", "t2"] { assert !said.contains(hidden) }
+    let header = r#""livenessProbe":{"httpGet":{"httpHeaders":[{"name":"Authorization","value":"V"}]}}"#
+    assert in_app(header.replace("V", "Basic 1"), header.replace("V", "Basic 2"))? == "app|livenessProbe.httpGet.httpHeaders.Authorization.value: SECRETO > SECRETO"
+    let script = r#""command":["sh","-c","export PASSWORD=V; run"]"#
+    assert !in_app(script.replace("V", "hola"), script.replace("V", "adios"))?.contains("hola")
+}
+
+test "a secret is hidden wherever it is written" {
+    // Dónde va cada uno: en una variable o en un argumento.
+    let env = r#""env":[{"name":"NAME","value":"VALUE"}]"#
+    for (name, value) in [("DB_PASS", "V"), ("ConnectionStrings__Db", "Server=db;User=ana;Password=V"), ("SENTRY_DSN", "V"), ("OPTS", "-Dpass=V -Xmx1g"), ("REPO", "https://V@git.example.com/x")] {
+        let one = env.replace("NAME", name).replace("VALUE", value)
+        assert in_app(one.replace("V", "zorro1"), one.replace("V", "zorro2"))? == "app|env.$name: SECRETO > SECRETO"
+    }
+    let args = r#""args":["env","ARG"]"#
+    for arg in ["DB_PASSWORD=V", "mysql --password V", "mysql --password=V -h db", "curl -H 'Authorization: Bearer V' https://a.com", "git clone https://V@git.example.com/x", "export DB_PASS=V; run", "Password: V"] {
+        let one = args.replace("ARG", arg)
+        let said = in_app(one.replace("V", "zorro1"), one.replace("V", "zorro2"))?
+        assert said.contains("SECRETO") && !said.contains("zorro")
+    }
+    let note = r#"{"metadata":{"annotations":{"nota":"token=V"}}}"#
+    let said = changes_said(template_changes(std.json.Value.parse(note.replace("V", "zorro1"))?, std.json.Value.parse(note.replace("V", "zorro2"))?))
+    assert said.contains("SECRETO") && !said.contains("zorro")
+}
+
+test "what holds no secret is still said" {
+    for text in ["--level=1", "http://a.com:80/x", "postgres://db:5432/pagos", "run --bypass", "a@b.com", "sube a 2.4.1", "--port 80", "compass"] { assert !holds_secret(text) }
+}
+
+test "thousands of identical arguments are compared one by one" {
+    let many = std.text.join([r#""x""# for _ in 0..4000u64], ",")
+    assert in_app(r#""args":[X]"#.replace("X", many), r#""args":[X,"x"]"#.replace("X", many))? == "app|args: · > x"
+}

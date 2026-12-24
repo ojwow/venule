@@ -1,0 +1,548 @@
+/// Los logs, de los bytes que manda el clúster a líneas que se pueden enseñar. Lo que hay en ellos lo ha
+/// escrito otro: sale sin secuencias de control, con un largo máximo y sin que nada se ejecute.
+namespace venule
+
+/// Lo que se guarda como mucho de una línea.
+const LOG_LINE_MAX: u64 = 16 * 1024
+/// Lo mismo con la hora que pone delante el servidor.
+const RAW_LINE_MAX: u64 = LOG_LINE_MAX + 64
+/// Cada cuántas columnas para un tabulador.
+const TAB_STOP: u64 = 8
+/// Un nivel va al principio de la línea: más allá no se busca.
+const LEVEL_WITHIN: u64 = 300
+
+@derive(Copy, Eq)
+enum Level { Plain, Warn, Error }
+
+/// Un tramo del texto con uno de los 16 colores básicos de una terminal, en bytes.
+@derive(Copy, Eq)
+struct Hue {
+    from: u32,
+    to: u32,
+    ink: u8,
+}
+
+/// Lo que dice Venule, y no el contenedor, en mitad de un log.
+@derive(Eq)
+enum LogNote {
+    /// El contenedor ha acabado: por qué y con qué código.
+    Ended(str, i64),
+    /// Ha vuelto a arrancar: lo que sigue es de otro intento.
+    Restarted,
+    PodGone,
+    /// Tantos intentos que no se han podido leer enteros: el clúster ya no los guarda.
+    Missed(u32),
+}
+
+struct LogLine {
+    /// La hora del servidor, en nanosegundos Unix.
+    at: i64,
+    /// En qué orden ha llegado, para desempatar.
+    seq: u64 = 0,
+    /// De quién es: su puesto en `LogBoard.sources`.
+    who: u32 = 0,
+    text: str = "",
+    /// Las columnas que ocupa.
+    width: u32 = 0,
+    hues: Vec<Hue> = Vec.new(),
+    level: Level = .Plain,
+    level_from: u32 = 0,
+    level_to: u32 = 0,
+    /// Los bytes que no se han guardado porque no cabían.
+    lost: u64 = 0,
+    /// Es un JSON que se puede desplegar.
+    json: bool = false,
+    note: Option<LogNote> = .None,
+}
+
+// De trozos a líneas.
+
+/// Junta en líneas los trozos que van llegando. De una muy larga solo guarda el principio.
+struct LineReader {
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Lo que ya se ha tirado de la que está a medias.
+    lost: u64 = 0,
+}
+
+/// Da a `each` cada línea completa, sin su salto, y cuántos bytes le faltan.
+fn LineReader.feed(mut r: LineReader, chunk: [u8], each: |[u8], u64| -> ()) {
+    let from: u64 = 0
+    while from < chunk.len {
+        let end = std.bytes.find_byte(chunk, from, chunk.len, '\n')
+        if end < chunk.len && r.line.len() == 0 && end - from <= RAW_LINE_MAX {
+            // Lo normal: está entera en el trozo.
+            each(chunk[from..end], 0)
+        } else {
+            let room = RAW_LINE_MAX - r.line.len()
+            let kept = std.num.min(end - from, room)
+            r.line.push_bytes(chunk[from..from + kept])
+            r.lost += end - from - kept
+            if end < chunk.len { r.finish(each) }
+        }
+        from = end + 1
+    }
+}
+
+/// Da la que se ha quedado sin salto al final, si la hay.
+fn LineReader.finish(mut r: LineReader, each: |[u8], u64| -> ()) {
+    if r.line.len() == 0 { return }
+    each(r.line.view_of(), r.lost)
+    r.line.clear()
+    r.lost = 0
+}
+
+// De bytes a una línea.
+
+/// Lee una línea con su hora delante. Si no la lleva, vale `before`, la de la anterior.
+fn read_line(raw: [u8], lost: u64, before: i64) -> LogLine {
+    let space = std.bytes.find_byte(raw, 0, std.num.min(raw.len, 40), ' ')
+    let at = before
+    let from: u64 = 0
+    if server_time(raw[0..space]) is .Some(ns) {
+        at = ns
+        from = std.num.min(space + 1, raw.len)
+    }
+    let to = raw.len
+    if lost == 0 && to > from && raw[to - 1] == '\r' { to -= 1 }
+    let missing = lost
+    if to - from > LOG_LINE_MAX {
+        let cut = whole_letters(raw, from + LOG_LINE_MAX)
+        missing += to - cut
+        to = cut
+    }
+    let line = LogLine { at, lost: missing }
+    fill_text(mut line, raw[from..to])
+    find_level(mut line)
+    line.json = missing == 0 && is_json(line.text)
+    line
+}
+
+/// El final más cercano a `at`, hacia atrás, que no parte una letra.
+fn whole_letters(raw: [u8], at: u64) -> u64 {
+    let to = at
+    for _ in 0..3u64 {
+        if raw[to] & 0xC0 != 0x80 { return to }
+        to -= 1
+    }
+    to
+}
+
+/// La hora que pone el servidor, como `2026-12-24T18:45:00.123456789Z`.
+fn server_time(raw: [u8]) -> Option<i64> {
+    if raw.len < 20 || raw[4] != '-' || raw[10] != 'T' { return .None }
+    let text = std.text.from_utf8_lossy(raw)
+    try { .Some(std.time.parse_rfc3339(text)?.ns) } catch { std.Malformed { .. } => .None }
+}
+
+/// Pone el texto, su ancho y sus colores.
+fn fill_text(mut line: LogLine, raw: [u8]) {
+    let simple = true
+    for b in raw {
+        if b < 32 || b >= 127 {
+            simple = false
+            break
+        }
+    }
+    line.text = std.text.from_utf8_lossy(raw)
+    line.width = raw.len.to_u32()
+    if !simple { read_marks(mut line) }
+}
+
+/// Lee los colores, quita las demás secuencias y deja a la vista los otros bytes de control.
+fn read_marks(mut line: LogLine) {
+    let text = std.mem.take(mut line.text)
+    let out = std.text.with_capacity(text.len)
+    let width: u64 = 0
+    let ink: Option<u8> = .None
+    let since: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        let b = std.text.byte(text, i)
+        if b == 0x1b {
+            let end = sequence_end(text, i)
+            if end > i {
+                if std.text.byte(text, end - 1) == 'm' && std.text.byte(text, i + 1) == '[' {
+                    let next = colour_after(text[i + 2..end - 1], ink)
+                    if next != ink {
+                        push_hue(mut line.hues, since, out.len, ink)
+                        since = out.len
+                        ink = next
+                    }
+                }
+                i = end
+                continue
+            }
+        }
+        if b == '\t' {
+            let gap = TAB_STOP - width % TAB_STOP
+            out.push(std.text.repeat(" ", gap))
+            width += gap
+            i += 1
+        } else if b < 32 || b == 127 {
+            out.push("^")
+            // Como en una terminal: ^G, ^M… y ^? el de borrar.
+            std.text.push_byte(mut out, if b == 127 { '?' } else { b + 64 })
+            width += 2
+            i += 1
+        } else if b < 127 {
+            std.text.push_byte(mut out, b)
+            width += 1
+            i += 1
+        } else {
+            let size = letter_size(b)
+            let code = scalar_at(text, i, size)
+            if unprintable(text, i) > 0 {
+                let shown = "<U+${hex4(code)}>"
+                width += shown.len
+                out.push(shown)
+            } else {
+                out.push(text[i..i + size])
+                width += std.text.char_width(std.text.Char(code))
+            }
+            i += size
+        }
+    }
+    push_hue(mut line.hues, since, out.len, ink)
+    line.width = width.to_u32()
+    line.text = out
+}
+
+fn push_hue(mut hues: Vec<Hue>, from: u64, to: u64, ink: Option<u8>) {
+    if ink is .Some(n) && to > from { hues.push(Hue { from: from.to_u32(), to: to.to_u32(), ink: n }) }
+}
+
+/// Los bytes de una letra según el primero.
+fn letter_size(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 } }
+
+fn scalar_at(text: str, i: u64, size: u64) -> u32 {
+    let first = std.text.byte(text, i).to_u32()
+    let code = match size { 1 => first, 2 => first & 0x1F, 3 => first & 0x0F, _ => first & 0x07 }
+    for j in 1..size { code = code * 64 + (std.text.byte(text, i + j).to_u32() & 0x3F) }
+    code
+}
+
+fn hex4(code: u32) -> str { std.text.fmt_hex_u64_upper(code.to_u64(), 4) }
+
+/// Dónde acaba la secuencia que empieza en `i`, o `i` si está a medias.
+fn sequence_end(text: str, i: u64) -> u64 {
+    if i + 1 >= text.len { return i }
+    let kind = std.text.byte(text, i + 1)
+    if kind == '[' {
+        let j = i + 2
+        while j < text.len {
+            let b = std.text.byte(text, j)
+            if b >= 0x40 && b <= 0x7e { return j + 1 }
+            if b < 0x20 || b > 0x7e { return i }
+            j += 1
+        }
+        return i
+    }
+    // Las que llevan un texto: el título de la ventana, un enlace…
+    if kind == ']' || kind == 'P' || kind == '_' || kind == '^' {
+        let j = i + 2
+        while j < text.len {
+            let b = std.text.byte(text, j)
+            if b == 7 { return j + 1 }
+            if b == 0x1b { return if j + 1 < text.len && std.text.byte(text, j + 1) == '\\' { j + 2 } else { j } }
+            j += 1
+        }
+        return i
+    }
+    if kind >= 0x20 && kind <= 0x7e { i + 2 } else { i }
+}
+
+/// El color que queda tras una orden como `1;31`: solo los 16 básicos, y el fondo no cuenta.
+fn colour_after(codes: str, ink: Option<u8>) -> Option<u8> {
+    let out = ink
+    let parts = std.text.split(codes, ";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let n = if parts[i] == "" { 0 } else { std.text.parse_u64(parts[i]) ?? 999 }
+        if n == 0 || n == 39 {
+            out = .None
+        } else if n >= 30 && n <= 37 {
+            out = .Some((n - 30).to_u8())
+        } else if n >= 90 && n <= 97 {
+            out = .Some((n - 82).to_u8())
+        } else if n == 38 || n == 48 {
+            // `38;5;N` y `38;2;R;G;B`.
+            let by_number = i + 2 < parts.len() && parts[i + 1] == "5"
+            let basic = if by_number { std.text.parse_u64(parts[i + 2]) ?? 999 } else { 999 }
+            if n == 38 { out = if basic < 16 { .Some(basic.to_u8()) } else { .None } }
+            i += if by_number { 2 } else { 4 }
+        }
+        i += 1
+    }
+    out
+}
+
+// El nivel.
+
+const ERROR_WORDS: [str; 6] = ["error", "err", "fatal", "panic", "critical", "severe"]
+const WARN_WORDS: [str; 2] = ["warn", "warning"]
+/// Detrás de esto, una palabra en minúsculas es un nivel.
+const LEVEL_KEYS: [str; 7] = ["level=", "level=\"", "lvl=", "severity=", "level\":\"", "severity\":\"", "lvl\":\""]
+
+/// Busca el primer nivel que esté escrito. En minúsculas solo vale donde los programas lo ponen:
+/// `level=error`, `"level":"error"`, `[error]` o al empezar, `error:`.
+fn find_level(mut line: LogLine) {
+    let text = line.text
+    let end = std.num.min(text.len, LEVEL_WITHIN)
+    let i: u64 = 0
+    while i < end {
+        if !in_word(std.text.byte(text, i)) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < text.len && in_word(std.text.byte(text, i)) { i += 1 }
+        if i - from < 3 || i - from > 8 { continue }
+        let level = level_named(text[from..i])
+        if level == .Plain || !is_level_place(text, from, i) { continue }
+        line.level = level
+        line.level_from = from.to_u32()
+        line.level_to = i.to_u32()
+        return
+    }
+}
+
+fn in_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 128 }
+
+fn level_named(word: view str) -> Level {
+    for w in ERROR_WORDS { if std.text.eq_ignore_ascii_case(word, w) { return .Error } }
+    for w in WARN_WORDS { if std.text.eq_ignore_ascii_case(word, w) { return .Warn } }
+    .Plain
+}
+
+fn is_level_place(text: str, from: u64, to: u64) -> bool {
+    let shouted = true
+    for i in from..to { if !std.text.is_ascii_upper(std.text.byte(text, i)) { shouted = false } }
+    if shouted { return true }
+    let next: u8 = if to < text.len { std.text.byte(text, to) } else { 0 }
+    if from == 0 { return next == ':' }
+    if std.text.byte(text, from - 1) == '[' { return next == ']' }
+    let start: u64 = if from > 16 { from - 16 } else { 0 }
+    // Sin partir una letra: cortar un texto por medio de una acaba con el programa.
+    while start < from && std.text.byte(text, start) & 0xC0 == 0x80 { start += 1 }
+    let before = std.text.replace(std.text.lower(text[start..from]), " ", "")
+    for key in LEVEL_KEYS { if before.ends_with(key) { return true } }
+    false
+}
+
+// JSON.
+
+/// La línea entera es un objeto o una lista de JSON con algo dentro.
+fn is_json(text: str) -> bool {
+    let raw: [u8] = text
+    let from = std.json.skip_ws(raw, 0)
+    if raw.len < from + 3 || (raw[from] != '{' && raw[from] != '[') { return false }
+    let at = from
+    let read = try { std.json.skip_value(raw, mut at)?; true } catch { std.json.Bad { .. } => false }
+    read && std.json.skip_ws(raw, at) == raw.len
+}
+
+/// Más hondo que esto ya no se sangra.
+const MAX_INDENT: u64 = 40
+
+/// Los renglones de un JSON puesto en vertical. No cambia ningún valor: solo lo de entre ellos.
+fn unfold_json(text: str) -> Vec<str> {
+    let raw: [u8] = text
+    let rows: Vec<str> = Vec.new()
+    let row = ""
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b == '"' {
+            let end = string_end(raw, i)
+            row.push(text[i..end])
+            i = end
+            continue
+        }
+        i += 1
+        if b == '{' || b == '[' {
+            std.text.push_byte(mut row, b)
+            let next = std.json.skip_ws(raw, i)
+            if next < raw.len && (raw[next] == '}' || raw[next] == ']') {
+                std.text.push_byte(mut row, raw[next])
+                i = next + 1
+            } else {
+                depth += 1
+                rows.push(std.mem.replace(mut row, indent(depth)))
+            }
+        } else if b == '}' || b == ']' {
+            depth = if depth == 0 { 0 } else { depth - 1 }
+            rows.push(std.mem.replace(mut row, indent(depth)))
+            std.text.push_byte(mut row, b)
+        } else if b == ',' {
+            row.push(",")
+            rows.push(std.mem.replace(mut row, indent(depth)))
+        } else if b == ':' {
+            row.push(": ")
+        } else if b > 32 {
+            // Números y palabras: ASCII, porque ya se ha comprobado que es un JSON.
+            if b < 128 { std.text.push_byte(mut row, b) }
+        }
+    }
+    rows.push(row)
+    rows
+}
+
+fn indent(depth: u64) -> str { std.text.repeat("  ", std.num.min(depth, MAX_INDENT)) }
+
+/// Detrás de las comillas que cierran la cadena que empieza en `i`.
+fn string_end(raw: [u8], i: u64) -> u64 {
+    let j = i + 1
+    while j < raw.len {
+        if raw[j] == '"' { return j + 1 }
+        j += if raw[j] == '\\' { 2 } else { 1 }
+    }
+    raw.len
+}
+
+// Los contenedores de un pod.
+
+@derive(Eq)
+enum LogContainerState {
+    Running,
+    /// El motivo de Kubernetes; vacío si aún no lo ha dicho.
+    Waiting(str),
+    /// El motivo y el código con el que salió.
+    Ended(str, i64),
+}
+
+struct LogContainer {
+    name: str,
+    role: ContainerRole,
+    restarts: u32,
+    state: LogContainerState,
+    /// Cómo acabó el intento anterior, si lo hubo: su log se guarda.
+    last: Option<(str, i64)> = .None,
+}
+
+/// Lo que hace falta de un pod para leer sus logs.
+struct LogPod {
+    name: str,
+    created_at: i64 = 0,
+    /// Los normales, los que los acompañan y los de arranque. Vacío si no se han podido leer.
+    containers: Vec<LogContainer> = Vec.new(),
+    /// El que se lee si no se elige otro.
+    main: str = "",
+    /// Se está borrando.
+    leaving: bool = false,
+}
+
+fn parse_log_pods(json: str) -> Vec<LogPod> fails { ParseError } {
+    let body: ApiList<ApiLogPod> = decode_list<ApiLogPod>(json)?
+    [to_log_pod(p) for p in body.items.all]
+}
+
+const DEFAULT_CONTAINER: str = "kubectl.kubernetes.io/default-container"
+
+fn to_log_pod(p: ApiLogPod) -> LogPod {
+    let meta = p.metadata ?? ApiLogMeta {}
+    let spec = p.spec ?? ApiPodSpec {}
+    let status = p.status ?? ApiPodStatus {}
+    let said: Vec<ApiContainerStatus> = status.containerStatuses ?? Vec.new()
+    said.append_move(status.initContainerStatuses ?? Vec.new())
+    let containers: Vec<LogContainer> = Vec.new()
+    for c in spec.containers ?? Vec.new() { containers.push(to_log_container(c, .Main, said)) }
+    let first = if containers.len() == 0 { "" } else { containers[0].name.clone() }
+    let starters: Vec<ApiContainer> = spec.initContainers ?? Vec.new()
+    for c in starters { if (c.restartPolicy ?? "") == "Always" { containers.push(to_log_container(c, .Sidecar, said)) } }
+    for c in starters { if (c.restartPolicy ?? "") != "Always" { containers.push(to_log_container(c, .Init, said)) } }
+    let notes = meta.annotations ?? std.Map.new()
+    let chosen = notes.get_cloned(DEFAULT_CONTAINER) ?? ""
+    LogPod {
+        name: meta.name ?? "",
+        created_at: seconds(meta.creationTimestamp),
+        main: if (containers.any { c => c.name == chosen }) { chosen } else { first },
+        containers,
+        leaving: meta.deletionTimestamp.is_some(),
+    }
+}
+
+fn to_log_container(c: ApiContainer, role: ContainerRole, said: Vec<ApiContainerStatus>) -> LogContainer {
+    let name = c.name ?? ""
+    let out = LogContainer { name: name.clone(), role, restarts: 0, state: .Waiting("") }
+    for s in said {
+        if (s.name ?? "") != name { continue }
+        out.restarts = s.restartCount ?? 0
+        let last = s.lastState ?? ApiContainerState {}
+        if last.terminated is .Some(end) { out.last = .Some((end.reason ?? "", end.exitCode ?? 0)) }
+        let now = s.state ?? ApiContainerState {}
+        out.state = if now.running.is_some() {
+            .Running
+        } else if now.terminated is .Some(end) {
+            LogContainerState.Ended(end.reason ?? "", end.exitCode ?? 0)
+        } else {
+            LogContainerState.Waiting(waiting_reason(s) ?? "")
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+struct ApiLogPod {
+    metadata: Option<ApiLogMeta> = .None,
+    spec: Option<ApiPodSpec> = .None,
+    status: Option<ApiPodStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiLogMeta {
+    name: Option<str> = .None,
+    creationTimestamp: Option<str> = .None,
+    deletionTimestamp: Option<str> = .None,
+    annotations: Option<std.Map<str, str>> = .None,
+}
+
+// Por qué no hay log.
+
+/// Cómo está la lectura de un contenedor.
+@derive(Eq)
+enum SourceState {
+    /// Se ha pedido y aún no ha contestado.
+    Opening,
+    Live,
+    /// El contenedor acabó, y se ha leído hasta el final.
+    Ended(str, i64),
+    /// Aún no ha arrancado: el motivo de Kubernetes.
+    Waiting(str),
+    Denied,
+    /// El pod no tiene ese contenedor.
+    WrongContainer,
+    /// No se guarda ningún intento anterior.
+    NoPrevious,
+    PodGone,
+    /// Se ha leído todo lo que ha dado: falta saber si era el final.
+    Read,
+    /// Se ha cortado y se va a volver a pedir.
+    Cut,
+    /// Otra cosa, con las palabras del clúster.
+    Failed(str),
+}
+
+/// Qué quiere decir una respuesta que no es un log.
+fn log_refusal(status: u16, body: str) -> SourceState {
+    if status == 403 { return .Denied }
+    if status == 404 { return .PodGone }
+    let said = clean((try { std.json.decode<ApiRefusal>(body)?.message } catch { std.json.Bad { .. } => .None }) ?? "")
+    if status == 400 {
+        if said.contains("is not valid for pod") { return .WrongContainer }
+        if said.starts_with("previous terminated container") { return .NoPrevious }
+        let words = " is waiting to start: "
+        let at = std.text.find(said, words) ?? said.len
+        if at < said.len {
+            let why = said[at + words.len..said.len].clone()
+            // Es lo único que kubelet dice con una frase y no con el motivo.
+            return SourceState.Waiting(if why.contains("pull image") { "ImagePullBackOff" } else { why })
+        }
+    }
+    SourceState.Failed(shorten(said, MAX_FAILURE))
+}
+
+@derive(std.Json)
+struct ApiRefusal {
+    message: Option<str> = .None,
+}

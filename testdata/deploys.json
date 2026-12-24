@@ -1,0 +1,189 @@
+{
+ "apiVersion": "v1",
+ "kind": "List",
+ "metadata": {
+  "continue": "eyJ2IjoibWV0YS5rOHMuaW8vdjEifQ",
+  "remainingItemCount": 12,
+  "resourceVersion": "999"
+ },
+ "items": [
+  {
+   "apiVersion": "apps/v1",
+   "kind": "Deployment",
+   "metadata": {
+    "name": "pagos-api",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ],
+    "generation": 4,
+    "labels": {
+     "app": "pagos-api"
+    },
+    "annotations": {
+     "deployment.kubernetes.io/revision": "4"
+    }
+   },
+   "spec": {
+    "replicas": 3,
+    "revisionHistoryLimit": 10,
+    "selector": {
+     "matchLabels": {
+      "app": "pagos-api"
+     }
+    },
+    "strategy": {
+     "type": "RollingUpdate"
+    },
+    "template": {
+     "metadata": {
+      "creationTimestamp": null,
+      "labels": {
+       "app": "pagos-api",
+       "tier": "backend"
+      }
+     },
+     "spec": {
+      "containers": [
+       {
+        "name": "app",
+        "image": "ghcr.io/x/pagos:2.4.1",
+        "resources": {},
+        "ports": [
+         {
+          "containerPort": 8080
+         }
+        ]
+       }
+      ],
+      "restartPolicy": "Always"
+     }
+    }
+   },
+   "status": {
+    "observedGeneration": 4,
+    "replicas": 3,
+    "readyReplicas": 1,
+    "updatedReplicas": 3,
+    "unavailableReplicas": 2,
+    "conditions": [
+     {
+      "type": "Available",
+      "status": "False",
+      "reason": "MinimumReplicasUnavailable",
+      "lastUpdateTime": "2026-12-23T09:00:00Z",
+      "lastTransitionTime": "2026-12-23T09:00:00Z",
+      "message": "..."
+     },
+     {
+      "type": "Progressing",
+      "status": "True",
+      "reason": "NewReplicaSetAvailable",
+      "lastUpdateTime": "2026-12-23T09:00:00Z",
+      "lastTransitionTime": "2026-12-23T09:00:00Z",
+      "message": "..."
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "apps/v1",
+   "kind": "Deployment",
+   "metadata": {
+    "name": "web",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ],
+    "generation": 1
+   },
+   "spec": {
+    "selector": {
+     "matchLabels": {
+      "app": "web"
+     },
+     "matchExpressions": [
+      {
+       "key": "env",
+       "operator": "In",
+       "values": [
+        "prod",
+        "pre"
+       ]
+      },
+      {
+       "key": "track",
+       "operator": "NotIn",
+       "values": [
+        "canary"
+       ]
+      },
+      {
+       "key": "team",
+       "operator": "Exists"
+      },
+      {
+       "key": "legacy",
+       "operator": "DoesNotExist"
+      }
+     ]
+    },
+    "template": {
+     "metadata": {
+      "creationTimestamp": null,
+      "labels": {
+       "app": "web"
+      }
+     },
+     "spec": {
+      "containers": [
+       {
+        "name": "app",
+        "image": "registry.local:5000/a/b/web@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        "resources": {},
+        "ports": [
+         {
+          "containerPort": 8080
+         }
+        ]
+       }
+      ],
+      "restartPolicy": "Always"
+     }
+    }
+   },
+   "status": {
+    "observedGeneration": 1,
+    "conditions": null
+   }
+  }
+ ]
+}

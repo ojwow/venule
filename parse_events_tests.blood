@@ -1,0 +1,143 @@
+/// Tests de los eventos de todo el clúster: cómo se leen, cuáles se juntan y cuántas veces han pasado.
+namespace venule
+
+const POD_X: str = "web-7d4b9c8f6d-x2k9p"
+const POD_Y: str = "web-7d4b9c8f6d-q9wzl"
+
+/// Un evento de un pod, como lo da la API. `more` son otros campos suyos, con su coma delante.
+fn event_json(kind: str, name: str, uid: str, reason: str, message: str, more: str) -> str {
+    let object = r#"{"kind":"KIND","namespace":"tienda","name":"NAME","uid":"UID","apiVersion":"v1"}"#
+    let ref = object.replace("KIND", kind).replace("NAME", name).replace("UID", uid)
+    r#"{"metadata":{"name":"e","namespace":"tienda"},"type":"Warning","reason":"REASON","message":"MESSAGE","involvedObject":OBJECT MORE}"#
+        .replace("REASON", reason).replace("MESSAGE", message).replace("OBJECT", ref).replace("MORE", more)
+}
+
+fn events_of(items: Vec<str>) -> Vec<ClusterEvent> fails { ParseError } {
+    parse_cluster_events(r#"{"items":[ALL]}"#.replace("ALL", std.text.join(items, ",")))?
+}
+
+/// Los dos pods de `web`, por su uid.
+fn web_owners() -> Owners {
+    let o = Owners {}
+    o.pods.insert("ux", Owner { kind: "Deployment", name: "web" })
+    o.pods.insert("uy", Owner { kind: "Deployment", name: "web" })
+    o
+}
+
+/// Las horas de uno que pasó de la hora `h` a media hora después.
+fn at_hour(h: str) -> str { r#","firstTimestamp":"2026-12-24TH:00:00Z","lastTimestamp":"2026-12-24TH:30:00Z""#.replace("H", h) }
+
+/// Lo que dice cada grupo: objeto, veces, primera y última vez.
+fn groups_told(all: Vec<EventGroup>) -> str { std.text.join(["${g.object} x${g.count} ${g.first} ${g.at}" for g in all], "|") }
+
+test "old and new events: count, first and last time" {
+    let all = events_of([
+        // Los de antes: `count` y las dos horas.
+        event_json("Pod", "a", "ua", "BackOff", "m", r#","count":58,"firstTimestamp":"2026-12-24T10:00:00Z","lastTimestamp":"2026-12-24T11:00:00Z","eventTime":null"#),
+        // Los de `events.k8s.io`: una serie, y la primera vez en `eventTime`.
+        event_json("Pod", "b", "ub", "BackOff", "m", r#","eventTime":"2026-12-24T10:00:00.123456Z","series":{"count":7,"lastObservedTime":"2026-12-24T10:30:00.5Z"},"firstTimestamp":null,"lastTimestamp":null"#),
+        // Uno solo de los nuevos no tiene ni veces ni última hora.
+        event_json("Pod", "c", "uc", "BackOff", "m", r#","eventTime":"2026-12-24T10:00:00.123456Z","firstTimestamp":null,"lastTimestamp":null"#),
+        // Con las dos cosas manda la serie, como en `kubectl`.
+        event_json("Pod", "d", "ud", "BackOff", "m", r#","count":1,"series":{"count":9,"lastObservedTime":"2026-12-24T10:30:00Z"},"firstTimestamp":"2026-12-24T10:00:00Z","lastTimestamp":"2026-12-24T10:00:00Z""#),
+        event_json("Pod", "e", "ue", "BackOff", "m", ""),
+    ])?
+    let t = 1_798_106_400i64
+    assert [e.count for e in all] == [58u64, 7, 1, 9, 1]
+    assert [e.first for e in all] == [t, t, t, t, 0]
+    assert [e.at for e in all] == [t + 3600, t + 1800, t, t + 1800, 0]
+}
+
+test "equal events are one row, and the count is the one of the cluster" {
+    let once = r#","count":3,"firstTimestamp":"2026-12-24T10:00:00Z","lastTimestamp":"2026-12-24T10:10:00Z""#
+    let again = r#","series":{"count":4000,"lastObservedTime":"2026-12-24T11:00:00Z"},"eventTime":"2026-12-24T10:20:00Z""#
+    let all = events_of([event_json("Pod", "a", "ua", "BackOff", "m", once), event_json("Pod", "a", "ua", "BackOff", "m", again)])?
+    let t = 1_798_106_400i64
+    assert groups_told(group_cluster_events(all, Owners {})) == "a x4003 $t ${t + 3600}"
+}
+
+test "what is not the same is not joined: type, reason, object, namespace, message or a number in it" {
+    let base = event_json("Pod", "a", "ua", "Unhealthy", "exit code 1", "")
+    let others: Vec<str> = [
+        base.replace("Warning", "Normal"), base.replace("Unhealthy", "Killing"), base.replace(r#""name":"a""#, r#""name":"b""#),
+        base.replace("tienda", "datos"), base.replace("exit code 1", "exit code 137"), base.replace(r#""kind":"Pod""#, r#""kind":"Node""#),
+    ]
+    for other in others { assert group_cluster_events(events_of([base.clone(), other.clone()])?, Owners {}).len() == 2 }
+}
+
+test "pods of the same workload are joined only when the cluster says whose they are" {
+    let x = event_json("Pod", POD_X, "ux", "BackOff", "Back-off restarting failed container app in pod ${POD_X}_tienda(ux)", r#","count":5"#)
+    let y = event_json("Pod", POD_Y, "uy", "BackOff", "Back-off restarting failed container app in pod ${POD_Y}_tienda(uy)", r#","count":6"#)
+    let all = events_of([x.clone(), y])?
+    let joined = group_cluster_events(all, web_owners())
+    assert joined.len() == 1 && joined[0].count == 11
+    assert joined[0].names.len() == 2 && joined[0].owner is .Some(o) && o.name == "web"
+    // El texto es el del clúster, el del más nuevo, sin tocar.
+    assert joined[0].message.contains(POD_X) || joined[0].message.contains(POD_Y)
+    // Se llaman igual que los de `web`, pero no se sabe de quién son.
+    assert group_cluster_events(all, Owners {}).len() == 2
+    // De uno que se llama igual pero es otro, tampoco.
+    let other = event_json("Pod", POD_Y, "u-de-antes", "BackOff", "Back-off restarting failed container app in pod ${POD_Y}_tienda(u-de-antes)", "")
+    assert group_cluster_events(events_of([x.clone(), other])?, web_owners()).len() == 2
+    // Con otro texto de verdad, tampoco, aunque sean de la misma carga.
+    let failed = event_json("Pod", POD_Y, "uy", "BackOff", "Back-off restarting failed container proxy in pod ${POD_Y}_tienda(uy)", "")
+    assert group_cluster_events(events_of([x, failed])?, web_owners()).len() == 2
+}
+
+test "a group says its last time, its oldest first time and its key does not change with new events" {
+    let old = event_json("Pod", POD_X, "ux", "Killing", "bye", at_hour("08"))
+    let new = event_json("Pod", POD_Y, "uy", "Killing", "bye", at_hour("10"))
+    let one = group_cluster_events(events_of([old.clone()])?, web_owners())
+    let two = group_cluster_events(events_of([old, new])?, web_owners())
+    assert one[0].key == two[0].key && two[0].names[0] == POD_Y
+    assert two[0].at - two[0].first == 9000 && one[0].at - one[0].first == 1800
+}
+
+test "warnings go first and then the newest" {
+    let normal = event_json("Pod", "c", "uc", "Pulled", "m", at_hour("12")).replace("Warning", "Normal")
+    let all = events_of([normal, event_json("Pod", "a", "ua", "BackOff", "m", at_hour("09")), event_json("Pod", "b", "ub", "BackOff", "m", at_hour("11"))])?
+    let t = Table {}
+    let groups = group_cluster_events(all, Owners {})
+    arrange_rows(mut t, groups.view_of(), "", false, 0)
+    assert [groups[r.at.to_u64()].object.clone() for r in t.rows] == ["b", "a", "c"]
+}
+
+test "events with nothing inside, and texts of others, are read" {
+    let all = parse_cluster_events(r#"{"items":[{},{"involvedObject":null,"message":null,"series":null}]}"#)?
+    assert all.len() == 2 && all[0].count == 1
+    assert group_cluster_events(all, Owners {}).len() == 1
+    assert parse_cluster_events(r#"{"items":null}"#)?.len() == 0
+    let long = events_of([event_json("Pod", "a", "ua", "x", std.text.repeat("ñ", 9000), "")])?
+    assert char_start(long[0].message, long[0].message.len).1 <= MAX_EVENT_TEXT.to_u64()
+}
+
+test "the oldest event still kept is the one seen longest ago" {
+    let all = events_of([event_json("Pod", "a", "ua", "x", "m", at_hour("12")), event_json("Pod", "b", "ub", "x", "m", at_hour("10")), event_json("Pod", "c", "uc", "x", "m", "")])?
+    assert oldest_event(all) == 1_798_106_400 + 1800
+    assert oldest_event(Vec.new()) == 0
+}
+
+test "owners come from the metadata of pods and replicasets, by uid" {
+    let pods = r#"{"items":[{"metadata":{"name":"web-7d4-x","namespace":"tienda","uid":"ux","labels":{"pod-template-hash":"7d4"},"ownerReferences":[{"kind":"ReplicaSet","name":"web-7d4","controller":true}]}},{"metadata":{"name":"suelto","uid":"us"}},{"metadata":{"name":"redis-0","uid":"ur","ownerReferences":[{"kind":"StatefulSet","name":"redis"}]}}]}"#
+    let found = parse_owners(pods)?
+    assert std.text.join(["${o.0} ${o.1.kind} ${o.1.name}".trim() for o in found], "|") == "ux Deployment web|us|ur StatefulSet redis"
+    let o = web_owners()
+    let known = events_of([event_json("Pod", POD_X, "ux", "a", "m", ""), event_json("Pod", "z", "", "a", "m", "")])?
+    let fresh = events_of([event_json("Pod", "n", "un", "a", "m", "")])?
+    // Sin uid no hay nada que buscar.
+    assert !o.lacks(known, "Pod") && o.lacks(fresh, "Pod")
+    // Por uno que ya no está se pregunta una vez; de uno que se borra después de conocerlo se sigue sabiendo.
+    let all = events_of([event_json("Pod", POD_X, "ux", "a", "m", ""), event_json("Pod", "n", "un", "a", "m", ""), event_json("ReplicaSet", "web-7d4", "ur", "a", "m", "")])?
+    o.learn(all, "Pod", Vec.new())
+    assert !o.lacks(all, "Pod") && o.of(all[1]) is .None && o.of(all[0]) is .Some(own) && own.name == "web"
+    o.learn(all, "ReplicaSet", [("ur", Owner { kind: "Deployment", name: "web" })])
+    assert !o.lacks(all, "Pod") && !o.lacks(all, "ReplicaSet") && o.replicasets.len() == 1
+    // Lo que ya no tiene eventos se olvida.
+    o.learn(known, "Pod", Vec.new())
+    assert o.pods.len() == 1 && o.lost.len() == 0
+}
+
+test "a negative count does not spoil the list" {
+    let all = events_of([event_json("Pod", "a", "ua", "BackOff", "m", r#","count":-3"#), event_json("Pod", "b", "ub", "BackOff", "m", r#","series":{"count":-1}"#)])?
+    assert all[0].count == 1 && all[1].count == 1
+}

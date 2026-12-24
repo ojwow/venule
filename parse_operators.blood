@@ -1,0 +1,848 @@
+/// Del JSON de OLM, OLM v1, Helm y los CRD al modelo de los operadores. Funciones puras, sin red. Lo escriben
+/// otros: sale limpio de letras de control y con un largo máximo.
+namespace venule
+
+/// Las letras de un texto ajeno que se guardan como mucho.
+const MAX_WORDS: u32 = 300
+/// Una dirección más larga no se abre: basta con guardar lo que lo demuestra.
+const MAX_LINK: u32 = 1_000
+/// Las direcciones de un operador que se enseñan.
+const MAX_LINKS: u64 = 8
+
+fn tidy(text: Option<str>) -> str { if text is .Some(t) { shorten(clean(t), MAX_WORDS) } else { "" } }
+
+// OLM.
+
+/// Un ClusterServiceVersion.
+struct Csv {
+    r#namespace: str,
+    name: str,
+    /// Es la copia que deja OLM en cada namespace del que está en este.
+    copied_from: str,
+    title: str,
+    version: str,
+    replaces: str,
+    provider: str,
+    phase: str,
+    reason: str,
+    message: str,
+    web: Vec<Link>,
+    owned: Vec<CrdRef>,
+    pods: Vec<Vec<Label>>,
+}
+
+fn parse_csvs(json: str) -> Vec<Csv> fails { ParseError } {
+    let body: ApiList<ApiCsv> = decode_list<ApiCsv>(json)?
+    [to_csv(item) for item in body.items.all]
+}
+
+fn to_csv(c: ApiCsv) -> Csv {
+    let meta = c.metadata ?? ApiMarks {}
+    let spec = c.spec ?? ApiCsvSpec {}
+    let status = c.status ?? ApiCsvStatus {}
+    let provider = spec.provider ?? ApiNamed {}
+    let owned: Vec<CrdRef> = Vec.new()
+    let crds = spec.customresourcedefinitions ?? ApiOwnedCrds {}
+    for o in crds.owned ?? Vec.new() { if to_crd_ref(o.name ?? "", o.version ?? "", o.kind ?? "") is .Some(r) { owned.push(r) } }
+    let pods: Vec<Vec<Label>> = Vec.new()
+    let install = c.install()
+    for d in install { pods.push(template_labels(d.spec)) }
+    let name = tidy(meta.name)
+    let title = tidy(spec.displayName)
+    Csv {
+        r#namespace: meta.r#namespace ?? "", copied_from: mark(meta.labels, "olm.copiedFrom"), title: if title == "" { name.clone() } else { title }, name,
+        version: tidy(spec.version), replaces: tidy(spec.replaces), provider: tidy(provider.name), phase: tidy(status.phase), reason: tidy(status.reason),
+        message: tidy(status.message), web: to_links(spec.links ?? Vec.new()), owned, pods,
+    }
+}
+
+fn ApiCsv.install(c: ApiCsv) -> Vec<ApiCsvDeployment> {
+    let spec = c.spec ?? ApiCsvSpec {}
+    let install = spec.install ?? ApiCsvInstall {}
+    let inner = install.spec ?? ApiCsvInstallSpec {}
+    inner.deployments ?? Vec.new()
+}
+
+/// `plural.grupo`, partido por el primer punto.
+fn to_crd_ref(name: str, version: str, kind: str) -> Option<CrdRef> {
+    let dot = std.text.find(name, ".") ?? return .None
+    .Some(CrdRef { name: name.clone(), group: name[dot + 1..name.len].clone(), version: version.clone(), plural: name[0..dot].clone(), kind: tidy(.Some(kind.clone())) })
+}
+
+/// Las direcciones, sin repetir ninguna: primero la que se llama web y las demás en su orden.
+fn to_links(links: Vec<ApiLink>) -> Vec<Link> {
+    let web: Vec<Link> = Vec.new()
+    let others: Vec<Link> = Vec.new()
+    for l in links {
+        let url = shorten((l.url ?? "").trim(), MAX_LINK)
+        if url == "" || (web.any { x => x.url == url }) || (others.any { x => x.url == url }) { continue }
+        let new = Link { name: tidy(l.name), url }
+        let word = std.text.lower(new.name)
+        if word.contains("web") || word.contains("home") { web.push(new) } else { others.push(new) }
+    }
+    web.append_move(move others)
+    web.truncate(std.num.min(web.len(), MAX_LINKS))
+    web
+}
+
+fn phase_health(phase: str) -> Health {
+    match phase {
+        "Succeeded" => .Healthy,
+        "Failed" => .Broken,
+        _ => .Rolling,
+    }
+}
+
+/// Un operador por cada uno que haya: sin las copias, y con el que se actualiza y su sustituto en uno solo.
+fn olm_rows(all: Vec<Csv>) -> Vec<OperatorRow> {
+    let kept: Vec<Csv> = Vec.new()
+    for c in all {
+        let home = if c.copied_from == "" { c.r#namespace.clone() } else { c.copied_from.clone() }
+        // El de verdad vale más que sus copias. Si no se ve, una de ellas.
+        if c.copied_from != "" && (all.any { x => x.copied_from == "" && x.name == c.name && x.r#namespace == home }) { continue }
+        if (kept.any { x => x.name == c.name && x.r#namespace == home }) { continue }
+        let one = c.clone()
+        one.r#namespace = home
+        kept.push(one)
+    }
+    let out: Vec<OperatorRow> = Vec.new()
+    for c in kept {
+        let old = kept.find { x => c.replaces != "" && x.name == c.replaces && x.r#namespace == c.r#namespace && x.replaces != c.name }
+        let newer = kept.any { x => x.replaces == c.name && x.r#namespace == c.r#namespace && x.name != c.replaces }
+        // Ya sale en el que la sustituye.
+        if newer { continue }
+        let row = OperatorRow {
+            source: .Olm, r#namespace: c.r#namespace.clone(), name: c.title.clone(), id: c.name.clone(), version: c.version.clone(), provider: c.provider.clone(),
+            phase: c.phase.clone(), reason: c.reason.clone(), message: c.message.clone(), health: phase_health(c.phase),
+            owned: [Owned { crd: o.clone() } for o in c.owned], web: c.web.clone(), pods: c.pods.clone(),
+        }
+        if old is .Some(o) && c.phase != "Succeeded" {
+            row.version = first_version(kept, o)
+            row.next = c.version.clone()
+            // Mientras, los que atienden siguen siendo los de la vieja.
+            for p in o.pods { row.pods.push(p.clone()) }
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// La versión que hay de verdad cuando se actualiza de varias en varias: la última de la cadena que llegó a
+/// estar puesta.
+fn first_version(all: Vec<Csv>, from: Csv) -> str {
+    let at = from.clone()
+    for _ in 0..all.len() {
+        if at.phase == "Succeeded" || at.phase == "Replacing" { break }
+        let older = all.find { x => at.replaces != "" && x.name == at.replaces && x.r#namespace == at.r#namespace }
+        let .Some(o) = older else { break }
+        at = o.clone()
+    }
+    at.version.clone()
+}
+
+// OLM v1.
+
+struct Extension {
+    name: str,
+    r#namespace: str,
+    package: str,
+    bundle: str,
+    version: str,
+    reason: str,
+    message: str,
+    installed: bool,
+    health: Health,
+}
+
+fn parse_extensions(json: str) -> Vec<Extension> fails { ParseError } {
+    let body: ApiList<ApiExtension> = decode_list<ApiExtension>(json)?
+    [to_extension(item) for item in body.items.all]
+}
+
+/// Si algo lo frena, lo dice `Progressing`: reintenta (`Retrying`) o espera a que alguien haga algo (`Blocked`).
+fn to_extension(e: ApiExtension) -> Extension {
+    let meta = e.metadata ?? ApiMarks {}
+    let spec = e.spec ?? ApiExtensionSpec {}
+    let source = spec.source ?? ApiExtensionSource {}
+    let catalog = source.catalog ?? ApiCatalog {}
+    let status = e.status ?? ApiExtensionStatus {}
+    let install = status.install ?? ApiExtensionInstall {}
+    let bundle = install.bundle ?? ApiBundle {}
+    let conditions = status.conditions ?? Vec.new()
+    let installed = conditions.any { c => (c.kind ?? "") == "Installed" && is_true(c) }
+    let out = Extension {
+        name: tidy(meta.name), r#namespace: spec.r#namespace ?? "", package: tidy(catalog.packageName), bundle: tidy(bundle.name), version: tidy(bundle.version),
+        reason: "", message: "", installed, health: if installed { .Healthy } else { .Rolling },
+    }
+    let going = conditions.find { c => (c.kind ?? "") == "Progressing" }
+    if going is .Some(c) {
+        let reason = c.reason ?? ""
+        if reason != "Succeeded" {
+            out.reason = tidy(c.reason)
+            out.message = tidy(c.message)
+            out.health = if reason == "Retrying" || reason == "Blocked" { .Broken } else { .Rolling }
+        }
+    }
+    out
+}
+
+// Helm. Las versiones se leen en `helm.blood`.
+
+/// Un número sin signo; 0 si no lo es.
+fn whole_number(text: str) -> i64 {
+    let n: Option<i64> = try std.num.parse_i64(text)
+    std.num.max(n ?? 0, 0)
+}
+
+fn release_health(status: str) -> Health {
+    match status {
+        "failed" => .Broken,
+        // Sin saberse, no hay nada que señalar.
+        "deployed" | "superseded" | "uninstalled" | "" => .Healthy,
+        // Instalando, actualizando, volviendo atrás o quitándose.
+        _ => .Rolling,
+    }
+}
+
+/// La última revisión de cada una, por namespace y nombre. Helm guarda también las anteriores.
+fn last_revisions(move all: Vec<ReleaseRow>) -> Vec<ReleaseRow> {
+    all.sort_by { (a: ReleaseRow, b: ReleaseRow) -> std.Ordering =>
+        a.r#namespace.cmp(b.r#namespace).then(a.name.cmp(b.name)).then(b.revision.cmp(a.revision))
+    }
+    let out: Vec<ReleaseRow> = Vec.new()
+    for r in all {
+        if out.len() > 0 && out[out.len() - 1].name == r.name && out[out.len() - 1].r#namespace == r.r#namespace { continue }
+        out.push(r.clone())
+    }
+    out
+}
+
+// Los CRD.
+
+fn parse_marks(json: str) -> Vec<CrdMark> fails { ParseError } {
+    let body: ApiList<ApiMarked> = decode_list<ApiMarked>(json)?
+    [to_mark(item.metadata ?? ApiMarks {}) for item in body.items.all]
+}
+
+fn to_mark(meta: ApiMarks) -> CrdMark {
+    CrdMark {
+        name: (meta.name ?? "").clone(), resource_version: (meta.resourceVersion ?? "").clone(), release: mark(meta.annotations, RELEASE_NAME), release_ns: mark(meta.annotations, RELEASE_NS),
+        extension: if mark(meta.labels, OWNER_KIND) == "ClusterExtension" { mark(meta.labels, OWNER_NAME) } else { "" },
+        managed_by: tidy(.Some(mark(meta.labels, "app.kubernetes.io/managed-by"))), version: tidy(.Some(mark(meta.labels, "app.kubernetes.io/version"))),
+        chart: tidy(.Some(mark(meta.labels, "helm.sh/chart"))), instance: tidy(.Some(mark(meta.labels, "app.kubernetes.io/instance"))),
+    }
+}
+
+/// Las que pone Helm en todo lo que crea, y OLM v1.
+const RELEASE_NAME: str = "meta.helm.sh/release-name"
+const RELEASE_NS: str = "meta.helm.sh/release-namespace"
+const OWNER_KIND: str = "olm.operatorframework.io/owner-kind"
+const OWNER_NAME: str = "olm.operatorframework.io/owner-name"
+
+fn mark(all: Option<std.Map<str, str>>, key: str) -> str {
+    let .Some(m) = all else { return "" }
+    if m.get_view_str(key) is .Some(value) { value.to_owned() } else { "" }
+}
+
+/// Los que no sirven ninguna versión no se pueden pedir: no salen.
+fn parse_crds(json: str) -> Vec<CrdRow> fails { ParseError } {
+    let body: ApiList<ApiCrd> = decode_list<ApiCrd>(json)?
+    let out: Vec<CrdRow> = Vec.new()
+    for item in body.items.all { if to_crd(item) is .Some(c) { out.push(c) } }
+    out
+}
+
+fn to_crd(c: ApiCrd) -> Option<CrdRow> {
+    let spec = c.spec ?? ApiCrdSpec {}
+    let names = spec.names ?? ApiCrdNames {}
+    let versions: Vec<str> = Vec.new()
+    let version = ""
+    let columns: Vec<CrdColumn> = Vec.new()
+    for v in spec.versions ?? Vec.new() {
+        if !(v.served ?? false) { continue }
+        let name = (v.name ?? "").clone()
+        versions.push(name.clone())
+        if version == "" || (v.storage ?? false) {
+            version = name
+            // La antigüedad ya tiene su columna. Las que solo salen al desplegar, al final.
+            let all: Vec<CrdColumn> = [to_column(x) for x in v.additionalPrinterColumns ?? Vec.new() if (x.jsonPath ?? "") != ".metadata.creationTimestamp"]
+            columns = [x.clone() for x in all if !x.wide]
+            for x in all { if x.wide { columns.push(x.clone()) } }
+        }
+    }
+    let (group, plural) = (spec.group ?? "", names.plural ?? "")
+    if version == "" || group == "" || plural == "" { return .None }
+    let conversion = spec.conversion ?? ApiConversion {}
+    let hook = conversion.webhook ?? ApiWebhook {}
+    let client = hook.clientConfig ?? ApiWebhookClient {}
+    let converter = if client.service is .Some(s) { "${tidy(s.r#namespace)}/${tidy(s.name)}" } else { "" }
+    .Some(CrdRow {
+        name: "$plural.$group", group, plural, kind: tidy(names.kind), namespaced: (spec.scope ?? "") != "Cluster", versions, version, columns, converter,
+        mark: to_mark(c.metadata ?? ApiMarks {}),
+    })
+}
+
+fn to_column(c: ApiColumn) -> CrdColumn {
+    let text = c.jsonPath ?? ""
+    CrdColumn { name: tidy(c.name), kind: (c.kind ?? "").clone(), path: parse_path(text), text: tidy(c.jsonPath), wide: (c.priority ?? 0) > 0 }
+}
+
+/// De quién es un recurso, solo si los datos lo dicen: está en la lista de un ClusterServiceVersion, o lleva las
+/// marcas de Helm o de OLM v1.
+fn owner_of(m: CrdMark, csvs: Vec<Csv>) -> str {
+    for c in csvs { if (c.owned.any { o => o.name == m.name }) { return "${c.title} (OLM)" } }
+    if m.release != "" { return "${tidy(.Some(m.release.clone()))} (Helm)" }
+    if m.extension != "" { return "${tidy(.Some(m.extension.clone()))} (OLM v1)" }
+    if by_labels(m) { return "${m.instance} (Helm)" }
+    ""
+}
+
+/// Lo creó Helm sin dejar el nombre de la versión, como los CRD que algunos charts traen aparte: quedan sus etiquetas.
+fn by_labels(m: CrdMark) -> bool {
+    m.release == "" && m.extension == "" && m.managed_by == "Helm" && m.instance != "" && m.chart != ""
+}
+
+/// Todos los operadores: los de OLM, los de OLM v1 y las versiones de Helm que han creado algún recurso propio.
+/// Una versión de Helm sin ninguno es una aplicación cualquiera.
+fn installed_rows(csvs: Vec<Csv>, extensions: Vec<Extension>, releases: Vec<ReleaseRow>, marks: Vec<CrdMark>) -> Vec<OperatorRow> {
+    let out = olm_rows(csvs)
+    for e in extensions {
+        out.push(OperatorRow {
+            source: .OlmV1, r#namespace: e.r#namespace.clone(), name: if e.package == "" { e.name.clone() } else { e.package.clone() }, id: e.name.clone(),
+            version: e.version.clone(), phase: if e.installed { "Installed" } else { "" }, reason: e.reason.clone(), message: e.message.clone(), health: e.health,
+            owned: owned_by(marks) { m => m.extension == e.name },
+        })
+    }
+    for r in releases {
+        let owned = owned_by(marks) { m => m.release == r.name && m.release_ns == r.r#namespace }
+        if owned.len() == 0 { continue }
+        let own = marks.find { m => m.release == r.name && m.release_ns == r.r#namespace }
+        let row = OperatorRow {
+            source: .Helm, r#namespace: r.r#namespace.clone(), name: r.name.clone(), id: r.name.clone(), phase: r.status.clone(), health: r.health,
+            revision: r.revision, owned,
+        }
+        if own is .Some(m) {
+            row.version = m.version.clone()
+            row.chart = m.chart.clone()
+        }
+        out.push(row)
+    }
+    // Los que solo dicen de qué chart son: uno por cada instancia y chart, sin los que ya declara un CSV.
+    let loose = [m.clone() for m in marks if by_labels(m) && !(csvs.any { c => c.owned.any { o => o.name == m.name } })]
+    for m in loose {
+        if (out.any { o => o.source == .Labels && o.name == m.instance && o.chart == m.chart }) { continue }
+        out.push(OperatorRow {
+            source: .Labels, name: m.instance.clone(), id: m.chart.clone(), version: m.version.clone(), chart: m.chart.clone(), health: .Healthy,
+            owned: owned_by(loose) { x => x.instance == m.instance && x.chart == m.chart },
+        })
+    }
+    // La lista distingue las filas por su nombre.
+    for i in 0..out.len() {
+        for j in 0..i {
+            if out[j].name == out[i].name && out[j].r#namespace == out[i].r#namespace {
+                out[i].name = "${out[i].name} (${out[i].id})"
+                break
+            }
+        }
+    }
+    out
+}
+
+fn owned_by(marks: Vec<CrdMark>, wanted: |CrdMark| -> bool) -> Vec<Owned> {
+    let out: Vec<Owned> = Vec.new()
+    for m in marks {
+        if !wanted(m) { continue }
+        if to_crd_ref(m.name, "", "") is .Some(r) { out.push(Owned { crd: r }) }
+    }
+    out
+}
+
+/// El tipo en plural, como lo escribe su definición: `Policy` y `policies` dan `Policies`.
+fn plural_kind(c: CrdRef) -> str {
+    let kind = std.text.lower(c.kind)
+    let same: u64 = 0
+    while same < kind.len && same < c.plural.len && std.text.byte(kind, same) == std.text.byte(c.plural, same) { same += 1 }
+    if same == 0 || kind.len != c.kind.len || !std.text.is_ascii(c.kind) || c.plural.len < kind.len { return c.kind.clone() }
+    "${c.kind[0..same]}${c.plural[same..c.plural.len]}"
+}
+
+// Los objetos.
+
+fn parse_objects(json: str, columns: Vec<CrdColumn>) -> Vec<ObjectRow> fails { ParseError } {
+    let body: ApiList<std.json.Value> = decode_list<std.json.Value>(json)?
+    let out: Vec<ObjectRow> = Vec.new()
+    for item in body.items.all {
+        out.push(ObjectRow {
+            r#namespace: name_at(item, ["metadata", "namespace"], 0), name: tidy(.Some(name_at(item, ["metadata", "name"], 0))),
+            created_at: seconds(.Some(name_at(item, ["metadata", "creationTimestamp"], 0))), cells: [to_cell(item, c) for c in columns],
+        })
+    }
+    out
+}
+
+fn to_cell(item: std.json.Value, c: CrdColumn) -> Cell {
+    let .Some(steps) = c.path else { return .Empty }
+    let text = tidy(value_at(item, steps))
+    if text == "" { return .Empty }
+    if c.kind == "date" { if instant(.Some(text.clone())) is .Some(at) { return Cell.When(at) } }
+    if c.kind == "integer" || c.kind == "number" {
+        if quantity(text) is .Some(n) { if n < 1e15 { return Cell.Amount(text, (n * 1000.0).to_i64()) } }
+    }
+    Cell.Words(text)
+}
+
+/// Los elementos que hay en total según una página de uno solo; `.None` si no lo dice.
+fn parse_count(json: str) -> Option<u64> fails { ParseError } {
+    let body: ApiList<ApiMarked> = decode_list<ApiMarked>(json)?
+    let page = try { std.json.decode<ApiCountPage>(json)? } catch { e => fail ParseError { message: e.format() } }
+    let meta = page.metadata ?? ApiCountMeta {}
+    let here = body.items.all.len()
+    if meta.remainingItemCount is .Some(n) { return .Some(here + std.num.max(n, 0).to_u64()) }
+    if (meta.r#continue ?? "") == "" { .Some(here) } else { .None }
+}
+
+// El panel: por dónde se entra desde fuera.
+
+/// Una dirección de un Ingress o de una Route y el Service al que lleva.
+struct Front {
+    kind: str,
+    name: str,
+    /// Vacía si no dice un sitio concreto: vale para cualquiera, o para todos los de un dominio.
+    url: str,
+    service: str,
+}
+
+fn parse_fronts(json: str) -> Vec<Front> fails { ParseError } {
+    let body: ApiList<ApiDoor> = decode_list<ApiDoor>(json)?
+    let out: Vec<Front> = Vec.new()
+    for item in body.items.all {
+        let meta = item.metadata ?? ApiMarks {}
+        let spec = item.spec ?? ApiDoorSpec {}
+        let rest = (spec.defaultBackend ?? ApiBackend {}).service ?? ApiServiceRef {}
+        add_front(mut out, Front { kind: "Ingress", name: tidy(meta.name), url: "", service: rest.name ?? "" })
+        for rule in spec.rules ?? Vec.new() {
+            let host = rule.host ?? ""
+            let vague = host == "" || host.contains("*")
+            let safe = (spec.tls ?? Vec.new()).any { t => covers(t, host) }
+            let scheme = if safe { "https" } else { "http" }
+            let http = rule.http ?? ApiDoorPaths {}
+            for p in http.paths ?? Vec.new() {
+                let backend = p.backend ?? ApiBackend {}
+                let service = backend.service ?? ApiServiceRef {}
+                let url = if vague { "" } else { "$scheme://$host${plain_start(p.path ?? "/")}" }
+                add_front(mut out, Front { kind: "Ingress", name: tidy(meta.name), url, service: service.name ?? "" })
+            }
+        }
+    }
+    out
+}
+
+fn parse_routes(json: str) -> Vec<Front> fails { ParseError } {
+    let body: ApiList<ApiRoute> = decode_list<ApiRoute>(json)?
+    let out: Vec<Front> = Vec.new()
+    for item in body.items.all {
+        let meta = item.metadata ?? ApiMarks {}
+        let spec = item.spec ?? ApiRouteSpec {}
+        let host = spec.host ?? ""
+        if host == "" { continue }
+        let to = spec.to ?? ApiNamed {}
+        let scheme = if spec.tls.is_some() { "https" } else { "http" }
+        add_front(mut out, Front { kind: "Route", name: tidy(meta.name), url: "$scheme://$host${plain_start(spec.path ?? "/")}", service: to.name ?? "" })
+    }
+    out
+}
+
+fn add_front(mut out: Vec<Front>, move f: Front) {
+    if f.service != "" && !(out.any { x => x.url == f.url && x.service == f.service }) { out.push(move f) }
+}
+
+/// El certificado vale para ese sitio: lo nombra, vale para todos los de su dominio o no dice ninguno.
+fn covers(t: ApiDoorTls, host: str) -> bool {
+    let hosts = t.hosts ?? Vec.new()
+    if hosts.len() == 0 { return true }
+    let dot = std.text.find(host, ".") ?? host.len
+    hosts.any { h => h == host || h == "*${host[dot..host.len]}" }
+}
+
+/// El principio de una ruta que se puede visitar: en un Ingress puede ser una expresión, y vale lo que va delante.
+fn plain_start(path: str) -> str {
+    let end: u64 = 0
+    while end < path.len {
+        let b = std.text.byte(path, end)
+        if !std.text.is_ascii_alnum(b) && b != '/' && b != '-' && b != '_' && b != '.' && b != '~' { break }
+        end += 1
+    }
+    if end == path.len { return if path == "" { "/" } else { path.clone() } }
+    // Lo que queda a medias no se visita: `/ui(/|$)` es `/`, salvo que la barra ya cierre un nombre.
+    let slash = std.text.rfind(path[0..end], "/") ?? return "/"
+    path[0..slash + 1].clone()
+}
+
+/// Añade las direcciones de `a` que llevan a alguno de los pods de `own`: la del Ingress o la Route cuyo Service los elige.
+fn find_links(mut links: Vec<Link>, own: Vec<OwnPods>, a: Doors) {
+    for f in a.fronts {
+        if f.url == "" { continue }
+        for s in a.services {
+            if s.name != f.service || links.len() >= MAX_LINKS { continue }
+            if own_behind(own, a.r#namespace, s) is .Some(p) { links.push(Link { name: "${f.kind} ${f.name}", url: f.url.clone(), proof: p.proof.clone() }) }
+        }
+    }
+}
+
+/// El primero de `a` que lleva a esos pods sin decir una dirección, o vacío.
+fn without_address(own: Vec<OwnPods>, a: Doors) -> str {
+    for f in a.fronts {
+        if f.url != "" { continue }
+        for s in a.services { if s.name == f.service && own_behind(own, a.r#namespace, s).is_some() { return "${f.kind} ${f.name}" } }
+    }
+    ""
+}
+
+/// Los pods de `own` que elige un Service de ese namespace.
+fn own_behind(own: Vec<OwnPods>, ns: str, s: Service) -> Option<OwnPods> {
+    let hit = own.find { p => p.r#namespace == ns && selects(s.selector.view_of(), p.labels.view_of()) }
+    if hit is .Some(p) { .Some(p.clone()) } else { .None }
+}
+
+/// Una carga que dice de quién es: con las marcas de quien la creó o con sus dueños.
+struct Marked {
+    kind: Kind,
+    r#namespace: str,
+    name: str,
+    mark: CrdMark,
+    owners: Vec<OwnerRef>,
+    pod_labels: Vec<Label>,
+}
+
+/// Un dueño de los que apunta Kubernetes en `ownerReferences`.
+struct OwnerRef {
+    group: str,
+    kind: str,
+    name: str,
+}
+
+/// Las que no dicen nada no salen: son casi todas.
+fn parse_marked(kind: Kind, json: str) -> Vec<Marked> fails { ParseError } {
+    let body: ApiList<ApiMarked> = decode_list<ApiMarked>(json)?
+    let out: Vec<Marked> = Vec.new()
+    for item in body.items.all {
+        let meta = item.metadata ?? ApiMarks {}
+        let mark = to_mark(meta)
+        let owners: Vec<OwnerRef> = [to_owner(o) for o in meta.ownerReferences ?? Vec.new()]
+        if mark.release == "" && mark.extension == "" && owners.len() == 0 { continue }
+        out.push(Marked { kind, r#namespace: meta.r#namespace ?? "", name: tidy(meta.name), mark, owners, pod_labels: template_labels(item.spec) })
+    }
+    out
+}
+
+/// `argoproj.io/v1beta1` es el grupo `argoproj.io`; `v1`, el principal, que no tiene nombre.
+fn to_owner(o: ApiOwnerRef) -> OwnerRef {
+    let version = o.apiVersion ?? ""
+    let slash = std.text.find(version, "/") ?? 0
+    OwnerRef { group: version[0..slash].clone(), kind: (o.kind ?? "").clone(), name: tidy(o.name) }
+}
+
+/// Unos pods de un operador y, si no son los suyos propios sino los de algo que ha creado, por qué son de él.
+struct OwnPods {
+    r#namespace: str,
+    labels: Vec<Label>,
+    proof: Option<Proof> = .None,
+}
+
+/// Los pods de un operador: los que dice OLM, los de las cargas que llevan su marca y los de las que tienen como dueño
+/// un objeto de uno de sus recursos. Los de `shared` son de varios operadores: solo prueban algo en su namespace.
+fn pods_of(o: OperatorRow, workloads: Vec<Marked>, shared: Vec<str>) -> Vec<OwnPods> {
+    let out: Vec<OwnPods> = [OwnPods { r#namespace: o.r#namespace.clone(), labels: labels.clone() } for labels in o.pods]
+    for w in workloads {
+        let own = match o.source {
+            .Olm => false,
+            .OlmV1 => w.mark.extension == o.id,
+            .Helm => w.mark.release == o.id && w.mark.release_ns == o.r#namespace,
+            // No se sabe qué cargas son suyas.
+            .Labels => false,
+        }
+        let proof: Option<Proof> = .None
+        if !own {
+            for owner in w.owners {
+                let mine = o.owned.any { x => x.crd.group == owner.group && x.crd.kind == owner.kind && (w.r#namespace == o.r#namespace || !shared.contains(x.crd.name)) }
+                if mine { proof = .Some(Proof { workload: "${kind_word(w.kind)} ${w.name}", owner: "${tidy(.Some(owner.kind.clone()))} ${owner.name}" }) }
+            }
+        }
+        if own || proof.is_some() { out.push(OwnPods { r#namespace: w.r#namespace.clone(), labels: w.pod_labels.clone(), proof }) }
+    }
+    out
+}
+
+/// Los recursos que declaran suyos varios operadores.
+fn shared_crds(rows: Vec<OperatorRow>) -> Vec<str> {
+    let seen: Vec<str> = Vec.new()
+    let out: Vec<str> = Vec.new()
+    for r in rows {
+        for o in r.owned { if seen.contains(o.crd.name) { out.push(o.crd.name.clone()) } else { seen.push(o.crd.name.clone()) } }
+    }
+    out
+}
+
+fn template_labels(spec: Option<ApiPodOwner>) -> Vec<Label> {
+    let owner = spec ?? ApiPodOwner {}
+    let template = owner.template ?? ApiPodTemplate {}
+    let meta = template.metadata ?? ApiMarks {}
+    to_labels(meta.labels)
+}
+
+// Lo que se lee de la API. Lo que no aparece aquí, como los iconos, se ignora.
+
+@derive(std.Json)
+struct ApiMarks {
+    name: Option<str> = .None,
+    @std.Json(rename: "namespace") r#namespace: Option<str> = .None,
+    resourceVersion: Option<str> = .None,
+    creationTimestamp: Option<str> = .None,
+    labels: Option<std.Map<str, str>> = .None,
+    annotations: Option<std.Map<str, str>> = .None,
+    ownerReferences: Option<Vec<ApiOwnerRef>> = .None,
+}
+
+@derive(std.Json)
+struct ApiOwnerRef {
+    apiVersion: Option<str> = .None,
+    kind: Option<str> = .None,
+    name: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiMarked {
+    metadata: Option<ApiMarks> = .None,
+    spec: Option<ApiPodOwner> = .None,
+}
+
+@derive(std.Json)
+struct ApiPodOwner {
+    template: Option<ApiPodTemplate> = .None,
+}
+
+@derive(std.Json)
+struct ApiPodTemplate {
+    metadata: Option<ApiMarks> = .None,
+}
+
+@derive(std.Json)
+struct ApiNamed {
+    name: Option<str> = .None,
+    @std.Json(rename: "namespace") r#namespace: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiLink {
+    name: Option<str> = .None,
+    url: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiCsv {
+    metadata: Option<ApiMarks> = .None,
+    spec: Option<ApiCsvSpec> = .None,
+    status: Option<ApiCsvStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiCsvSpec {
+    displayName: Option<str> = .None,
+    version: Option<str> = .None,
+    replaces: Option<str> = .None,
+    provider: Option<ApiNamed> = .None,
+    links: Option<Vec<ApiLink>> = .None,
+    install: Option<ApiCsvInstall> = .None,
+    customresourcedefinitions: Option<ApiOwnedCrds> = .None,
+}
+
+@derive(std.Json)
+struct ApiCsvInstall {
+    spec: Option<ApiCsvInstallSpec> = .None,
+}
+
+@derive(std.Json)
+struct ApiCsvInstallSpec {
+    deployments: Option<Vec<ApiCsvDeployment>> = .None,
+}
+
+@derive(std.Json)
+struct ApiCsvDeployment {
+    spec: Option<ApiPodOwner> = .None,
+}
+
+@derive(std.Json)
+struct ApiOwnedCrds {
+    owned: Option<Vec<ApiOwnedCrd>> = .None,
+}
+
+@derive(std.Json)
+struct ApiOwnedCrd {
+    name: Option<str> = .None,
+    kind: Option<str> = .None,
+    version: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiCsvStatus {
+    phase: Option<str> = .None,
+    reason: Option<str> = .None,
+    message: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiExtension {
+    metadata: Option<ApiMarks> = .None,
+    spec: Option<ApiExtensionSpec> = .None,
+    status: Option<ApiExtensionStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiExtensionSpec {
+    @std.Json(rename: "namespace") r#namespace: Option<str> = .None,
+    source: Option<ApiExtensionSource> = .None,
+}
+
+@derive(std.Json)
+struct ApiExtensionSource {
+    catalog: Option<ApiCatalog> = .None,
+}
+
+@derive(std.Json)
+struct ApiCatalog {
+    packageName: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiExtensionStatus {
+    conditions: Option<Vec<ApiCondition>> = .None,
+    install: Option<ApiExtensionInstall> = .None,
+}
+
+@derive(std.Json)
+struct ApiExtensionInstall {
+    bundle: Option<ApiBundle> = .None,
+}
+
+@derive(std.Json)
+struct ApiBundle {
+    name: Option<str> = .None,
+    version: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiCrd {
+    metadata: Option<ApiMarks> = .None,
+    spec: Option<ApiCrdSpec> = .None,
+}
+
+@derive(std.Json)
+struct ApiCrdSpec {
+    group: Option<str> = .None,
+    scope: Option<str> = .None,
+    names: Option<ApiCrdNames> = .None,
+    versions: Option<Vec<ApiCrdVersion>> = .None,
+    conversion: Option<ApiConversion> = .None,
+}
+
+@derive(std.Json)
+struct ApiCrdNames {
+    plural: Option<str> = .None,
+    kind: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiCrdVersion {
+    name: Option<str> = .None,
+    served: Option<bool> = .None,
+    storage: Option<bool> = .None,
+    additionalPrinterColumns: Option<Vec<ApiColumn>> = .None,
+}
+
+@derive(std.Json)
+struct ApiColumn {
+    name: Option<str> = .None,
+    @std.Json(rename: "type") kind: Option<str> = .None,
+    jsonPath: Option<str> = .None,
+    priority: Option<i64> = .None,
+}
+
+@derive(std.Json)
+struct ApiConversion {
+    webhook: Option<ApiWebhook> = .None,
+}
+
+@derive(std.Json)
+struct ApiWebhook {
+    clientConfig: Option<ApiWebhookClient> = .None,
+}
+
+@derive(std.Json)
+struct ApiWebhookClient {
+    service: Option<ApiNamed> = .None,
+}
+
+@derive(std.Json)
+struct ApiCountPage {
+    metadata: Option<ApiCountMeta> = .None,
+}
+
+@derive(std.Json)
+struct ApiCountMeta {
+    @std.Json(rename: "continue") r#continue: Option<str> = .None,
+    remainingItemCount: Option<i64> = .None,
+}
+
+@derive(std.Json)
+struct ApiDoor {
+    metadata: Option<ApiMarks> = .None,
+    spec: Option<ApiDoorSpec> = .None,
+}
+
+@derive(std.Json)
+struct ApiDoorSpec {
+    defaultBackend: Option<ApiBackend> = .None,
+    tls: Option<Vec<ApiDoorTls>> = .None,
+    rules: Option<Vec<ApiDoorRule>> = .None,
+}
+
+@derive(std.Json)
+struct ApiDoorTls {
+    hosts: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+struct ApiDoorRule {
+    host: Option<str> = .None,
+    http: Option<ApiDoorPaths> = .None,
+}
+
+@derive(std.Json)
+struct ApiDoorPaths {
+    paths: Option<Vec<ApiDoorPath>> = .None,
+}
+
+@derive(std.Json)
+struct ApiDoorPath {
+    path: Option<str> = .None,
+    backend: Option<ApiBackend> = .None,
+}
+
+@derive(std.Json)
+struct ApiRoute {
+    metadata: Option<ApiMarks> = .None,
+    spec: Option<ApiRouteSpec> = .None,
+}
+
+@derive(std.Json)
+struct ApiRouteSpec {
+    host: Option<str> = .None,
+    path: Option<str> = .None,
+    to: Option<ApiNamed> = .None,
+    tls: Option<ApiRouteTls> = .None,
+}
+
+@derive(std.Json)
+struct ApiRouteTls {
+    termination: Option<str> = .None,
+}

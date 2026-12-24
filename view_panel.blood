@@ -1,0 +1,502 @@
+/// El panel del detalle: lo que se sabe de la caja abierta o, si no hay ninguna, de la carga. Campos y valores, tal como
+/// los da el clúster.
+namespace venule
+
+const LINE_H: f32 = 22.0
+const FIELD_GAP: f32 = 3.0
+/// Entre los nombres de los campos y sus valores.
+const FIELD_SPACE: f32 = 18.0
+const BLOCK_GAP: f32 = 14.0
+const PAIR_PAD: f32 = 9.0
+/// La fila de un pod de un grupo.
+const LINK_H: f32 = 28.0
+const PANEL_PAD: f32 = 20.0
+const CLOSE_W: f32 = 74.0
+const NO_BREAK: str = "\u{a0}"
+
+/// Una fila del panel.
+enum PanelRow {
+    /// El nombre de un trozo: de un contenedor, de las condiciones, de los eventos.
+    Head(str),
+    Field { name: str, value: str, tone: Option<Health> },
+    /// Algo a la izquierda y algo a la derecha y, debajo, lo que haya que contar de ello.
+    Pair { left: str, right: str, below: str, strong: bool },
+    /// Un pod de un grupo, que se abre al pulsarlo.
+    Link { pod: str, right: str },
+    Text { text: str, tone: Option<Health> },
+}
+
+/// Una fila repartida en renglones, y dónde empieza.
+struct PanelLine {
+    row: PanelRow,
+    lines: Vec<str>,
+    y: f32,
+    h: f32,
+}
+
+fn field(lang: Lang, name: Text, value: str) -> PanelRow { PanelRow.Field { name: tr(lang, name), value: value.clone(), tone: .None } }
+
+fn note_row(text: str) -> PanelRow { PanelRow.Text { text: text.clone(), tone: .None } }
+
+// Lo que dice de cada cosa.
+
+/// El título del panel y sus filas.
+fn panel_rows(s: State, d: Workload, g: Graph) -> (str, Vec<PanelRow>) {
+    let key = s.detail.open.clone() ?? WORKLOAD_KEY
+    if pod_of_key(key) is .Some(name) { return (clean(name), pod_rows(s, d, g, name)) }
+    let .Some(i) = g.index_of(key) else {
+        // El grupo se ha vaciado, o el Service o el Ingress ya no llevan a la carga.
+        return (clean(d.name), if s.detail.graph is .None { [note_row(tr(s.lang, .GapLoading))] } else { [note_row(tr(s.lang, .NotOnMap))] })
+    }
+    let n = g.nodes[i]
+    match n.kind {
+        .Ingress => (clean(g.ingresses[n.at].name), ingress_rows(s.lang, g.ingresses[n.at])),
+        .Service => (clean(n.title), service_rows(s.lang, g, n)),
+        .Hpa => (clean(n.title), [PanelRow.Field { name: f.name.clone(), value: f.value.clone(), tone: .None } for f in TableRow.fields(g.hpas[n.at], s)]),
+        .Workload => (clean(d.name), workload_rows(s, d, g)),
+        .Pod => (clean(n.title), Vec.new()),
+        .PodGroup => (node_title(s.lang, n), group_rows(g, n.class)),
+        .Missing => (node_title(s.lang, n), if d.failure == "" { Vec.new() } else { [PanelRow.Text { text: clean(d.failure), tone: .Some(.Broken) }] }),
+    }
+}
+
+fn workload_rows(s: State, d: Workload, g: Graph) -> Vec<PanelRow> {
+    let words = broken_words(d, g)
+    let health = if words.len() > 0 { Health.Broken } else { d.health }
+    let state = if words.len() == 0 { health_word(s.lang, d.health) } else { std.text.join([clean(w) for w in words], ", ") }
+    let out: Vec<PanelRow> = Vec.new()
+    if !s.detail.gone { out.push(PanelRow.Field { name: tr(s.lang, .Status), value: state, tone: if health == .Healthy { .None } else { .Some(health) } }) }
+    out.push(field(s.lang, .Ready, fill(tr(s.lang, .CountOf), ["${d.ready}", "${d.desired}"])))
+    out.push(field(s.lang, .Updated, fill(tr(s.lang, .CountOf), ["${d.updated}", "${d.desired}"])))
+    out.push(field(s.lang, .Image, clean(d.image)))
+    out.push(field(s.lang, .Changed, ago_text(s, .Some(d.changed_at))))
+    out.push(field(s.lang, .Selector, if d.selector == "" { tr(s.lang, .GapNone) } else { by_label(clean(d.selector)) }))
+    if d.service != "" {
+        // Kubernetes deja crear un StatefulSet con un Service que no existe.
+        let known = g.services.any { x => x.name == d.service }
+        let unknown = !known && s.detail.graph.is_some() && g.blind(.Services) is .None
+        out.push(PanelRow.Field {
+            name: "serviceName", value: if unknown { fill(tr(s.lang, .DoesNotExist), [clean(d.service)]) } else { clean(d.service) },
+            tone: if unknown { .Some(.Broken) } else { .None },
+        })
+    }
+    out
+}
+
+fn ingress_rows(lang: Lang, i: Ingress) -> Vec<PanelRow> {
+    let out: Vec<PanelRow> = Vec.new()
+    for b in i.backends {
+        let to = if b.port == "" { b.service.clone() } else { "${b.service}:${b.port}" }
+        out.push(PanelRow.Pair { left: clean("${b.host}${b.path}"), right: clean(to), below: "", strong: false })
+    }
+    out
+}
+
+fn service_rows(lang: Lang, g: Graph, n: Node) -> Vec<PanelRow> {
+    let x = g.services[n.at]
+    let out: Vec<PanelRow> = Vec.new()
+    let word = if x.headless { "${clean(x.kind)}, headless" } else { clean(x.kind) }
+    out.push(field(lang, .ServiceType, word))
+    let selector = selector_of_labels(x.selector)
+    out.push(field(lang, .Selector, if selector == "" { tr(lang, .GapNone) } else { by_label(clean(selector)) }))
+    out.push(field(lang, .Ports, if x.ports.len() == 0 { tr(lang, .GapNone) } else { clean(std.text.join(x.ports, ", ")) }))
+    if x.unready_too { out.push(PanelRow.Field { name: "publishNotReadyAddresses", value: "true", tone: .None }) }
+    match n.reach {
+        .Own => if g.blind(.Pods) is .None {
+            let chosen = [p.class() == .Ready for p in g.pods if p.class() != .Finished && selects(x.selector.view_of(), p.labels.view_of())]
+            let ready = chosen.count { ok => ok }
+            out.push(field(lang, .ReadyHere, fill(tr(lang, .ReadyOf), ["$ready", "${chosen.len()}"])))
+            if ready == 0 {
+                // Es lo que quiere decir su vena, y nada más: el Service puede seguir respondiendo con los de otra carga.
+                out.push(PanelRow.Text { text: tr(lang, .NoneReadyHere), tone: if service_broken(g, n) { .Some(.Broken) } else { .None } })
+                out.push(note_row(tr(lang, .OthersNotRead)))
+            }
+        },
+        .Nothing => out.push(PanelRow.Field { name: tr(lang, .Pods), value: tr(lang, .SelectsNothing), tone: .Some(.Broken) }),
+        .Others => out.push(field(lang, .Pods, tr(lang, .SelectsOthers))),
+        .Unsure => out.push(field(lang, .Pods, tr(lang, .SelectsUnsure))),
+        .Blind => (),
+    }
+    out
+}
+
+/// La vena del Service `n` a la carga está rota.
+fn service_broken(g: Graph, n: Node) -> bool { g.veins.any { x => g.nodes[x.from].key == n.key && x.flow == .Broken } }
+
+/// Todos los de una clase, cada uno con lo que lo distingue: por qué no está listo o su nodo.
+fn group_rows(g: Graph, class: PodClass) -> Vec<PanelRow> {
+    let out: Vec<PanelRow> = Vec.new()
+    for p in g.pods {
+        if p.class() != class { continue }
+        out.push(PanelRow.Link { pod: p.row.name.clone(), right: clean(if class == .Waiting { p.standing().1 } else { p.row.node }) })
+    }
+    out
+}
+
+fn pod_rows(s: State, d: Workload, g: Graph, name: str) -> Vec<PanelRow> {
+    let out: Vec<PanelRow> = Vec.new()
+    if s.detail.graph is .None { return [note_row(tr(s.lang, .GapLoading))] }
+    let known = g.pod(name)
+    if known is .None {
+        let why = match g.blind(.Pods) {
+            .Some(e) => warning_text(s.lang, Warning.Unread { list: .Pods, error: e, at: 0 }),
+            .None => tr(s.lang, .PodGone),
+        }
+        out.push(PanelRow.Text { text: why, tone: .Some(.Rolling) })
+        known = s.detail.lost.clone()
+    }
+    if known is .Some(p) {
+        let lost = g.pod(name) is .None
+        out.append_move(pod_fields(s, p, lost))
+        for c in p.containers { out.append_move(container_rows(s, c)) }
+        if p.conditions.len() > 0 { out.push(PanelRow.Head(tr(s.lang, .Conditions))) }
+        for c in p.conditions { out.push(condition_row(s, c)) }
+    }
+    out.push(PanelRow.Head(tr(s.lang, .Events)))
+    out.append_move(event_rows(s))
+    out
+}
+
+/// Lo del pod entero. De uno que ya no existe no se dice cómo está, sino cómo estaba.
+fn pod_fields(s: State, p: PodDetail, lost: bool) -> Vec<PanelRow> {
+    let (health, word) = p.standing()
+    let state = if health != .Healthy {
+        clean(word)
+    } else if word != "" {
+        clean(word)
+    } else if p.condition("Ready") is .Some(c) && c.status == "True" {
+        "Running, Ready"
+    } else {
+        "Running"
+    }
+    let out: Vec<PanelRow> = [
+        PanelRow.Field { name: tr(s.lang, if lost { .LastState } else { .Status }), value: state, tone: if lost || p.row.finished { .None } else { .Some(health) } },
+    ]
+    if p.message != "" { out.push(field(s.lang, .Message, shorten(clean(p.message), MAX_MESSAGE))) }
+    out.push(field(s.lang, .Node, clean(p.row.node)))
+    out.push(field(s.lang, .Created, ago_text(s, .Some(p.row.created_at))))
+    out
+}
+
+fn container_rows(s: State, c: ContainerRow) -> Vec<PanelRow> {
+    let lang = s.lang
+    let role = match c.role {
+        .Main => clean(c.name),
+        .Init => fill(tr(lang, .InitContainer), [clean(c.name)]),
+        .Sidecar => fill(tr(lang, .SidecarContainer), [clean(c.name)]),
+    }
+    let out: Vec<PanelRow> = [PanelRow.Head(role)]
+    let (word, tone) = container_word(c)
+    out.push(PanelRow.Field { name: tr(lang, .Status), value: word, tone })
+    let said = match c.state {
+        .Waiting { message, .. } => if c.retry_at() is .None { message.clone() } else { "" },
+        .Ended(end) => end.message.clone(),
+        _ => "",
+    }
+    if said != "" { out.push(field(lang, .Message, shorten(clean(said), MAX_MESSAGE))) }
+    match c.state {
+        .Running { since } => if since is .Some(at) { out.push(field(lang, .Started, ago_exact(lang, at, s.now()))) },
+        .Ended(end) => if end.at is .Some(at) { out.push(field(lang, .Ended, ago_exact(lang, at, s.now()))) },
+        _ => (),
+    }
+    if c.last is .Some(end) {
+        let words = ending_words(end)
+        // Al partir el renglón, «hace 40 s» va entero.
+        let when = if end.at is .Some(at) { ", ${ago_exact(lang, at, s.now()).replace(" ", NO_BREAK)}" } else { "" }
+        out.push(field(lang, .LastExit, "$words$when"))
+    }
+    // Si ya tendría que haber arrancado hace rato, la cuenta no vale.
+    if c.retry_at() is .Some(at) && at > s.now() - LATE_SECS { out.push(field(lang, .Retry, until_exact(lang, at, s.now()))) }
+    out.push(field(lang, .Restarts, "${c.restarts}"))
+    out.push(field(lang, .Image, clean(c.image)))
+    out.push(field(lang, .Requests, amounts_text(lang, c.requests)))
+    out.push(field(lang, .Limits, amounts_text(lang, c.limits)))
+    out
+}
+
+/// El estado de un contenedor con las palabras de Kubernetes, y si es para mal.
+fn container_word(c: ContainerRow) -> (str, Option<Health>) {
+    match c.state {
+        .Unknown => ("-", .None),
+        .Waiting { reason, .. } => {
+            let tone: Health = if reason == "" || is_generic_wait(reason) { .Rolling } else { .Broken }
+            (if reason == "" { "Waiting" } else { "Waiting, ${clean(reason)}" }, .Some(tone))
+        },
+        // Uno de arranque no dice que está listo hasta que acaba.
+        .Running { .. } => if c.role == .Init { ("Running", .None) } else if c.ready { ("Running, Ready", .Some(.Healthy)) } else { ("Running, NotReady", .Some(.Rolling)) },
+        .Ended(end) => ("Terminated, ${ending_words(end)}", if end.exit == 0 { .None } else { .Some(.Broken) }),
+    }
+}
+
+fn ending_words(e: Ending) -> str { if e.reason == "" { "exit ${e.exit}" } else { "${clean(e.reason)}, exit ${e.exit}" } }
+
+fn amounts_text(lang: Lang, all: Vec<Label>) -> str {
+    if all.len() == 0 { return tr(lang, .GapNone) }
+    std.text.join([clean("${l.key} ${l.value}") for l in all], ", ")
+}
+
+fn condition_row(s: State, c: Condition) -> PanelRow {
+    let when = if c.since is .Some(at) { "${clean(c.status)}, ${ago_exact(s.lang, at, s.now())}" } else { clean(c.status) }
+    let why = if c.reason == "" { clean(c.message) } else if c.message == "" { clean(c.reason) } else { "${clean(c.reason)}: ${clean(c.message)}" }
+    PanelRow.Pair { left: clean(c.name), right: when, below: shorten(why, MAX_MESSAGE), strong: false }
+}
+
+fn event_rows(s: State) -> Vec<PanelRow> {
+    let out: Vec<PanelRow> = Vec.new()
+    if s.detail.events_error is .Some(e) { out.push(PanelRow.Text { text: message(s.lang, e), tone: .Some(.Broken) }) }
+    let .Some(events) = s.detail.events else {
+        if s.detail.events_error is .None { out.push(note_row(tr(s.lang, .LoadingEvents))) }
+        return out
+    }
+    if events.len() == 0 { out.push(note_row(tr(s.lang, .NoEvents))) }
+    for e in events {
+        // Un evento sin fecha legible no dice cuándo fue.
+        let last = if e.at == 0 { "" } else { ago_exact(s.lang, e.at, s.now()) }
+        let times = if e.count < 2 { last.clone() } else if last == "" { "x${e.count}" } else { "x${e.count}, $last" }
+        let text = shorten(clean(e.message), MAX_MESSAGE)
+        // Con una sola vez, o si todas han sido a la vez, la primera no añade nada.
+        let first = if e.count < 2 || e.first == 0 || e.first >= e.at { "" } else { fill(tr(s.lang, .FirstTime), [ago_exact(s.lang, e.first, s.now())]) }
+        out.push(PanelRow.Pair { left: clean(e.reason), right: times, below: if first == "" { text } else { "$text\n$first" }, strong: true })
+    }
+    out
+}
+
+// El reparto.
+
+/// Parte cada fila en renglones de `w` y las pone una debajo de otra. Devuelve también lo que mide la columna de los
+/// nombres.
+fn panel_lines(mut v: ui.View<Msg>, t: Theme, rows: Vec<PanelRow>, w: f32) -> (Vec<PanelLine>, f32) {
+    let font = t.font(TEXT_PT)
+    let names: f32 = 0.0
+    for r in rows { if r is .Field { name, .. } { names = std.f32.max(names, text_width(mut v, name, font)) } }
+    names = std.f32.min(names, w * 0.5) + FIELD_SPACE
+    let out: Vec<PanelLine> = Vec.new()
+    let y: f32 = 0.0
+    for r in rows {
+        let lines: Vec<str> = match r {
+            .Head(text) => [text.clone()],
+            .Field { value, .. } => {
+                let all: Vec<str> = Vec.new()
+                for part in std.text.split(if value == "" { "-" } else { value }, "\n") { all.append_move(break_text(mut v, part, w - names, t.mono(SMALL_PT))) }
+                all
+            },
+            .Pair { below, .. } => {
+                let all: Vec<str> = Vec.new()
+                for part in std.text.split(below, "\n") { if part != "" { all.append_move(break_text(mut v, part, w, font)) } }
+                all
+            },
+            .Text { text, .. } => break_text(mut v, text, w, font),
+            .Link { .. } => Vec.new(),
+        }
+        let count = lines.len().to_f32()
+        let (above, h): (f32, f32) = match r {
+            .Head(_) => (if out.len() == 0 { 0.0 } else { BLOCK_GAP }, LINE_H + 4.0),
+            .Field { .. } => (0.0, count * LINE_H + FIELD_GAP),
+            .Pair { strong, .. } => (0.0, (count + 1.0) * LINE_H + if strong { 2.0 * PAIR_PAD + 1.0 } else { FIELD_GAP }),
+            .Text { .. } => (0.0, count * LINE_H + FIELD_GAP),
+            .Link { .. } => (0.0, LINK_H),
+        }
+        out.push(PanelLine { row: r.clone(), lines, y: y + above, h })
+        y += above + h
+    }
+    (out, names)
+}
+
+/// Como `wrap`, pero una palabra que no cabe se parte: en un valor no se puede perder nada.
+fn break_text(mut v: ui.View<Msg>, text: str, w: f32, font: ui.Font) -> Vec<str> {
+    let pieces: Vec<str> = Vec.new()
+    for word in std.text.split(text, " ") {
+        let rest = word.clone()
+        while rest != "" && v.measure_text(rest, font) > w {
+            let n = char_start(rest, rest.len).1
+            let fits: u64 = 1
+            let over = n
+            while fits + 1 < over {
+                let mid = (fits + over) / 2
+                if v.measure_text(rest[0..char_start(rest, mid).0], font) <= w { fits = mid } else { over = mid }
+            }
+            let at = char_start(rest, fits).0
+            pieces.push(rest[0..at].clone())
+            rest = rest[at..rest.len].clone()
+        }
+        if rest != "" { pieces.push(rest) }
+    }
+    wrap(std.text.join(pieces, " "), w) { x => v.measure_text(x, font) }
+}
+
+/// Un selector, con cada etiqueta en su renglón.
+fn by_label(selector: str) -> str { selector.replace(",", ",\n") }
+
+// En pantalla.
+
+fn panel_id() -> ui.Id { body_id().child("detail").child("panel") }
+
+fn panel_body_id() -> ui.Id { panel_id().child("inside").child("body") }
+
+/// La fila de un pod en el panel de su grupo, por la clave del pod.
+fn panel_row_id(key: str) -> ui.Id { panel_body_id().child("rows").child(key).child("link") }
+
+fn close_id() -> ui.Id { panel_id().child("inside").child("top").child("close") }
+
+/// `side`: va al lado del mapa, y no debajo. Sin nada abierto habla de la carga y no se puede cerrar.
+fn draw_panel(s: State, d: Workload, g: Graph, mut v: ui.View<Msg>, t: Theme, w: f32, h: f32, side: bool) {
+    let open = s.detail.open.is_some()
+    let pad = if side { ui.Insets { left: PANEL_PAD, top: 0.0, right: 0.0, bottom: 0.0 } } else { ui.Insets { left: MAP_SPARE, top: 12.0, right: 0.0, bottom: 0.0 } }
+    let inner = w - pad.left - if side { 1.0 } else { 0.0 }
+    let (title, rows) = panel_rows(s, d, g)
+    let name_w = inner - if open { CLOSE_W + GAP } else { 0.0 }
+    let name = break_text(mut v, title, name_w, t.strong(TEXT_PT))
+    let top_h = std.f32.max(name.len().to_f32() * LINE_H + 7.0, if open { CONTROL_H + 8.0 } else { 0.0 })
+    let (lines, names) = panel_lines(mut v, t, rows, inner)
+    let last = lines.len()
+    let content = if last == 0 { 0.0 } else { lines[last - 1].y + lines[last - 1].h + 16.0 }
+    // Por debajo queda sitio para el marco del foco.
+    let view = std.f32.max(h - pad.top - top_h - MAP_SPARE, 0.0)
+    let scroll = std.f32.clamp(s.detail.panel_scroll, 0.0, std.f32.max(content - view, 0.0))
+    let edge = v.style(ui.Style { bg: .Some(t.line) })
+    let clip = v.style(ui.Style { clip_children: true, focus_for: panel_body_id() })
+    v.stack("panel", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if side {
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+        } else {
+            v.col("edge", ui.Box { pad: ui.Insets { left: pad.left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: edge }) }
+        }
+        v.col("inside", ui.Box { h: .Fill, pad }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(top_h) }) { mut v =>
+                v.col("name", ui.Box { w: .Fixed(name_w) }) { mut v =>
+                    for i in 0..name.len() { v.text_box("line-$i", name[i], .Fixed(name_w), .Fixed(LINE_H), v.style(ui.Style { font: t.strong(TEXT_PT), color: .Some(t.ink) })) }
+                }
+                if open {
+                    v.space()
+                    let button = v.style(ui.Style { text_align: .Some(.Center), ..button_style(t, close_id()) })
+                    v.button_box("close", tr(s.lang, .Close), .Fixed(CLOSE_W), .Fixed(CONTROL_H), button, .Back)
+                    v.on_input { move e => key_input(e, close_id(), .None) }
+                }
+            }
+            let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - scroll, sticky: .None, count: 1 }
+            v.list("body", ui.Box { h: .Fixed(view), style: clip }, at) { mut v =>
+                v.stack("rows", ui.Box { h: .Fixed(std.f32.max(content, view)) }) { mut v =>
+                    for i in 0..last {
+                        let x = lines[i]
+                        // Lo que no se ve no se declara.
+                        if x.y + x.h < scroll || x.y > scroll + view { continue }
+                        if x.row is .Link { pod, right } {
+                            draw_link_row(mut v, t, lines, i, pod, right, inner, scroll, view)
+                            continue
+                        }
+                        v.col("row-$i", ui.Box { pad: ui.Insets { left: 0.0, top: x.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            draw_panel_line(mut v, t, x, inner, names)
+                        }
+                    }
+                }
+            }
+            v.on_input { move e => panel_input(e, s, lines, scroll, content - view, view) }
+        }
+    }
+}
+
+fn draw_panel_line(mut v: ui.View<Msg>, t: Theme, x: PanelLine, w: f32, names: f32) {
+    let font = t.font(TEXT_PT)
+    let muted = v.style(ui.Style { font, color: .Some(t.muted) })
+    match x.row {
+        .Head(text) => {
+            let shown = fit(mut v, text, t.strong(TEXT_PT), w)
+            v.text_box("head", shown, .Fixed(w), .Fixed(LINE_H), v.style(ui.Style { font: t.strong(TEXT_PT), color: .Some(t.ink) }))
+        },
+        .Field { name, tone, .. } => v.row("field", ui.Box {}) { mut v =>
+            let shown = fit(mut v, name, font, names - FIELD_SPACE)
+            v.text_box("name", shown, .Fixed(names), .Fixed(LINE_H), muted)
+            let look = v.style(ui.Style { font: t.mono(SMALL_PT), color: .Some(tone_ink(t, tone)) })
+            v.col("value", ui.Box {}) { mut v => for i in 0..x.lines.len() { v.text_box("line-$i", x.lines[i], .Fixed(w - names), .Fixed(LINE_H), look) } }
+        },
+        .Pair { left, right, strong, .. } => {
+            if strong {
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+                v.spacer("above", .Fill, .Fixed(PAIR_PAD))
+            }
+            v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(LINE_H) }) { mut v =>
+                let face = if strong { t.strong(TEXT_PT) } else { font }
+                let side = fit(mut v, right, font, w * 0.6)
+                let side_w = text_width(mut v, side, font)
+                let room = w - side_w - 10.0
+                let shown = fit(mut v, left, face, room)
+                v.text_box("left", shown, .Fixed(room + 10.0), .Fixed(LINE_H), v.style(ui.Style { font: face, color: .Some(t.ink) }))
+                v.text_box("right", side, .Fixed(side_w), .Fixed(LINE_H), v.style(ui.Style { font, color: .Some(t.muted), text_align: .Some(.Right) }))
+            }
+            for i in 0..x.lines.len() { v.text_box("below-$i", x.lines[i], .Fixed(w), .Fixed(LINE_H), muted) }
+        },
+        // Se dibujan aparte, porque se pulsan: ver `draw_link_row`.
+        .Link { .. } => (),
+        .Text { tone, .. } => {
+            let look = if tone is .None { muted } else { v.style(ui.Style { font, color: .Some(tone_ink(t, tone)) }) }
+            for i in 0..x.lines.len() { v.text_box("line-$i", x.lines[i], .Fixed(w), .Fixed(LINE_H), look) }
+        },
+    }
+}
+
+fn tone_ink(t: Theme, tone: Option<Health>) -> ui.Color { if tone is .Some(h) { t.status(h) } else { t.ink } }
+
+/// La rueda y las teclas, con el teclado en el panel. A la izquierda se vuelve a su caja.
+fn panel_input(e: ui.InputEvent, s: State, lines: Vec<PanelLine>, scroll: f32, end: f32, view: f32) -> ui.Reply<Msg> {
+    // En la lista de un grupo, la flecha abajo entra en sus filas.
+    if e.kind is .Key { key: .Down, .. } && lines.len() > 0 && lines[0].row is .Link { .. } {
+        let first = lines.find_index { x => x.y >= scroll } ?? 0
+        return .Send(focus_row_link(lines, first, scroll, view))
+    }
+    let to = match e.kind {
+        .Wheel { dy, .. } => scroll + dy,
+        .Key { key: .Down, .. } => scroll + 2.0 * LINE_H,
+        .Key { key: .Up, .. } => scroll - 2.0 * LINE_H,
+        .Key { key: .PageDown, .. } => scroll + view - LINE_H,
+        .Key { key: .PageUp, .. } => scroll - view + LINE_H,
+        .Key { key: .Home, .. } => 0.0,
+        .Key { key: .End, .. } => end,
+        .Key { key: .Left, .. } => {
+            let key = s.panel_box()
+            return if s.has_box(key) { .Send(Msg.Detail(.Focus(key, s.detail.map_scroll))) } else { .Pass }
+        },
+        _ => return key_input(e, panel_body_id(), .None),
+    }
+    let y = std.f32.clamp(to, 0.0, std.f32.max(end, 0.0))
+    // Las flechas son suyas aunque no haya más que ver.
+    if y == scroll { if e.kind is .Wheel { .. } { .Pass } else { .Take } } else { .Send(Msg.Detail(.ScrollPanel(y))) }
+}
+
+// Los pods de un grupo.
+
+/// La fila `i`, que abre su pod.
+fn draw_link_row(mut v: ui.View<Msg>, t: Theme, lines: Vec<PanelLine>, i: u64, pod: str, right: str, room: f32, scroll: f32, view: f32) {
+    let key = pod_key(pod)
+    let font = t.font(TEXT_PT)
+    // El marco del foco sale por fuera, y la lista recorta lo que sobresale.
+    let spare: f32 = 3.0
+    let w = room - 2.0 * spare
+    v.col(key, ui.Box { pad: ui.Insets { left: spare, top: lines[i].y + spare, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let look = v.style(ui.Style { radius: 3.0, hover_bg: .Some(t.sur), focus_for: panel_row_id(key) })
+        v.row("link", ui.Box { w: .Fixed(w), h: .Fixed(LINK_H - 2.0 * spare), align: .Center, style: look }) { mut v =>
+            v.on_click(Msg.Detail(.OpenRow(key.clone(), scroll)))
+            let side = fit(mut v, right, font, w * 0.45)
+            let side_w = text_width(mut v, side, font)
+            cell(mut v, "left", clean(pod), w - side_w - 10.0, font, t.ink, .Left)
+            v.spacer("gap", .Fixed(10.0), .Fixed(0.0))
+            v.text_box("right", side, .Fixed(side_w), .Hug, v.style(ui.Style { font, color: .Some(t.muted), text_align: .Some(.Right) }))
+        }
+        v.on_input { move e => link_input(e, lines, i, scroll, view) }
+    }
+}
+
+/// Pasa el teclado a la fila `i` y sube la lista lo justo para que se vea.
+fn focus_row_link(lines: Vec<PanelLine>, i: u64, scroll: f32, view: f32) -> Msg {
+    let .Link { pod, .. } = lines[i].row else { return Msg.Detail(.FocusPanel) }
+    let y = std.f32.max(std.f32.min(scroll, lines[i].y), lines[i].y + LINK_H - view)
+    Msg.Detail(.FocusRow(pod_key(pod), y))
+}
+
+fn link_input(e: ui.InputEvent, lines: Vec<PanelLine>, i: u64, scroll: f32, view: f32) -> ui.Reply<Msg> {
+    let .Link { pod, .. } = lines[i].row else { return .Pass }
+    let key = pod_key(pod)
+    match key_target(e.kind, i, lines.len(), page_size(LINK_H, view)) {
+        .Some(to) => .Send(focus_row_link(lines, to, scroll, view)),
+        .None => key_input(e, panel_row_id(key), .Some(Msg.Detail(.OpenRow(key.clone(), scroll)))),
+    }
+}

@@ -1,0 +1,753 @@
+/// Latido en pantalla: los filtros, las filas que se ven, el instante señalado y las teclas. Qué filas hay está en
+/// `latido.blood`, y cómo se dibuja un trazo, en `view_trace.blood`.
+namespace venule
+
+/// El alto de un trazo en una fila.
+const TRACE_H: f32 = 36.0
+/// La línea de las horas, y las de los avisos que van encima de la lista.
+const AXIS_H: f32 = 20.0
+const LATIDO_NOTE_H: f32 = 22.0
+/// Lo que queda por encima y por debajo de una fila para el marco del foco.
+const STRIP_SPARE: f32 = 3.0
+/// El hueco entre los trozos del título, y entre sus líneas cuando no cabe en una.
+const HEAD_GAP: f32 = 16.0
+const HEAD_TIGHT_GAP: f32 = 12.0
+const HEAD_LINE_GAP: f32 = 10.0
+/// El botón de agrupar, y cuando no sobra sitio.
+const GROUPING_W: f32 = 148.0
+const GROUPING_TIGHT_W: f32 = 134.0
+/// Las réplicas que se dibujan como mucho, y las que caben en una línea.
+const MAX_REPLICAS: u32 = 12
+const REPLICAS_IN_LINE: u32 = 6
+
+// El reparto.
+
+/// Los anchos de una fila. Sin sitio, `replicas` es 0.
+@derive(Copy)
+struct StripPlan {
+    name: f32,
+    replicas: f32,
+    trace: f32,
+    value: f32,
+    gap: f32,
+}
+
+fn strip_plan(area: Area) -> StripPlan {
+    let room = area.w - 2.0 * area.pad
+    let p = if area.w > 768.0 {
+        StripPlan { name: 200.0, replicas: 110.0, trace: 0.0, value: 122.0, gap: 14.0 }
+    } else {
+        StripPlan { name: 170.0, replicas: 0.0, trace: 0.0, value: 96.0, gap: 8.0 }
+    }
+    p.trace = std.f32.floor(room - p.trace_x() - p.gap - p.value)
+    p
+}
+
+/// Lo más que mide la columna de los nombres y lo menos que se queda el trazo para dársela.
+const NAME_MAX_W: f32 = 260.0
+const TRACE_MIN_W: f32 = 420.0
+
+/// El nombre crece hasta `want` a costa del trazo, si a este le sobra.
+fn StripPlan.widen(p: StripPlan, want: f32) -> StripPlan {
+    let extra = std.f32.min(std.f32.min(want, NAME_MAX_W) - p.name, p.trace - TRACE_MIN_W)
+    if extra <= 0.0 { return p }
+    StripPlan { name: p.name + extra, trace: p.trace - extra, ..p }
+}
+
+/// Lo que pide el nombre más largo, con su icono y sus márgenes.
+fn name_want(s: State, mut v: ui.View<Msg>) -> f32 {
+    let want: f32 = 0.0
+    for name in s.latido.longest { want = std.f32.max(want, text_width(mut v, name, s.theme.strong(TEXT_PT))) }
+    want + 34.0
+}
+
+/// Dónde empieza el trazo, desde el borde de la fila.
+fn StripPlan.trace_x(p: StripPlan) -> f32 { p.name + p.gap + if p.replicas == 0.0 { 0.0 } else { p.replicas + p.gap } }
+
+/// Cómo se reparte el título: qué va en cada línea, lo apretado que va y dónde empieza el botón de agrupar.
+struct HeadPlan {
+    lines: u64,
+    /// Los filtros van en la línea del nombre, y los controles, en la última.
+    filters_beside: bool,
+    /// El hueco entre los trozos, el margen de cada filtro y lo que mide el botón de agrupar.
+    gap: f32,
+    filter_pad: f32,
+    grouping_w: f32,
+    grouping_x: f32,
+}
+
+fn text_width(mut v: ui.View<Msg>, text: str, font: ui.Font) -> f32 { std.f32.ceil(v.measure_text(text, font)) + 1.0 }
+
+fn HeadPlan.height(p: HeadPlan) -> f32 { TITLE_TOP + TITLE_H + (p.lines - 1).to_f32() * (TITLE_H + HEAD_LINE_GAP) }
+
+/// Los filtros: por qué filtra cada uno, su nombre y cuántos hay.
+fn filter_choices(s: State) -> Vec<(Option<Health>, str, u64)> {
+    [
+        (.None, tr(s.lang, .All), s.latido.total),
+        (.Some(Health.Broken), tr(s.lang, .Failing), s.latido.counts[0]),
+        (.Some(Health.Rolling), tr(s.lang, .RollingOut), s.latido.counts[1]),
+        (.Some(Health.Healthy), tr(s.lang, .Stable), s.latido.counts[2]),
+    ]
+}
+
+/// Lo que mide un filtro sin sus márgenes, con `count` como número.
+fn filter_width(mut v: ui.View<Msg>, t: Theme, c: (Option<Health>, str, u64), count: str) -> f32 {
+    let icon = if c.0 is .None { 0.0 } else { 22.0 }
+    icon + text_width(mut v, "${c.1} $count", t.font(TEXT_PT))
+}
+
+fn range_text(lang: Lang, range: i64) -> str {
+    if range < 3600 { fill(tr(lang, .Minutes), ["${range / 60}"]) } else { fill(tr(lang, .Hours), ["${range / 3600}"]) }
+}
+
+fn range_width(mut v: ui.View<Msg>, s: State, range: i64) -> f32 { text_width(mut v, range_text(s.lang, range), s.theme.strong(TEXT_PT)) + 24.0 }
+
+fn head_plan(mut v: ui.View<Msg>, s: State, area: Area) -> HeadPlan {
+    let t = s.theme
+    let room = area.w - 2.0 * area.pad
+    let name = 36.0 + text_width(mut v, tr(s.lang, .Latido), t.strong(TITLE_PT))
+    let ranges: f32 = 2.0
+    for r in RANGES { ranges += range_width(mut v, s, r) }
+    let exact: f32 = 12.0
+    // Las líneas se deciden como si hubiera cientos de cada: si no, el título saltaría al llegar los datos.
+    let roomy: f32 = 12.0
+    for c in filter_choices(s) {
+        let digits = "${c.2}"
+        exact += filter_width(mut v, t, c, digits)
+        roomy += filter_width(mut v, t, c, if digits.len < 3 { "000" } else { digits })
+    }
+    let count = filter_choices(s).len().to_f32()
+    let (pad, tight) = (10.0f32, 6.0f32)
+    if name + roomy + 2.0 * count * tight + GROUPING_TIGHT_W + ranges + 3.0 * HEAD_TIGHT_GAP <= room {
+        let easy = name + exact + 2.0 * count * pad + GROUPING_W + ranges + 3.0 * HEAD_GAP <= room
+        let gap = if easy { HEAD_GAP } else { HEAD_TIGHT_GAP }
+        let grouping_w = if easy { GROUPING_W } else { GROUPING_TIGHT_W }
+        return HeadPlan {
+            lines: 1, filters_beside: true, gap, filter_pad: if easy { pad } else { tight }, grouping_w, grouping_x: area.pad + room - ranges - gap - grouping_w,
+        }
+    }
+    let filters_beside = name + HEAD_GAP + roomy + 2.0 * count * tight <= room
+    let easy = !filters_beside || name + HEAD_GAP + exact + 2.0 * count * pad <= room
+    HeadPlan { lines: if filters_beside { 2 } else { 3 }, filters_beside, gap: HEAD_GAP, filter_pad: if easy { pad } else { tight }, grouping_w: GROUPING_W, grouping_x: area.pad }
+}
+
+// La pantalla.
+
+fn draw_latido(s: State, mut v: ui.View<Msg>, area: Area) {
+    let t = s.theme
+    let head = head_plan(mut v, s, area)
+    draw_latido_head(s, mut v, t, area, head)
+    v.spacer("head-gap", .Fill, .Fixed(TITLE_GAP))
+    let notes = s.latido_notes()
+    let plan = strip_plan(area).widen(name_want(s, mut v))
+    let axis = time_axis(s.latido.range, plan.trace, s.now())
+    let height = area.h - head.height() - TITLE_GAP - AXIS_H - notes.len().to_f32() * LATIDO_NOTE_H
+    draw_latido_axis(s, mut v, t, area, plan, axis)
+    for i in 0..notes.len() {
+        v.row("note-$i", ui.Box { h: .Fixed(LATIDO_NOTE_H), align: .Center, pad: ui.Insets.xy(area.pad, 0.0) }) { mut v =>
+            cell(mut v, "text", notes[i], area.w - 2.0 * area.pad, t.font(SMALL_PT), t.muted, .Left)
+        }
+    }
+    let l = s.latido
+    if l.strips.len() == 0 {
+        draw_nothing(s, mut v, t, area)
+        return
+    }
+    let scroll = l.clamp(l.scroll, height)
+    let entry = focus_strip(l, if l.selected_in_view() { l.index_of(l.selected) ?? 0 } else { l.first_whole(scroll) }, scroll, height)
+    // Desde cualquier otro sitio, la flecha abajo entra en la lista.
+    v.key(.Down, ui.Mods {}, entry.clone())
+    v.key(.Char { ch: 'j' }, ui.Mods {}, entry)
+    let at = l.window(scroll, height)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.list("rows", ui.Box { h: .Fixed(height), pad: ui.Insets.xy(area.pad, 0.0), style: clip }, at) { mut v =>
+        for i in at.first..at.end {
+            let strip = l.strips[i]
+            match strip.kind {
+                .Head { group, count, failing, folded, first } => draw_group(s, mut v, t, strip, group, count, failing, folded, first, area),
+                .One { subject } => draw_strip(s, mut v, t, strip.key, subject, plan, axis, scroll, height),
+                .More { group, hidden } => draw_more(s, mut v, t, strip.key, group, hidden),
+            }
+            v.on_input { move e => strip_input(e, s, i, plan, axis, scroll, height) }
+        }
+    }
+}
+
+/// La primera fila que se ve entera.
+fn Latido.first_whole(l: Latido, scroll: f32) -> u64 {
+    let i = l.strip_at(scroll)
+    if l.strips[i].y < scroll && i + 1 < l.strips.len() { i + 1 } else { i }
+}
+
+/// Pasa el teclado a la fila `i`.
+fn focus_strip(l: Latido, i: u64, scroll: f32, height: f32) -> Msg {
+    Msg.Latido(.FocusStrip(l.strips[i].key.clone(), l.reveal(i, scroll, height), height))
+}
+
+/// Cuando no hay ninguna fila: o no hay nada, o lo tapa un filtro.
+fn draw_nothing(s: State, mut v: ui.View<Msg>, t: Theme, area: Area) {
+    if s.latido.total > 0 {
+        draw_undo(mut v, t, area, tr(s.lang, .NothingWithFilter), tr(s.lang, .ClearFilter), Msg.Latido(.Only(.None)))
+        return
+    }
+    if s.namespace_filter != "" {
+        let why = fill(tr(s.lang, .NoneInThatNamespace), [tr(s.lang, .Workloads), clean(s.namespace_filter)])
+        draw_undo(mut v, t, area, why, tr(s.lang, .SeeAllNamespaces), Msg.PickNamespace(""))
+        return
+    }
+    let waiting = s.first_time(.Deployments) || s.first_time(.StatefulSets) || s.first_time(.DaemonSets)
+    let key = if s.outage() is .Some(_) { Text.NoData } else if waiting { Text.Loading } else { Text.NoneInCluster }
+    draw_empty(mut v, t, area, fill(tr(s.lang, key), [tr(s.lang, .Workloads)]))
+}
+
+// El título.
+
+fn latido_id(line: str) -> ui.Id { body_id().child(line) }
+
+/// La línea del título en la que van los controles, que es la última.
+fn controls_id(p: HeadPlan) -> ui.Id { latido_id(if p.lines == 1 { "head" } else { "head-${p.lines}" }) }
+
+fn grouping_id(p: HeadPlan) -> ui.Id { controls_id(p).child("grouping").child("button") }
+
+fn draw_latido_head(s: State, mut v: ui.View<Msg>, t: Theme, area: Area, p: HeadPlan) {
+    let place = ui.Insets { left: area.pad, top: TITLE_TOP, right: area.pad, bottom: 0.0 }
+    v.row("head", ui.Box { h: .Fixed(TITLE_TOP + TITLE_H), align: .Center, pad: place }) { mut v =>
+        draw_page_name(mut v, t, page_id(.Latido), .Latido, tr(s.lang, .Latido), .Hug)
+        if p.filters_beside {
+            v.spacer("filters-gap", .Fixed(p.gap), .Fixed(0.0))
+            draw_filters(s, mut v, t, latido_id("head"), p.filter_pad)
+        }
+        if p.lines == 1 {
+            v.space()
+            draw_controls(s, mut v, t, p)
+        }
+    }
+    let below = ui.Insets { left: area.pad, top: HEAD_LINE_GAP, right: area.pad, bottom: 0.0 }
+    if !p.filters_beside {
+        v.row("head-2", ui.Box { h: .Fixed(HEAD_LINE_GAP + TITLE_H), align: .Center, pad: below }) { mut v => draw_filters(s, mut v, t, latido_id("head-2"), p.filter_pad) }
+    }
+    if p.lines > 1 {
+        v.row("head-${p.lines}", ui.Box { h: .Fixed(HEAD_LINE_GAP + TITLE_H), align: .Center, pad: below }) { mut v => draw_controls(s, mut v, t, p) }
+    }
+}
+
+/// Cuántos hay de cada estado; al pulsar uno se ven solo esos.
+fn draw_filters(s: State, mut v: ui.View<Msg>, t: Theme, line: ui.Id, pad: f32) {
+    let choices = filter_choices(s)
+    v.row("filters", ui.Box { w: .Hug, h: .Fixed(TITLE_H), gap: 4.0, align: .Center }) { mut v =>
+        for i in 0..choices.len() {
+            let c = choices[i]
+            let on = s.latido.only == c.0
+            let id = line.child("filters").child("only-$i")
+            // Pulsar el que está puesto lo quita.
+            let msg = Msg.Latido(.Only(if on { .None } else { c.0 }))
+            let look = ui.Style { radius: RADIUS, hover_bg: .Some(t.sur), focus_for: id }
+            if on { look.bg = .Some(t.sur) }
+            v.row("only-$i", ui.Box { w: .Fixed(filter_width(mut v, t, c, "${c.2}") + 2.0 * pad), h: .Fixed(TITLE_H), align: .Center, pad: ui.Insets.xy(pad, 0.0), style: v.style(look) }) { mut v =>
+                v.on_click(msg.clone())
+                v.describe(if on { ui.SELECTED } else { 0 }, "")
+                if c.0 is .Some(h) {
+                    draw_status(mut v, t, "icon", h)
+                    v.spacer("gap", .Fixed(6.0), .Fixed(0.0))
+                }
+                let ink = ui.Style { font: t.font(TEXT_PT), color: .Some(if on { t.ink } else { t.muted }) }
+                v.text("text", "${c.1} ${c.2}", v.style(ink))
+            }
+            v.on_input { move e => key_input(e, id, .Some(msg.clone())) }
+        }
+    }
+}
+
+fn grouping_text(lang: Lang, by: Grouping) -> str {
+    tr(lang, match by {
+        .Kind => Text.ByKind,
+        .Namespace => .ByNamespace,
+        .State => .ByState,
+    })
+}
+
+/// Cómo se agrupa y cuánto tiempo se ve.
+fn draw_controls(s: State, mut v: ui.View<Msg>, t: Theme, p: HeadPlan) {
+    let expanded = if s.latido.choosing { ui.EXPANDED } else { 0 }
+    let open = Msg.Latido(.OpenChoice(grouping_id(p)))
+    decorated_button(mut v, t, "grouping", grouping_id(p), grouping_text(s.lang, s.latido.by), t.ink, p.grouping_w, expanded, open) { mut v =>
+        draw_icon(mut v, t, "chevron", .ChevronDown, 10, .Ink)
+    }
+    v.spacer("range-gap", .Fixed(p.gap), .Fixed(0.0))
+    draw_ranges(s, mut v, t, controls_id(p).child("ranges"))
+}
+
+/// Cuánto tiempo se ve en los trazos. `id` es el suyo.
+fn draw_ranges(s: State, mut v: ui.View<Msg>, t: Theme, id: ui.Id) {
+    let frame = v.style(ui.Style { radius: RADIUS, border_w: 1.0, border: .Some(t.line), clip_children: true })
+    v.row("ranges", ui.Box { w: .Hug, h: .Fixed(CONTROL_H), align: .Center, style: frame }) { mut v =>
+        for i in 0..RANGES.len {
+            let range = RANGES[i]
+            let on = range == s.latido.range
+            let msg = Msg.Latido(.Range(range))
+            if i > 0 { v.rect("line-$i", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.line) }) }) }
+            // Van pegados y no dejan sitio al marco de `ui`.
+            let look = ui.Style {
+                font: if on { t.strong(TEXT_PT) } else { t.font(TEXT_PT) }, color: .Some(t.ink), text_align: .Some(.Center),
+                bg: .Some(if on { t.sur } else { t.bg }), hover_bg: .Some(t.sur), pad: ui.Insets.xy(4.0, 4.0),
+                border_w: 2.0, border: .Some(ui.Color.clear()), pressed_border: .Some(t.muted),
+            }
+            let w = range_width(mut v, s, range) - if i > 0 { 1.0 } else { 0.0 }
+            v.button_box("range-$i", range_text(s.lang, range), .Fixed(w), .Fill, v.style(look), msg)
+            v.describe(if on { ui.SELECTED } else { 0 }, tr(s.lang, .Period))
+            v.on_input { move e => key_input(e, id.child("range-$i"), .None) }
+        }
+    }
+}
+
+// El desplegable de agrupar.
+
+fn choice_id(by: Grouping) -> ui.Id { ui.key("root").child("grouping").child("place").child("panel").child(choice_key(by)) }
+
+fn choice_key(by: Grouping) -> str { "by-${grouping_text(.En, by)}" }
+
+/// Las opciones, debajo de su botón. `top` es donde empieza la pantalla en la ventana, y `left`, el menú.
+fn draw_grouping(s: State, mut v: ui.View<Msg>, t: Theme, area: Area, left: f32, top: f32) {
+    let head = head_plan(mut v, s, area)
+    v.stack("grouping", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.Latido(.CloseChoice))
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(Msg.Latido(.CloseChoice))
+        v.decorative()
+        let place = ui.Insets { left: left + head.grouping_x, top: top + head.height() + 4.0, right: 0.0, bottom: 0.0 }
+        let panel = v.style(ui.Style { radius: RADIUS, pad: ui.Insets.all(MENU_PAD), ..floating(t) })
+        v.col("place", ui.Box { pad: place }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(head.grouping_w), style: panel }) { mut v =>
+                for i in 0..GROUPINGS.len {
+                    let by = GROUPINGS[i]
+                    let chosen = by == s.latido.by
+                    let item = v.style(ui.Style {
+                        font: if chosen { t.strong(TEXT_PT) } else { t.font(TEXT_PT) }, pad: ui.Insets.xy(8.0, 5.0), radius: 3.0,
+                        bg: .Some(if chosen { t.sur } else { t.bg }), hover_bg: .Some(t.sur), color: .Some(t.ink),
+                        border_w: 2.0, border: .Some(ui.Color.clear()), pressed_border: .Some(t.muted),
+                    })
+                    v.button_box(choice_key(by), grouping_text(s.lang, by), .Fill, .Fixed(OPTION_H), item, Msg.Latido(.By(by)))
+                    v.describe(if chosen { ui.SELECTED } else { 0 }, tr(s.lang, .GroupBy))
+                    v.on_input { move e => choice_input(e, i) }
+                }
+            }
+        }
+    }
+}
+
+/// Las flechas y el tabulador dan la vuelta entre las opciones.
+fn choice_input(e: ui.InputEvent, i: u64) -> ui.Reply<Msg> {
+    let n = GROUPINGS.len
+    let next = Msg.Latido(.FocusChoice(GROUPINGS[(i + 1) % n]))
+    let previous = Msg.Latido(.FocusChoice(GROUPINGS[(i + n - 1) % n]))
+    match e.kind {
+        .Key { key: .Down, .. } => .Send(next),
+        .Key { key: .Up, .. } => .Send(previous),
+        .Key { key: .Tab, .. } => .Send(if e.mods.shift { previous } else { next }),
+        _ => .Pass,
+    }
+}
+
+// La línea de las horas.
+
+fn clock_text(at: i64, offset: i64) -> str {
+    let t = std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, offset)
+    "${two_digits(t.time.hour.to_u64())}:${two_digits(t.time.minute.to_u64())}"
+}
+
+/// Desde cuándo hay historial, si empieza dentro de lo que se ve; vacío si no. Con el día puede no caber en `w`:
+/// entonces, sin el verbo.
+fn since_text(mut v: ui.View<Msg>, s: State, axis: TimeAxis, w: f32) -> str {
+    let .Some(at) = s.history.started_at() else { return "" }
+    if !s.history_read || at.to_f64() <= axis.from { return "" }
+    let clock = clock_text(at, s.utc_offset)
+    if (at + s.utc_offset) / 86_400 == (s.now() + s.utc_offset) / 86_400 { return fill(tr(s.lang, .RecordingSince), [clock]) }
+    let t = std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, s.utc_offset)
+    let month = std.text.split(tr(s.lang, .Months), " ")[t.date.month.to_u64() - 1].clone()
+    let parts: [str; 3] = [two_digits(t.date.day.to_u64()), month, clock]
+    let long = fill(tr(s.lang, .RecordingSinceDay), parts)
+    if v.measure_text(long, s.theme.font(SMALL_PT)) <= w { long } else { fill(tr(s.lang, .SinceDay), parts) }
+}
+
+/// Ninguna lista se leía en esa columna: Venule estaba cerrada, el PC dormido o el clúster sin responder.
+fn State.unseen(s: State, axis: TimeAxis, column: u64) -> bool {
+    for track in 0..TRACKED.len {
+        let from = axis.from + axis.step * column.to_f64()
+        if s.history.read_between(track, from, axis.step, 1, s.history.live_until(track, s.now()))[0] { return false }
+    }
+    true
+}
+
+fn draw_latido_axis(s: State, mut v: ui.View<Msg>, t: Theme, area: Area, plan: StripPlan, axis: TimeAxis) {
+    let small = t.font(SMALL_PT)
+    v.row("axis", ui.Box { h: .Fixed(AXIS_H), pad: ui.Insets.xy(area.pad, 0.0) }) { mut v =>
+        let room = plan.trace_x() - plan.gap
+        if s.latido.cursor is .Some(at) {
+            let column = axis.column(at)
+            let clock = clock_text(axis.time_of(column, s.now()), s.utc_offset)
+            let text = fill(tr(s.lang, if s.unseen(axis, column) { .AtTimeNoData } else { .AtTime }), [clock])
+            cell(mut v, "clock", text, room, small, t.ink, .Left)
+        } else {
+            cell(mut v, "since", since_text(mut v, s, axis, room), room, small, t.muted, .Left)
+        }
+        v.spacer("gap", .Fixed(plan.gap), .Fixed(0.0))
+        let span = s.latido.range
+        let ago = if span < 3600 { fill(tr(s.lang, .MinutesAgo), ["${span / 60}"]) } else { fill(tr(s.lang, .HoursAgo), ["${span / 3600}"]) }
+        cell(mut v, "from", ago, plan.trace / 2.0, small, t.muted, .Left)
+        cell(mut v, "to", tr(s.lang, .Now), plan.trace / 2.0, small, t.muted, .Right)
+    }
+}
+
+// Las filas.
+
+fn group_title(lang: Lang, g: Group) -> str {
+    match g {
+        .List(list) => list_name(lang, list),
+        .Namespace(name) => if name == "" { tr(lang, .ClusterGroup) } else { clean(name) },
+        .Health(h) => health_word(lang, h),
+    }
+}
+
+fn list_icon(list: ListKind) -> IconKind {
+    match list {
+        .StatefulSets => .StatefulSets,
+        .DaemonSets => .DaemonSets,
+        .CronJobs => .CronJobs,
+        .Nodes => .Nodes,
+        _ => .Deployments,
+    }
+}
+
+/// El nombre de un grupo, cuántos tiene y, si algo no llega, por qué. Al pulsarlo se pliega.
+fn draw_group(
+    s: State, mut v: ui.View<Msg>, t: Theme, strip: Strip, group: Group, count: u64, failing: u64, folded: bool, first: bool, area: Area,
+) {
+    let key = group.key()
+    let above = if first { 0.0 } else { GROUP_SPACE }
+    v.col(strip.key, ui.Box { h: .Fixed(strip.h) }) { mut v =>
+        v.on_click(Msg.Latido(.Fold(key)))
+        v.describe(if folded { 0 } else { ui.EXPANDED }, "")
+        v.spacer("above", .Fill, .Fixed(above + 2.0))
+        let mark = v.style(ui.Style { radius: 3.0, focus_for: row_id(strip.key) })
+        v.row("name", ui.Box { h: .Fixed(GROUP_H - 5.0), align: .Center, style: mark }) { mut v =>
+            match group {
+                .Health(h) => draw_status(mut v, t, "icon", h),
+                .List(list) => draw_icon(mut v, t, "icon", list_icon(list), 22, .Own),
+                .Namespace(name) => draw_icon(mut v, t, "icon", if name == "" { .Nodes } else { .Namespaces }, 22, .Own),
+            }
+            v.spacer("gap", .Fixed(10.0), .Fixed(0.0))
+            let title = fit(mut v, group_title(s.lang, group), t.strong(16.0), area.w / 2.0)
+            v.text("title", title, v.style(ui.Style { font: t.strong(16.0), color: .Some(t.ink) }))
+            v.spacer("count-gap", .Fixed(10.0), .Fixed(0.0))
+            let fails = failing > 0 && !(group is .Health(_))
+            // De una lista que no ha llegado nunca no se sabe cuántos hay.
+            let unknown = group is .List(list) && s.list_info(list).last_ok == 0
+            let text = if unknown { "" } else if fails { "$count, ${fill(tr(s.lang, .FailingCount), ["$failing"])}" } else { "$count" }
+            v.text("count", text, v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.muted) }))
+            v.space()
+            draw_icon(mut v, t, "chevron", if folded { .ChevronRight } else { .ChevronDown }, 10, .Ink)
+            v.spacer("right", .Fixed(4.0), .Fixed(0.0))
+        }
+        v.spacer("below", .Fill, .Fixed(2.0))
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+        let note = s.group_note(group)
+        if note != "" {
+            v.row("note", ui.Box { h: .Fixed(GROUP_NOTE_H), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                cell(mut v, "text", note, area.w - 2.0 * area.pad - 8.0, t.font(SMALL_PT), t.muted, .Left)
+            }
+        }
+    }
+}
+
+fn draw_more(s: State, mut v: ui.View<Msg>, t: Theme, key: str, group: str, hidden: u64) {
+    let text = if hidden == 0 { tr(s.lang, .ShowLess) } else if hidden == 1 { tr(s.lang, .OneMoreStable) } else { fill(tr(s.lang, .MoreStable), ["$hidden"]) }
+    let font = t.font(TEXT_PT)
+    let w = text_width(mut v, text, font)
+    v.row(key, ui.Box { h: .Fixed(MORE_H), pad: ui.Insets { left: 22.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(Msg.Latido(.Whole(group.clone())))
+        v.col("link", ui.Box { w: .Fixed(w + 12.0), h: .Fixed(24.0), pad: ui.Insets.xy(6.0, 2.0), style: v.style(ui.Style { radius: 3.0, focus_for: row_id(key) }) }) { mut v =>
+            v.text_box("text", text, .Fixed(w), .Fixed(19.0), v.style(ui.Style { font, color: .Some(t.muted), hover_color: .Some(t.ink), inherit_hover: true }))
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+        }
+    }
+}
+
+/// Lo que hace falta saber de algo para dibujar su fila.
+struct Beat {
+    /// Con qué está en el historial.
+    key: str,
+    name: str,
+    /// Debajo del nombre: de dónde es.
+    place: str,
+    health: Health,
+    measure: Measure = .Replicas,
+    /// Lo que se dice a la derecha, sin señalar ningún instante.
+    value: str,
+    detail: str = "",
+    /// Su lista ha dejado de llegar.
+    stale: bool,
+}
+
+fn State.beat_of(s: State, x: Subject) -> Beat {
+    let stale = s.list_info(x.list).error.is_some()
+    let by_place = s.latido.by == .Namespace
+    if s.workload_of(x) is .Some(w) { return s.workload_beat(w, if by_place { "" } else { clean(w.r#namespace) }, stale) }
+    if x.list == .CronJobs {
+        let c = s.cronjobs.items[x.at]
+        let key = track_key(track_of(.Jobs) ?? 0, c.r#namespace, c.name)
+        let last = if last_run(s.runs_of(key), s.now()) is .Some(run) { Option<i64>.Some(run.end) } else { c.last_at }
+        let words = cron_words(s.lang, c.schedule)
+        let when = if words == "" { clean(c.schedule) } else { words }
+        return Beat {
+            key, name: clean(c.name), place: if by_place { when } else { "${clean(c.r#namespace)}, $when" }, health: c.health,
+            value: match c.health {
+                .Broken => tr(s.lang, .Failed),
+                .Rolling => tr(s.lang, .InProgress),
+                .Healthy => tr(s.lang, if c.suspended { .Paused } else if last is .None { .NeverRun } else { .RanWell }),
+            },
+            detail: ago_text(s, last), stale: stale || s.jobs.error.is_some(),
+        }
+    }
+    let n = s.nodes.items[x.at]
+    let key = track_key(track_of(.Nodes) ?? 0, "", n.name)
+    // Si el uso ha dejado de llegar, su trazo sigue siendo el de la memoria y acaba donde acaba lo que se sabe.
+    let known = s.usage_lost() || s.memory_of(n) is .Some(_)
+    let health = s.node_health(n)
+    let word = if n.problem == "" { tr(s.lang, .RanWell) } else { clean(n.problem) }
+    Beat {
+        key, name: clean(n.name), place: tr(s.lang, if known { .MemoryUse } else { .Condition }), health,
+        measure: if known { .Memory } else { .Condition },
+        value: if s.memory_of(n) is .Some(used) { fill(tr(s.lang, .PercentOf), ["$used"]) } else if known { tr(s.lang, .GapNoData) } else { word.clone() },
+        // Con el icono de su tipo, el color del trazo no puede ser lo único que diga que va mal.
+        detail: if known && n.problem != "" { word } else if health == .Broken && s.latido.by != .Kind { tr(s.lang, .HighMemory) } else { "" },
+        stale: stale || (known && s.usage.error.is_some()) || s.usage_lost(),
+    }
+}
+
+fn State.workload_beat(s: State, w: Workload, place: str, stale: bool) -> Beat {
+    let gone = if w.desired > w.ready { w.desired - w.ready } else { 0 }
+    let detail = match w.health {
+        .Rolling => tr(s.lang, .RollingNow),
+        .Broken => if gone == 0 { tr(s.lang, .FailingNow) } else if gone == 1 { tr(s.lang, .MissingOne) } else { fill(tr(s.lang, .MissingMany), ["$gone"]) },
+        // Depende de lo que haya en el trazo: ver `calm_word`.
+        .Healthy => "",
+    }
+    Beat {
+        key: workload_track(w), name: clean(w.name), place: place.clone(), health: w.health,
+        value: fill(tr(s.lang, .CountOf), ["${w.ready}", "${w.desired}"]), detail, stale,
+    }
+}
+
+/// Con qué está una carga en el historial.
+fn workload_track(w: Workload) -> str { track_key(track_of(list_for(w.kind)) ?? 0, w.r#namespace, w.name) }
+
+fn State.runs_of(s: State, key: str) -> [Run] from { s } {
+    match s.history.runs.index_of_str_opt(key) {
+        .Some(i) => s.history.runs.values_view()[i].view_of(),
+        .None => s.history.no_runs.view_of(),
+    }
+}
+
+/// Lo que se dice de algo estable, según lo que se vea en su trazo.
+fn calm_word(lang: Lang, falls: u64) -> str {
+    match falls {
+        0 => tr(lang, .StableNow),
+        1 => tr(lang, .OneDip),
+        2 | 3 => fill(tr(lang, .ManyDips), ["$falls"]),
+        _ => tr(lang, .Arrhythmia),
+    }
+}
+
+fn draw_strip(s: State, mut v: ui.View<Msg>, t: Theme, key: str, x: Subject, plan: StripPlan, axis: TimeAxis, scroll: f32, height: f32) {
+    let b = s.beat_of(x)
+    let selected = key == s.latido.selected
+    let opens = x.list != .Nodes
+    let look = ui.Style { radius: RADIUS }
+    if selected { look.bg = .Some(t.sur) }
+    if opens {
+        look.hover_bg = .Some(t.sur)
+        look.pressed_bg = .Some(t.sur)
+    }
+    let ink = if b.stale { t.muted } else { t.ink }
+    let stamp = s.trace_stamp(b, plan.trace, TRACE_H, axis)
+    let column: Option<u64> = if s.latido.cursor is .Some(at) { .Some(axis.column(at)) } else { .None }
+    // Lo que había en el instante señalado.
+    let then: Option<Seen> = .None
+    if column is .Some(c) && x.list != .CronJobs {
+        let one = TimeAxis { from: axis.from + axis.step * c.to_f64(), step: axis.step, count: 1 }
+        then = s.history.columns(b.key, one, s.now())[0]
+    }
+    v.col(key, ui.Box { h: .Fixed(STRIP_H), style: v.style(look) }) { mut v =>
+        if opens { v.on_click(Msg.Latido(.Open(key.clone(), scroll, height, .Mouse))) }
+        v.describe(if selected { ui.SELECTED } else { 0 }, health_word(s.lang, b.health))
+        v.spacer("above", .Fill, .Fixed(STRIP_SPARE))
+        let mark = v.style(ui.Style { radius: 3.0, focus_for: row_id(key) })
+        v.row("cells", ui.Box { h: .Fixed(STRIP_H - 2.0 * STRIP_SPARE), gap: plan.gap, align: .Center, style: mark }) { mut v =>
+            // Sin réplicas que dibujar, su sitio es del nombre: un horario puede ser largo.
+            let bare = plan.replicas > 0.0 && s.workload_of(x) is .None
+            let name_w = if bare { plan.name + plan.gap + plan.replicas } else { plan.name }
+            v.row("name", ui.Box { w: .Fixed(name_w), align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                // Agrupado por tipo, el icono dice el estado. Si no, el tipo, y el estado va a la derecha.
+                let icon_w: f32 = if s.latido.by == .Kind { 16.0 } else { 22.0 }
+                if s.latido.by == .Kind { draw_status(mut v, t, "icon", b.health) } else { draw_icon(mut v, t, "icon", list_icon(x.list), 22, .Own) }
+                v.spacer("gap", .Fixed(8.0), .Fixed(0.0))
+                let room = name_w - icon_w - 12.0
+                draw_two(mut v, t, "text", b.name, b.place, room, ink, .Left)
+            }
+            if plan.replicas > 0.0 && !bare {
+                v.col("replicas", ui.Box { w: .Fixed(plan.replicas), h: .Hug, gap: 2.0 }) { mut v =>
+                    if s.workload_of(x) is .Some(w) {
+                        if column is .None { draw_replicas(mut v, t, x.list, w.ready, w.desired) }
+                        if then is .Some(.Replicas { ready, desired, .. }) { draw_replicas(mut v, t, x.list, ready, desired) }
+                    }
+                }
+            }
+            draw_trace(s, mut v, t, b, stamp, plan.trace, TRACE_H, axis, column)
+            draw_value(s, mut v, t, b, x, stamp, plan.value, axis, column, then, ink)
+        }
+    }
+}
+
+/// Dos líneas de texto, la de debajo pequeña y apagada. Sin ella, la de arriba va centrada.
+fn draw_two(mut v: ui.View<Msg>, t: Theme, key: str, top: str, below: str, w: f32, ink: ui.Color, align: ui.TextAlign) {
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        let shown = fit(mut v, top, t.strong(TEXT_PT), w)
+        v.text_box("top", shown, .Fixed(w), .Fixed(20.0), v.style(ui.Style { font: t.strong(TEXT_PT), text_align: .Some(align), color: .Some(ink) }))
+        if below == "" { return }
+        let small = fit(mut v, below, t.font(SMALL_PT), w)
+        v.text_box("below", small, .Fixed(w), .Fixed(17.0), v.style(ui.Style { font: t.font(SMALL_PT), text_align: .Some(align), color: .Some(t.muted) }))
+    }
+}
+
+/// Las réplicas, cada una como un contenedor, y las que faltan, como huecos. Con más de doce, cada uno vale por
+/// varias: si falta alguna se ve al menos un hueco, y si hay alguna, al menos un contenedor.
+fn draw_replicas(mut v: ui.View<Msg>, t: Theme, list: ListKind, ready: u32, desired: u32) {
+    let kind = match list {
+        .StatefulSets => IconKind.StatefulSetReplica,
+        .DaemonSets => IconKind.DaemonSetReplica,
+        _ => IconKind.DeploymentReplica,
+    }
+    let (full, empty) = replica_marks(ready, desired)
+    for line in 0..(full + empty + REPLICAS_IN_LINE - 1) / REPLICAS_IN_LINE {
+        v.row("line-$line", ui.Box { w: .Hug, h: .Fixed(REPLICA_H.to_f32()), gap: 2.0 }) { mut v =>
+            for i in line * REPLICAS_IN_LINE..std.num.min((line + 1) * REPLICAS_IN_LINE, full + empty) {
+                if i < full { draw_icon(mut v, t, "r-$i", kind, REPLICA_W, .Own) } else { draw_icon(mut v, t, "r-$i", .MissingReplica, REPLICA_W, .Bad) }
+            }
+        }
+    }
+}
+
+fn replica_marks(ready: u32, desired: u32) -> (u32, u32) {
+    let up = std.num.min(ready, desired)
+    if desired <= MAX_REPLICAS { return (up, desired - up) }
+    if up == desired { return (MAX_REPLICAS, 0) }
+    if up == 0 { return (0, MAX_REPLICAS) }
+    let full = std.num.clamp((up.to_u64() * MAX_REPLICAS.to_u64() / desired.to_u64()).to_u32(), 1, MAX_REPLICAS - 1)
+    (full, MAX_REPLICAS - full)
+}
+
+/// Lo de la derecha: cómo está ahora o, si se señala un instante, cómo estaba entonces.
+fn draw_value(
+    s: State, mut v: ui.View<Msg>, t: Theme, b: Beat, x: Subject, stamp: u64, w: f32, axis: TimeAxis, column: Option<u64>, then: Option<Seen>, ink: ui.Color,
+) {
+    let room = w - 6.0
+    v.row("value", ui.Box { w: .Fixed(w) }) { mut v =>
+        if column is .Some(c) {
+            let (value, detail) = if x.list == .CronJobs { run_words(s, b, axis, c) } else { (seen_words(s.lang, then, b.measure), "") }
+            draw_two(mut v, t, "then", value, detail, room, if value == tr(s.lang, .GapNoData) { t.muted } else { ink }, .Right)
+        } else if s.workload_of(x) is .Some(w) && b.detail == "" {
+            // Contar las caídas que hay a la vista cuesta como el trazo, y solo cambia con él.
+            v.memo("calm", mixed([stamp, w.ready.to_u64(), w.desired.to_u64(), if b.stale { 1 } else { 0 }])) { mut v =>
+                draw_two(mut v, t, "now", b.value, calm_word(s.lang, dips(s.history.columns(b.key, axis, s.now()))), room, ink, .Right)
+            }
+        } else {
+            draw_two(mut v, t, "now", b.value, b.detail, room, ink, .Right)
+        }
+    }
+}
+
+fn seen_words(lang: Lang, then: Option<Seen>, measure: Measure) -> str {
+    let .Some(seen) = then else { return tr(lang, .GapNoData) }
+    match seen {
+        .Replicas { ready, desired, .. } => fill(tr(lang, .CountOf), ["$ready", "$desired"]),
+        .Node { memory, health, .. } => match memory {
+            .Some(n) => fill(tr(lang, .PercentOf), ["$n"]),
+            .None => tr(lang, if measure == .Memory { .GapNoData } else if health == .Broken { .FailingNow } else { .RanWell }),
+        },
+        .Gone => tr(lang, .GapNoData),
+    }
+}
+
+/// Cómo había acabado la última ejecución en la columna `c`, y a qué hora.
+fn run_words(s: State, b: Beat, axis: TimeAxis, c: u64) -> (str, str) {
+    let track = track_of(.Jobs) ?? 0
+    let read = s.history.read_between(track, axis.from + axis.step * c.to_f64(), axis.step, 1, s.history.live_until(track, s.now()))
+    if !read[0] { return (tr(s.lang, .GapNoData), "") }
+    let .Some(run) = last_run(s.runs_of(b.key), axis.time_of(c, s.now())) else { return ("-", "") }
+    (tr(s.lang, if run.ok { .RanWell } else { .Failed }), fill(tr(s.lang, .AtRunTime), [clock_text(run.end, s.utc_offset)]))
+}
+
+// El ratón, la rueda y las teclas.
+
+/// Lo que se avanza el instante señalado con una flecha; con mayúsculas, una columna.
+const CURSOR_STEPS: u64 = 100
+
+fn strip_input(e: ui.InputEvent, s: State, i: u64, plan: StripPlan, axis: TimeAxis, scroll: f32, height: f32) -> ui.Reply<Msg> {
+    let l = s.latido
+    let strip = l.strips[i]
+    let traced = strip.kind is .One { .. }
+    if e.kind is .Wheel { dy, .. } {
+        let y = l.clamp(scroll + dy, height)
+        return if y == scroll { .Pass } else { .Send(Msg.Latido(.Scroll(y, height))) }
+    }
+    if e.kind is .Move | .Leave || traced {
+        let reply = cursor_input(e, l.cursor, axis, if traced { e.x - plan.trace_x() } else { -1.0 })
+        if reply is .Some(r) { return r }
+    }
+    let kind = if e.mods == (ui.Mods {}) { letter_key(e.kind) } else { e.kind.clone() }
+    if key_target(kind, i, l.strips.len(), page_size(STRIP_H, height)) is .Some(to) { return .Send(focus_strip(l, to, scroll, height)) }
+    let enter: Option<Msg> = match strip.kind {
+        .Head { group, .. } => .Some(Msg.Latido(.Fold(group.key()))),
+        .More { group, .. } => .Some(Msg.Latido(.Whole(group.clone()))),
+        .One { subject } => if subject.list == .Nodes { .None } else { .Some(Msg.Latido(.Open(strip.key.clone(), scroll, height, .Keys))) },
+    }
+    key_input(e, row_id(strip.key), move enter)
+}
+
+/// Lo que mueve el instante señalado en un trazo: el ratón, que está a `x` de su principio, las flechas y Escape. `.None`
+/// si no es nada de eso.
+fn cursor_input(e: ui.InputEvent, cursor: Option<f32>, axis: TimeAxis, x: f32) -> Option<ui.Reply<Msg>> {
+    let to: Option<f32> = match e.kind {
+        .Move => if x >= 0.0 && x < axis.count.to_f32() { .Some(cursor_at(axis, x.to_u64())) } else { .None },
+        .Leave => .None,
+        .Key { key, .. } => {
+            let step = if e.mods == (ui.Mods { shift: true }) { 1 } else { std.num.max(axis.count / CURSOR_STEPS, 1) }
+            match key {
+                .Left if plain(e.mods) => earlier(cursor, axis, step),
+                .Right if plain(e.mods) => later(cursor, axis, step),
+                .Escape if cursor is .Some(_) => .None,
+                _ => return .None,
+            }
+        },
+        _ => return .None,
+    }
+    let moved = e.kind is .Key { .. } || to != cursor
+    .Some(if moved { ui.Reply.Send(Msg.Latido(.Cursor(to))) } else { .Pass })
+}
+
+fn plain(mods: ui.Mods) -> bool { mods == (ui.Mods {}) || mods == (ui.Mods { shift: true }) }
+
+/// El centro de una columna, de 0 a 1.
+fn cursor_at(a: TimeAxis, column: u64) -> f32 { (std.num.min(column, a.count - 1).to_f32() + 0.5) / a.count.to_f32() }
+
+/// Señala un poco antes; si no se señalaba nada, desde ahora.
+fn earlier(cursor: Option<f32>, a: TimeAxis, step: u64) -> Option<f32> {
+    let from = if cursor is .Some(at) { a.column(at) } else { a.count - 1 }
+    .Some(cursor_at(a, if from > step { from - step } else { 0 }))
+}
+
+/// Un poco después. Más allá de ahora no hay nada que señalar.
+fn later(cursor: Option<f32>, a: TimeAxis, step: u64) -> Option<f32> {
+    let from = a.column(cursor?)
+    if from + step >= a.count { .None } else { .Some(cursor_at(a, from + step)) }
+}

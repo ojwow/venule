@@ -1,0 +1,492 @@
+/// Tests de Latido: qué filas salen y en qué orden, el instante señalado, las teclas y lo que se recuerda.
+namespace venule
+
+/// Las horas de los datos, a partir de `AT`.
+const HOUR: i64 = 3600
+
+fn cron(ns: str, name: str, schedule: str, health: Health) -> CronRow {
+    CronRow {
+        r#namespace: ns.clone(), name: name.clone(), schedule: schedule.clone(), time_zone: "", suspended: false, active: 0,
+        last_at: .Some(AT - 1320), last_ok_at: .None, health,
+    }
+}
+
+/// Trece cargas: nueve Deployments, tres StatefulSets y un DaemonSet, dos CronJobs y dos nodos, con las doce últimas horas
+/// grabadas. `pagos` perdió dos réplicas hace una hora, y hace dos no se grabó durante media.
+fn beating() -> State {
+    let s = State.new()
+    s.now_ns = std.perf.now_ns()
+    s.utc_offset = 3600
+    let deploys: Vec<Workload> = [Workload { desired: 3, ..sample_deploy("tienda", "pagos", .Broken) }, sample_deploy("tienda", "web", .Rolling)]
+    for i in 1..8 { deploys.push(sample_deploy(if i == 7 { "blog" } else { "tienda" }, "sano-$i", .Healthy)) }
+    let sets: Vec<Workload> = [sample(.StatefulSet, "datos", "redis", .Broken), sample(.StatefulSet, "datos", "kafka", .Healthy), sample(.StatefulSet, "datos", "postgres", .Healthy)]
+    let nodes: Vec<NodeRow> = [node_row("nodo-1", 0), node_row("nodo-2", 0)]
+
+    let h = History {}
+    for track in [0u64, 1, 2, 3, 4, 5] {
+        h.apply(Entry.Read { track, since: AT - 12 * HOUR, at: AT - 2 * HOUR })
+        h.apply(Entry.Read { track, since: AT - 90 * 60, at: AT })
+    }
+    for w in deploys { h.apply(Entry.Marked { key: track_key(0, w.r#namespace, w.name), mark: Mark { at: AT - 12 * HOUR, seen: Seen.Replicas { ready: w.desired, desired: w.desired, health: .Healthy } } }) }
+    h.apply(Entry.Marked { key: PAGOS, mark: Mark { at: AT - HOUR, seen: Seen.Replicas { ready: 1, desired: 3, health: .Broken } } })
+    for w in sets { h.apply(Entry.Marked { key: track_key(1, w.r#namespace, w.name), mark: Mark { at: AT - 12 * HOUR, seen: Seen.Replicas { ready: 1, desired: 1, health: .Healthy } } }) }
+    for n in nodes { h.apply(Entry.Marked { key: track_key(4, "", n.name), mark: Mark { at: AT - 12 * HOUR, seen: Seen.Node { memory: .Some(40), cpu: .Some(9), health: .Healthy } } }) }
+    h.apply(Entry.Ran { key: "J tienda facturas", run: Run { start: AT - 3 * HOUR, end: AT - 3 * HOUR + 40, ok: true } })
+    h.apply(Entry.Ran { key: "J tienda facturas", run: Run { start: AT - 1360, end: AT - 1320, ok: false } })
+    apply_reply(mut s, Reply.HistoryReady { history: h, at: AT })
+
+    arrives(mut s, .Deployment, deploys)
+    arrives(mut s, .StatefulSet, sets)
+    arrives(mut s, .DaemonSet, [sample(.DaemonSet, "interno", "agente", .Healthy)])
+    let crons: Vec<CronRow> = [cron("tienda", "facturas", "0 * * * *", .Broken), cron("datos", "copia", "0 3 * * *", .Healthy)]
+    apply_reply(mut s, Reply.Listed { rows: Rows.CronJobs { items: crons }, at: AT, only: "" })
+    apply_reply(mut s, Reply.Listed { rows: Rows.Jobs { items: Vec.new() }, at: AT, only: "" })
+    apply_reply(mut s, Reply.Listed { rows: Rows.Nodes { items: nodes }, at: AT, only: "" })
+    let usage: Vec<NodeUsage> = [
+        NodeUsage { name: "nodo-1", cpu: .Some(90), memory: .Some(48) }, NodeUsage { name: "nodo-2", cpu: .Some(90), memory: .Some(93) },
+    ]
+    apply_reply(mut s, Reply.Listed { rows: Rows.NodeUsage { items: usage }, at: AT, only: "" })
+    s
+}
+
+/// Las filas, por orden: los grupos entre corchetes y cuántos quedan guardados con un más.
+fn strips_text(s: State) -> str {
+    let out: Vec<str> = Vec.new()
+    for r in s.latido.strips {
+        out.push(match r.kind {
+            .Head { group, count, failing, folded, .. } => "[${group_title(.Es, group)} $count,$failing${if folded { " plegado" } else { "" }}]",
+            .One { subject } => s.beat_of(subject).name.clone(),
+            .More { hidden, .. } => if hidden == 0 { "menos" } else { "+$hidden" },
+        })
+    }
+    std.text.join(out, " ")
+}
+
+fn strip_id(list: ListKind, ns: str, name: str) -> ui.Id { row_id(strip_key(list, ns, name)) }
+
+fn Screen.centre(x: Screen, id: ui.Id) -> (f32, f32) {
+    let .Some(r) = x.w.rect_of(id) else { return (0.0, 0.0) }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+/// Pone el ratón en el trazo de `pagos`, a `part` de su ancho.
+fn Screen.point(mut x: Screen, part: f32) {
+    let .Some(r) = x.w.rect_of(strip_id(.Deployments, "tienda", "pagos").child("cells").child("trace")) else { return }
+    x.input(.Move { x: r.x + r.w * part, y: r.y + r.h / 2.0 })
+}
+
+test "what is broken goes first, then what moves, and the stable ones that do not fit are told" {
+    let s = beating()
+    assert strips_text(s) == "[Deployments 9,1] pagos web sano-1 sano-2 +5 [StatefulSets 3,1] redis kafka postgres [DaemonSets 1,0] agente [CronJobs 2,1] facturas copia [Nodos 2,1] nodo-2 nodo-1"
+    let x = screen(move s, 1440.0, 1000.0)
+    assert x.texts().contains("Todo 17\n✗\nCon fallos 4\n↻\nDesplegando 1\n✓\nEstable 12")
+    assert x.texts().contains("5 más, todos estables")
+    x.input(.Activate { id: row_id("resto lista-Deployments") })
+    assert strips_text(x.log.s).starts_with("[Deployments 9,1] pagos web sano-1 sano-2 sano-3 sano-4 sano-5 sano-6 sano-7 menos [StatefulSets")
+    x.input(.Activate { id: row_id("resto lista-Deployments") })
+    assert strips_text(x.log.s).contains("sano-2 +5")
+}
+
+test "each row says how it is, with words, replicas and place" {
+    let text = screen(beating(), 1440.0, 1000.0).texts()
+    assert text.contains("✗\npagos\ntienda\n1 de 3\nfaltan 2")
+    assert text.contains("↻\nweb\ntienda\n1 de 1\ndesplegando")
+    assert text.contains("✓\nkafka\ndatos\n1 de 1\nestable")
+    assert text.contains("✗\nfacturas\ntienda, cada hora\nFalló\nhace 22 min")
+    assert text.contains("✗\nnodo-2\nmemoria\n93 %")
+    assert text.contains("Deployments\n9, 1 con fallos")
+}
+
+test "a filter leaves only its own, and pressing it again shows all" {
+    let x = screen(beating(), 1440.0, 1000.0)
+    let broken = body_id().child("head").child("filters").child("only-1")
+    x.input(.Activate { id: broken })
+    assert strips_text(x.log.s) == "[Deployments 1,1] pagos [StatefulSets 1,1] redis [CronJobs 1,1] facturas [Nodos 1,1] nodo-2"
+    x.input(.Focus { id: broken })
+    x.input(.Key { key: .Enter })
+    assert strips_text(x.log.s).contains("sano-2 +5")
+    // Con un filtro que no deja nada se puede quitar desde ahí mismo.
+    let s = beating()
+    s.namespace_filter = "interno"
+    s.latido.only = .Some(.Broken)
+    arrange(mut s, false)
+    let y = screen(move s, 1440.0, 1000.0)
+    assert y.texts().contains("Nada con ese filtro.\nQuitar el filtro")
+    y.input(.Activate { id: undo_id() })
+    assert strips_text(y.log.s) == "[DaemonSets 1,0] agente"
+}
+
+test "with a namespace chosen, only its own count, and nodes are of none" {
+    let s = beating()
+    s.namespace_filter = "datos"
+    arrange(mut s, false)
+    assert strips_text(s) == "[StatefulSets 3,1] redis kafka postgres [CronJobs 1,0] copia"
+    assert screen(move s, 1440.0, 1000.0).texts().contains("Todo 4\n✗\nCon fallos 1\n↻\nDesplegando 0\n✓\nEstable 3")
+}
+
+test "grouping by namespace and by status, from the menu and with the keyboard" {
+    let x = screen(beating(), 1440.0, 1000.0)
+    let button = body_id().child("head").child("grouping").child("button")
+    x.input(.Activate { id: button })
+    assert x.w.eph.focus == choice_id(.Kind)
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Enter })
+    assert !x.log.s.latido.choosing && x.w.eph.focus == button
+    assert strips_text(x.log.s) == "[blog 1,0] sano-7 [datos 4,1] redis copia kafka postgres [interno 1,0] agente [tienda 9,2] facturas pagos web sano-1 +5 [Clúster 2,1] nodo-2 nodo-1"
+    // Aquí el icono es el del tipo: que va mal lo dice también una palabra.
+    assert x.texts().contains("nodo-2\nmemoria\n93 %\ncasi llena")
+    x.input(.Activate { id: button })
+    x.input(.Key { key: .Tab })
+    x.input(.Key { key: .Enter })
+    assert strips_text(x.log.s) == "[Con fallos 4,4] facturas nodo-2 pagos redis [Desplegando 1,0] web [Estable 12,0] agente copia kafka nodo-1 +8"
+    x.input(.Activate { id: button })
+    x.input(.Key { key: .Escape })
+    assert !x.log.s.latido.choosing && x.w.eph.focus == button
+}
+
+test "a group folds with the mouse and with the keyboard" {
+    let x = screen(beating(), 1440.0, 1000.0)
+    x.input(.Activate { id: row_id("grupo lista-Deployments") })
+    assert strips_text(x.log.s).starts_with("[Deployments 9,1 plegado] [StatefulSets 3,1] redis")
+    x.input(.Focus { id: row_id("grupo lista-Deployments") })
+    x.input(.Key { key: .Enter })
+    assert strips_text(x.log.s).starts_with("[Deployments 9,1] pagos")
+}
+
+test "pointing at one trace shows the same instant in all of them, with its time" {
+    let x = screen(beating(), 1440.0, 1000.0)
+    assert !x.texts().contains("A las ")
+    // A 6 h, tres cuartos son hora y media antes.
+    x.point(0.80)
+    let text = x.texts()
+    assert text.contains("A las 18:33\n")
+    assert text.contains("pagos\ntienda\n3 de 3\n") && text.contains("redis\ndatos\n1 de 1\n") && text.contains("nodo-2\nmemoria\n40 %")
+    assert text.contains("facturas\ntienda, cada hora\nBien\na las 16:45")
+    x.point(0.95)
+    assert x.texts().contains("pagos\ntienda\n1 de 3\n") && x.texts().contains("facturas\ntienda, cada hora\nFalló\na las 19:23")
+    // Mientras no se grababa no había nada: ni un cero ni lo de antes.
+    x.point(0.70)
+    let gap = x.texts()
+    assert gap.contains("A las 17:57, sin datos")
+    assert gap.contains("pagos\ntienda\nsin datos") && gap.contains("facturas\ntienda, cada hora\nsin datos") && !gap.contains("0 de")
+    // Fuera del trazo, y fuera de la fila, vuelve a ahora.
+    x.input(.Move { x: 300.0, y: 300.0 })
+    assert x.log.s.latido.cursor is .None && x.texts().contains("1 de 3\nfaltan 2")
+    x.point(0.5)
+    assert x.log.s.latido.cursor is .Some(_)
+    x.input(.Move { x: 700.0, y: 20.0 })
+    assert x.log.s.latido.cursor is .None
+}
+
+test "left and right point at an instant from a focused row, and escape forgets it" {
+    let x = screen(beating(), 1440.0, 1000.0)
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    assert x.w.eph.focus == strip_id(.Deployments, "tienda", "pagos")
+    x.input(.Key { key: .Left })
+    let .Some(first) = x.log.s.latido.cursor else { assert false; return }
+    assert first < 1.0 && first > 0.97
+    for _ in 0..30 { x.input(.Key { key: .Left }) }
+    assert x.log.s.latido.cursor is .Some(at) && at < 0.76 && at > 0.70
+    x.input(.Key { key: .Right, mods: ui.Mods { shift: true } })
+    assert x.log.s.latido.cursor is .Some(at) && at < 0.76
+    // Otra fila, el mismo instante.
+    x.input(.Key { key: .Down })
+    assert x.w.eph.focus == strip_id(.Deployments, "tienda", "web") && x.log.s.latido.cursor is .Some(_)
+    x.input(.Key { key: .Escape })
+    assert x.log.s.latido.cursor is .None && x.log.s.route == .Latido
+    // Más allá de ahora no hay nada.
+    x.input(.Key { key: .Left })
+    x.input(.Key { key: .Right })
+    x.input(.Key { key: .Right })
+    assert x.log.s.latido.cursor is .None
+}
+
+test "a workload opens its detail and going back returns to its row" {
+    let x = screen(beating(), 1440.0, 500.0)
+    x.input(.Focus { id: strip_id(.Deployments, "tienda", "sano-2") })
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    let row = strip_id(.StatefulSets, "datos", "kafka")
+    assert x.w.eph.focus == row
+    let scroll = x.log.s.latido.scroll
+    assert scroll > 0.0
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == Route.Detail { kind: .StatefulSet, r#namespace: "datos", name: "kafka", tab: .Map }
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Latido && x.w.eph.focus == row && x.log.s.latido.scroll == scroll
+}
+
+test "a cronjob opens unfolded in its list, even if a filter hid it, and a node opens nothing" {
+    let s = beating()
+    s.tables.push((.CronJobs, Table { filter: "copia" }))
+    let x = screen(move s, 1440.0, 1000.0)
+    x.input(.Focus { id: strip_id(.CronJobs, "tienda", "facturas") })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == .CronJobs && x.log.s.table.unfolded == "tienda/facturas"
+    assert x.w.eph.focus == row_id("tienda/facturas")
+    let y = screen(beating(), 1440.0, 1000.0)
+    y.input(.Focus { id: strip_id(.Nodes, "", "nodo-2") })
+    y.input(.Key { key: .Enter })
+    let (cx, cy) = y.centre(strip_id(.Nodes, "", "nodo-2"))
+    y.input(.Down { x: cx, y: cy })
+    y.input(.Up { x: cx, y: cy })
+    assert y.log.s.route == .Latido
+}
+
+test "new data does not move the row the user is on" {
+    let x = screen(beating(), 1440.0, 500.0)
+    x.input(.Focus { id: strip_id(.Deployments, "tienda", "sano-2") })
+    for _ in 0..4 { x.input(.Key { key: .Down }) }
+    let row = strip_id(.StatefulSets, "datos", "kafka")
+    let (_, before) = x.centre(row)
+    // Dos cargas más con fallos: la lista crece por encima.
+    let items = x.log.s.deployments.items.clone()
+    items[2].health = .Broken
+    items[3].health = .Broken
+    arrives(mut x.log.s, .Deployment, items)
+    x.show()
+    let (_, after) = x.centre(row)
+    assert before == after && x.w.eph.focus == row
+    // Arriba del todo, sin nada elegido, se ve lo que se acaba de romper.
+    let y = screen(beating(), 1440.0, 500.0)
+    let more = y.log.s.deployments.items.clone()
+    more[8].health = .Broken
+    arrives(mut y.log.s, .Deployment, more)
+    assert y.log.s.latido.scroll == 0.0 && strips_text(y.log.s).starts_with("[Deployments 9,2] pagos sano-7 web")
+}
+
+test "a list that fails is told in its group, and the others go on" {
+    let s = beating()
+    apply_reply(mut s, Reply.ListFailed { list: .StatefulSets, error: KubeError.Forbidden { list: .StatefulSets }, at: AT })
+    apply_reply(mut s, Reply.ListFailed { list: .Jobs, error: .Unreachable, at: AT })
+    apply_reply(mut s, Reply.ListFailed { list: .NodeUsage, error: KubeError.Missing { list: .NodeUsage }, at: AT })
+    let text = screen(s.clone(), 1440.0, 1000.0).texts()
+    assert text.contains("StatefulSets\n3, 1 con fallos\nNo tienes permiso para ver StatefulSets. Datos de las 19:45.\n")
+    assert text.contains("CronJobs\n2, 1 con fallos\nEl clúster no contesta a esta lista. Datos de las 19:45.\n")
+    assert text.contains("Nodos\n2, 1 con fallos\nEl clúster no ofrece el uso de los nodos.\n")
+    assert text.contains("Deployments\n9, 1 con fallos\n✗\npagos")
+    // Agrupado de otra forma no hay un sitio para cada lista: se dice arriba, con su nombre.
+    s.latido.by = .State
+    arrange(mut s, false)
+    assert screen(s.clone(), 1440.0, 1000.0).texts().contains("StatefulSets: No tienes permiso para ver StatefulSets. Datos de las 19:45.")
+    // Si no va nada, ya lo dice el aviso de arriba.
+    for list in QUICK_LISTS { apply_reply(mut s, Reply.ListFailed { list, error: .Unreachable, at: AT }) }
+    let down = screen(move s, 1440.0, 1000.0).texts()
+    assert std.text.count(down, "El clúster no responde.") == 1 && !down.contains("no contesta")
+}
+
+test "a list that never came shows its group and why, without a number" {
+    let s = State.new()
+    arrives(mut s, .Deployment, sample_list())
+    apply_reply(mut s, Reply.ListFailed { list: .DaemonSets, error: KubeError.Forbidden { list: .DaemonSets }, at: AT })
+    let text = screen(move s, 1440.0, 1000.0).texts()
+    assert text.contains("DaemonSets\nNo tienes permiso para ver DaemonSets.")
+}
+
+test "nodes without metrics show how they are and no percentage" {
+    let s = beating()
+    s.usage = Listing {}
+    let bad = NodeRow { problem: "NotReady", health: .Broken, ..node_row("nodo-2", 0) }
+    apply_reply(mut s, Reply.Listed { rows: Rows.Nodes { items: [node_row("nodo-1", 0), bad] }, at: AT, only: "" })
+    let text = screen(move s, 1440.0, 1000.0).texts()
+    assert text.contains("✗\nnodo-2\nestado\nNotReady") && text.contains("✓\nnodo-1\nestado\nBien")
+    assert !text.contains("%")
+}
+
+test "usage that stops arriving ends the trace of the nodes and greys their rows" {
+    let s = beating()
+    let row = Subject { list: .Nodes, at: 1 }
+    assert !s.beat_of(row).stale && s.beat_of(row).value == "93 %" && s.beat_of(row).health == .Broken
+    // Un fallo: lo último aún vale, pero apagado.
+    apply_reply(mut s, Reply.ListFailed { list: .NodeUsage, error: KubeError.Unavailable { list: .NodeUsage }, at: AT + 30 })
+    assert s.beat_of(row).stale && s.beat_of(row).value == "93 %"
+    // Los nodos se siguen leyendo; el uso, no. A los 105 s ya no se sabe, sin esperar a otra lectura de los nodos.
+    apply_reply(mut s, Reply.Listed { rows: Rows.Nodes { items: [node_row("nodo-1", 0), node_row("nodo-2", 0)] }, at: AT + 90, only: "" })
+    s.history.apply(Entry.Read { track: 4, since: AT, at: AT + 90 })
+    assert s.beat_of(row).value == "93 %"
+    set_clock(mut s, AT + 110)
+    let late = s.beat_of(row)
+    assert late.stale && late.value == "sin datos" && late.measure == .Memory && late.health == .Healthy
+    set_clock(mut s, AT + 600)
+    s.history.apply(Entry.Read { track: 4, since: AT + 90, at: AT + 600 })
+    let cols = s.history.columns(late.key, TimeAxis { from: (AT - 600).to_f64(), step: 60.0, count: 20 }, s.now())
+    let t = trace_points(cols, .Memory, TRACE_H)
+    assert stretches_text(t.stretches) == "0.0-11.0:20.5" || stretches_text(t.stretches) == "0.0-10.0:20.5"
+    assert t.gaps.len() == 1 && t.gaps[0].to == 20.0
+    // Vuelve a llegar.
+    let usage: Vec<NodeUsage> = [NodeUsage { name: "nodo-2", cpu: .Some(90), memory: .Some(50) }]
+    apply_reply(mut s, Reply.Listed { rows: Rows.NodeUsage { items: usage }, at: AT + 600, only: "" })
+    assert !s.beat_of(row).stale && s.beat_of(row).value == "50 %"
+}
+
+test "it says since when it has been recording only while that is in sight" {
+    let s = State.new()
+    s.now_ns = std.perf.now_ns()
+    arrives(mut s, .Deployment, sample_list())
+    let r = Recorder {}
+    take_notes(mut s, r.note(deploys(sample_list()), AT - 20))
+    take_notes(mut s, r.note(deploys(sample_list()), AT - 10))
+    // Sin haber leído lo de otras veces aún no se puede decir.
+    assert !screen(s.clone(), 1440.0, 1000.0).texts().contains("Grabando")
+    apply_reply(mut s, Reply.HistoryReady { history: History {}, at: AT })
+    let x = screen(s.clone(), 1440.0, 1000.0)
+    assert x.texts().contains("Grabando desde las 19:44")
+    // El pasado que no se grabó no es un cero: es la nada.
+    x.point(0.5)
+    assert !x.texts().contains("0 de")
+    let old = State.new()
+    apply_reply(mut old, Reply.HistoryReady { history: History {}, at: AT })
+    arrives(mut old, .Deployment, sample_list())
+    old.history.apply(Entry.Read { track: 0, since: AT - 23 * HOUR, at: AT })
+    assert !screen(old.clone(), 1440.0, 1000.0).texts().contains("Grabando")
+    old.latido.range = 86_400
+    assert screen(old.clone(), 1440.0, 1000.0).texts().contains("Grabando desde el 22/12, 20:45")
+    let narrow = screen(old, 700.0, 1000.0).texts()
+    assert narrow.contains("\nDesde el ") && !narrow.contains("Grabando")
+}
+
+test "what was seen before the file is read goes after what the file says" {
+    let s = State.new()
+    s.now_ns = std.perf.now_ns()
+    let r = Recorder {}
+    take_notes(mut s, r.note(deploys([load_of("pagos", 1, 3)]), AT))
+    let before = History {}
+    before.apply(Entry.Read { track: 0, since: AT - 600, at: AT - 5 })
+    before.apply(Entry.Marked { key: PAGOS, mark: Mark { at: AT - 600, seen: Seen.Replicas { ready: 3, desired: 3, health: .Healthy } } })
+    apply_reply(mut s, Reply.HistoryReady { history: before, at: AT })
+    assert seen_between(s.history, AT - 600, AT + 10, 61) == "3/3x60 1/3"
+    assert s.early.len() == 0
+}
+
+test "when the history cannot be saved it says so, quietly" {
+    let s = beating()
+    let why = "El historial no se puede guardar en el disco: se perderá al cerrar Venule."
+    assert !screen(s.clone(), 1440.0, 1000.0).texts().contains(why)
+    apply_reply(mut s, Reply.Keeping { saved: false })
+    let x = screen(s.clone(), 1440.0, 1000.0)
+    assert x.texts().contains(why) && x.texts().contains("pagos")
+    apply_reply(mut s, Reply.Keeping { saved: true })
+    assert !screen(move s, 1440.0, 1000.0).texts().contains(why)
+}
+
+test "a trace is made again only when its data, its period or its size change" {
+    let s = beating()
+    let x = Subject { list: .Deployments, at: 0 }
+    let axis = time_axis(s.latido.range, 600.0, s.now())
+    let first = s.trace_stamp(s.beat_of(x), 600.0, TRACE_H, axis)
+    // Otra lectura igual.
+    s.history.apply(Entry.Read { track: 0, since: AT, at: AT + 5 })
+    assert s.trace_stamp(s.beat_of(x), 600.0, TRACE_H, axis) == first
+    // Lo que le pase a otra tampoco lo cambia.
+    s.history.apply(Entry.Marked { key: "D tienda web", mark: Mark { at: AT + 5, seen: .Gone } })
+    assert s.trace_stamp(s.beat_of(x), 600.0, TRACE_H, axis) == first
+    // Dos apuntes en el mismo segundo: el segundo cambia el primero, y ni la cuenta ni la hora lo dicen.
+    let was = s.history.clone()
+    s.history.apply(Entry.Marked { key: PAGOS, mark: Mark { at: AT - HOUR, seen: Seen.Replicas { ready: 0, desired: 3, health: .Broken } } })
+    assert s.trace_stamp(s.beat_of(x), 600.0, TRACE_H, axis) != first
+    s.history = was
+    let all: Vec<u64> = [first]
+    all.push(s.trace_stamp(s.beat_of(x), 601.0, TRACE_H, time_axis(s.latido.range, 601.0, s.now())))
+    all.push(s.trace_stamp(s.beat_of(x), 600.0, TRACE_H, time_axis(s.latido.range, 600.0, s.now() + 36)))
+    s.latido.range = 3600
+    all.push(s.trace_stamp(s.beat_of(x), 600.0, TRACE_H, axis))
+    s.latido.range = 21_600
+    s.history.apply(Entry.Marked { key: PAGOS, mark: Mark { at: AT + 5, seen: Seen.Replicas { ready: 2, desired: 3, health: .Broken } } })
+    all.push(s.trace_stamp(s.beat_of(x), 600.0, TRACE_H, axis))
+    all.sort()
+    all.dedup()
+    assert all.len() == 5
+}
+
+test "with many replicas each mark stands for several, and none hides what is missing" {
+    assert replica_marks(3, 4) == (3, 1) && replica_marks(12, 12) == (12, 0) && replica_marks(6, 3) == (3, 0) && replica_marks(0, 0) == (0, 0)
+    assert replica_marks(99, 100) == (11, 1) && replica_marks(1, 100) == (1, 11)
+    assert replica_marks(100, 100) == (12, 0) && replica_marks(0, 100) == (0, 12)
+}
+
+test "how it was left is remembered, without any name of the cluster" {
+    let x = screen(beating(), 1440.0, 1000.0)
+    x.input(.Activate { id: body_id().child("head").child("ranges").child("range-3") })
+    x.input(.Activate { id: row_id("grupo lista-Nodes") })
+    x.input(.Activate { id: row_id("resto lista-Deployments") })
+    x.input(.Activate { id: body_id().child("head").child("filters").child("only-3") })
+    let l = x.log.s.latido.clone()
+    l.folded.push("ns-tienda")
+    assert !l.look().contains("tienda")
+    let back = Latido.from_look(l.look())
+    assert back.range == 86_400 && back.by == .Kind && back.only == .Some(.Healthy)
+    assert back.folded.len() == 1 && back.folded[0] == "lista-Nodes" && back.whole.len() == 1
+    l.by = .State
+    assert Latido.from_look(l.look()).by == .State
+    // Un archivo vacío o estropeado es como no tenerlo.
+    for text in ["", "rango 17\nagrupar x\nsolo 9\n\nzzz", "rango"] {
+        let plain = Latido.from_look(text)
+        assert plain.range == 21_600 && plain.by == .Kind && plain.only is .None
+    }
+}
+
+test "a choice goes to who writes it" {
+    let r = rig()
+    let _ = on(mut r.s, Msg.Latido(.Range(3600)), r.replies, r.jobs, r.wanted, r.scribe, ui.Cmds.new<Msg>())
+    let left = take_ink(r.scribe)
+    assert left.len() == 1 && left[0] is .Look(text) && text.contains("rango 3600")
+    let _ = on(mut r.s, Msg.Latido(.Cursor(.Some(0.5))), r.replies, r.jobs, r.wanted, r.scribe, ui.Cmds.new<Msg>())
+    assert take_ink(r.scribe).len() == 0
+    r.done()
+}
+
+test "five hundred workloads build only what is seen, and no stroke is lost" {
+    let s = beating()
+    let items: Vec<Workload> = [sample_deploy("tienda", "servicio-${1000 + i}", .Broken) for i in 0..500u64]
+    arrives(mut s, .Deployment, items.clone())
+    // Cada una cambia cada dos minutos durante un día.
+    for w in items {
+        for i in 0..720i64 {
+            let seen = Seen.Replicas { ready: (i % 2).to_u32(), desired: 1, health: .Broken }
+            s.history.apply(Entry.Marked { key: track_key(0, "tienda", w.name), mark: Mark { at: AT - 86_400 + i * 120, seen } })
+        }
+    }
+    for range in RANGES {
+        s.latido.range = range
+        for w in [640.0f32, 1280.0, 2560.0] {
+            let x = screen(s.clone(), w, 1000.0)
+            assert x.w.slab.v.decl.len() < 1200
+            for c in x.w.slab.v.decl.canvases { assert c.dropped == 0 }
+        }
+    }
+}
+
+test "the title does not jump when the numbers arrive" {
+    for w in [640.0f32, 760.0, 1000.0, 1100.0, 1280.0, 1440.0] {
+        for lang in [Lang.Es, Lang.En] {
+            let s = beating()
+            s.lang = lang
+            let x = screen(s.clone(), w, 800.0)
+            let .Some(before) = x.w.rect_of(body_id().child("axis")) else { assert false; return }
+            x.log.s.latido.total = 512
+            x.log.s.latido.counts = [137, 134, 241]
+            x.show()
+            let .Some(after) = x.w.rect_of(body_id().child("axis")) else { assert false; return }
+            assert before.y == after.y
+        }
+    }
+}
+
+test "crosses and curves are spread over the canvases they need" {
+    let s = beating()
+    for i in 0..1000i64 {
+        s.history.apply(Entry.Ran { key: "J tienda facturas", run: Run { start: AT - 86_400 + i * 80, end: AT - 86_400 + i * 80 + 20, ok: false } })
+        s.history.apply(Entry.Marked { key: "N - nodo-2", mark: Mark { at: AT - 86_400 + i * 80, seen: Seen.Node { memory: .Some((i % 90).to_u8()), cpu: .None, health: .Healthy } } })
+    }
+    s.latido.range = 86_400
+    let x = screen(move s, 3000.0, 1000.0)
+    let strokes: u32 = 0
+    for c in x.w.slab.v.decl.canvases {
+        assert c.dropped == 0
+        strokes += c.to - c.from
+    }
+    assert strokes > 256
+}

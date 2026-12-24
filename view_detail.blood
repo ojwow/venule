@@ -1,0 +1,214 @@
+/// El detalle de una carga: cómo está, sus pestañas y los avisos. Lo que lleva cada pestaña está en su archivo.
+namespace venule
+
+/// Desde el ancho de la pantalla, sin el menú, a partir del cual el panel va al lado del mapa y todo cabe en una línea.
+const DETAIL_WIDE_W: f32 = 848.0
+const BACK_H: f32 = 30.0
+/// En una pantalla estrecha, el namespace y la imagen van debajo del nombre.
+const ABOUT_H: f32 = 24.0
+/// Las pestañas, con su raya, y lo que las separa del título y de lo que llevan.
+const TABS_H: f32 = 41.0
+const TABS_GAP: f32 = 22.0
+const TABS_TOP: f32 = 14.0
+const TABS_BOTTOM: f32 = 16.0
+/// Letras que se enseñan del mensaje de un evento, y de por qué no se pueden crear los pods.
+const MAX_MESSAGE: u32 = 500
+const MAX_FAILURE: u32 = 300
+
+fn is_wide(area: Area) -> bool { area.w > DETAIL_WIDE_W }
+
+fn head_height(area: Area) -> f32 { TITLE_TOP + BACK_H + TITLE_H + if is_wide(area) { 0.0 } else { ABOUT_H } }
+
+fn draw_detail(s: State, mut v: ui.View<Msg>, area: Area) {
+    let t = s.theme
+    v.key(.Escape, ui.Mods {}, .Back)
+    let .Some(d) = s.detail.selected else {
+        v.col("top", ui.Box { h: .Fixed(TITLE_TOP + BACK_H), pad: ui.Insets { left: area.pad, top: TITLE_TOP, right: area.pad, bottom: 0.0 } }) { mut v =>
+            draw_back(s, mut v, t)
+        }
+        draw_empty(mut v, t, area, tr(s.lang, .Deleted))
+        return
+    }
+    let .Detail { tab, .. } = s.route else { return }
+    draw_detail_head(s, d, mut v, t, area)
+    draw_tabs(s, mut v, t, area, tab)
+    let h = area.h - head_height(area) - TABS_TOP - TABS_H - TABS_BOTTOM
+    let notes = detail_notes(s, d)
+    let texts = [note_text(mut v, t, n, area.w, area.pad) for n in notes]
+    for i in 0..notes.len() {
+        draw_note(mut v, t, "note-$i", texts[i], notes[i].ink, area.pad)
+        h -= texts[i].height()
+    }
+    if notes.len() > 0 {
+        v.spacer("notes-gap", .Fill, .Fixed(TABS_BOTTOM))
+        h -= TABS_BOTTOM
+    }
+    draw_tab(s, d, mut v, Area { h: std.f32.max(h, 0.0), ..area }, tab)
+}
+
+/// Lo que lleva cada pestaña.
+fn draw_tab(s: State, d: Workload, mut v: ui.View<Msg>, area: Area, tab: Tab) {
+    match tab {
+        .Map => draw_map(s, d, mut v, area),
+        .Latido => draw_beats(s, d, mut v, area),
+        .Logs => draw_logs(s, mut v, area, LogSubject.Workload { kind: d.kind, r#namespace: d.r#namespace.clone(), name: d.name.clone() }),
+        .Versions => draw_versions(s, mut v, area),
+    }
+}
+
+// El título.
+
+fn top_id() -> ui.Id { body_id().child("top") }
+
+fn back_id() -> ui.Id { top_id().child("back") }
+
+fn draw_back(s: State, mut v: ui.View<Msg>, t: Theme) {
+    let font = t.font(TEXT_PT)
+    let text = tr(s.lang, .Back)
+    link(mut v, "back", text, font, std.f32.ceil(v.measure_text(text, font)), t.muted, ui.Style { radius: 3.0, focus_for: back_id() }, .Leave)
+    v.on_input { move e => key_input(e, back_id(), .None) }
+}
+
+/// Cómo está la carga y cuántos pods listos tiene. Si alguno está roto lo dice con su motivo, aunque la lista, que no ve
+/// los pods, aún la dé por «Desplegando».
+fn standing_line(s: State, d: Workload) -> (Health, str) {
+    let line = fill(tr(s.lang, .ReadyOf), ["${d.ready}", "${d.desired}"])
+    let .Some(g) = s.detail.graph else { return (d.health, line) }
+    let words = broken_words(d, g)
+    // Los que vuelven a arrancar no están rotos, pero se dice por qué se cerraron.
+    let crashes = if words.len() == 0 { crash_words(d, g) } else { Vec.new() }
+    if words.len() + crashes.len() == 0 { return (d.health, line) }
+    if words.len() > 0 { return (.Broken, "$line, ${two_words(s.lang, words)}") }
+    (d.health, "$line, ${fill(tr(s.lang, .LastExitWas), [two_words(s.lang, crashes)])}")
+}
+
+/// Los dos primeros motivos y cuántos más hay.
+fn two_words(lang: Lang, words: Vec<str>) -> str {
+    let shown = std.text.join([clean(words[i]) for i in 0..std.num.min(words.len(), 2)], ", ")
+    if words.len() > 2 { fill(tr(lang, .AndMore), [shown, "${words.len() - 2}"]) } else { shown }
+}
+
+/// De dónde se viene, qué carga es y cómo está.
+fn draw_detail_head(s: State, d: Workload, mut v: ui.View<Msg>, t: Theme, area: Area) {
+    let font = t.font(TEXT_PT)
+    let wide = is_wide(area)
+    let place = ui.Insets { left: area.pad, top: TITLE_TOP, right: area.pad, bottom: 0.0 }
+    let about = "${clean(d.r#namespace)}, ${clean(d.image)}, ${fill(tr(s.lang, .ChangedAgo), [ago(s.lang, d.changed_at, s.now())])}"
+    v.col("top", ui.Box { h: .Fixed(head_height(area)), pad: place }) { mut v =>
+        draw_back(s, mut v, t)
+        v.spacer("gap", .Fill, .Fixed(BACK_H - 20.0))
+        v.row("name", ui.Box { h: .Fixed(TITLE_H), align: .Center }) { mut v =>
+            let (health, line) = standing_line(s, d)
+            // El icono de la carga, el del estado y los huecos.
+            let room = area.w - 2.0 * area.pad - (36.0 + 14.0 + 16.0 + 7.0)
+            let title = fit(mut v, clean(d.name), t.strong(TITLE_PT), room * 0.55)
+            let title_w = text_width(mut v, title, t.strong(TITLE_PT))
+            draw_name_box(mut v, t, page_id(s.route), s.route.section().icon, title, .Fixed(title_w))
+            v.on_input { move e => tab_input(e, s.route, page_id(s.route), .None) }
+            v.spacer("b", .Fixed(14.0), .Fixed(0.0))
+            // De una carga borrada, lo último que se supo ya no es cómo está.
+            if s.detail.gone { v.spacer("status", .Fixed(16.0), .Fixed(0.0)) } else { draw_status(mut v, t, "status", health) }
+            v.spacer("c", .Fixed(7.0), .Fixed(0.0))
+            let line_w = std.f32.min(text_width(mut v, line, font), if wide { (room - title_w) * 0.62 } else { room - title_w })
+            cell(mut v, "ready", line, line_w, font, if s.detail.gone { t.muted } else if health == .Healthy { t.ink } else { t.status(health) }, .Left)
+            if wide {
+                v.spacer("d", .Fixed(16.0), .Fixed(0.0))
+                cell(mut v, "about", about, room - title_w - line_w - 16.0, font, t.muted, .Left)
+            }
+        }
+        if !wide {
+            v.row("more", ui.Box { h: .Fixed(ABOUT_H), align: .Center }) { mut v => cell(mut v, "about", about, area.w - 2.0 * area.pad, font, t.muted, .Left) }
+        }
+    }
+}
+
+// Las pestañas.
+
+fn tab_id(tab: Tab) -> ui.Id { body_id().child("tabs").child("row").child(tab_key(tab)) }
+
+fn tab_key(tab: Tab) -> str { "tab-${tab_text(.En, tab)}" }
+
+/// La pestaña de al lado de la abierta. La última y la primera se tocan.
+fn beside(route: Route, after: bool) -> Tab {
+    let .Detail { tab, .. } = route else { return .Map }
+    let i = index_in(TABS, tab) ?? 0
+    TABS[(i + if after { 1 } else { TABS.len - 1 }) % TABS.len]
+}
+
+/// Las flechas cambian de pestaña con el teclado en una de ellas o en el nombre de la carga, que es donde está al llegar.
+fn tab_input(e: ui.InputEvent, route: Route, here: ui.Id, move enter: Option<Msg>) -> ui.Reply<Msg> {
+    if e.kind is .Key { key: .Left, .. } && e.mods == (ui.Mods {}) { return .Send(Msg.Detail(.Show(beside(route, false), .Keys))) }
+    if e.kind is .Key { key: .Right, .. } && e.mods == (ui.Mods {}) { return .Send(Msg.Detail(.Show(beside(route, true), .Keys))) }
+    key_input(e, here, move enter)
+}
+
+fn draw_tabs(s: State, mut v: ui.View<Msg>, t: Theme, area: Area, open: Tab) {
+    let place = ui.Insets { left: area.pad, top: TABS_TOP, right: area.pad, bottom: TABS_BOTTOM }
+    v.col("tabs", ui.Box { h: .Fixed(TABS_TOP + TABS_H + TABS_BOTTOM), pad: place }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(TABS_H - 1.0), gap: TABS_GAP }) { mut v =>
+            for tab in TABS {
+                let on = tab == open
+                let font = if on { t.strong(TEXT_PT) } else { t.font(TEXT_PT) }
+                let text = tab_text(s.lang, tab)
+                let w = text_width(mut v, text, font)
+                v.col(tab_key(tab), ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { radius: 3.0, focus_for: tab_id(tab) }) }) { mut v =>
+                    v.on_click(Msg.Detail(.Show(tab, .Mouse)))
+                    v.describe(if on { ui.SELECTED } else { 0 }, "")
+                    v.row("text", ui.Box { h: .Fixed(TABS_H - 3.0), align: .Center }) { mut v =>
+                        let ink = ui.Style { font, color: .Some(if on { t.ink } else { t.muted }), hover_color: .Some(t.ink), inherit_hover: true }
+                        v.text_box("label", text, .Fixed(w), .Hug, v.style(ink))
+                    }
+                    if on { v.rect("mark", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(t.blood) }) }) }
+                }
+                v.on_input { move e => tab_input(e, s.route, tab_id(tab), .Some(Msg.Detail(.Show(tab, .Keys)))) }
+            }
+            v.space()
+            draw_events_link(s, mut v, t)
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+    }
+}
+
+fn events_link_id() -> ui.Id { body_id().child("tabs").child("row").child("events") }
+
+/// Lleva a Eventos, con solo los de esta carga.
+fn draw_events_link(s: State, mut v: ui.View<Msg>, t: Theme) {
+    let font = t.font(TEXT_PT)
+    let text = tr(s.lang, .OfThisWorkload)
+    let look = ui.Style { radius: 3.0, focus_for: events_link_id(), pad: ui.Insets.xy(4.0, 8.0) }
+    link(mut v, "events", text, font, text_width(mut v, text, font), t.muted, look, Msg.Events(.OfWorkload(.Mouse)))
+    v.on_input { move e => key_input(e, events_link_id(), .Some(Msg.Events(.OfWorkload(.Keys)))) }
+}
+
+// Los avisos.
+
+/// Lo que falta en el mapa y, si se enseña lo de antes, de cuándo es.
+fn warning_note(s: State, w: Warning) -> Note {
+    let what = warning_text(s.lang, w)
+    let .Unread { error, at, .. } = w else { return Note { what, ink: s.theme.mid, age: "" } }
+    let age = if at == 0 { "" } else { fill(tr(s.lang, .Stale), [data_age(s.lang, at, s.now(), s.utc_offset)]) }
+    Note { what, ink: if error is .Forbidden { .. } { s.theme.mid } else { s.theme.bad }, age }
+}
+
+/// Lo que hay que saber de lo que se ve, sea cual sea la pestaña.
+fn detail_notes(s: State, d: Workload) -> Vec<Note> {
+    let t = s.theme
+    let notes: Vec<Note> = Vec.new()
+    if s.detail.gone { notes.push(Note { what: tr(s.lang, .Deleted), ink: t.mid, age: "" }) }
+    // De una carga borrada ya no se pide el mapa: que el último intento fallara da igual. Y si no hay
+    // conexión, ya lo dice el aviso de la ventana.
+    if s.detail.graph_error is .Some(e) && !s.detail.gone && s.outage() is .None {
+        // Si nunca hubo mapa, en pantalla no hay nada viejo.
+        let old = s.detail.graph.is_some()
+        let age = if old { fill(tr(s.lang, .Stale), [data_age(s.lang, s.detail.graph_at, s.now(), s.utc_offset)]) } else { "" }
+        notes.push(Note { what: message(s.lang, e), ink: t.bad, age })
+    }
+    if d.failure != "" && !s.detail.gone {
+        let what = fill(tr(s.lang, .CannotCreatePods), [shorten(clean(d.failure), MAX_FAILURE)])
+        notes.push(Note { what, ink: t.bad, age: "" })
+    }
+    if s.detail.graph is .Some(g) {
+        for w in g.warnings { notes.push(warning_note(s, w)) }
+    }
+    notes
+}

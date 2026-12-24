@@ -1,0 +1,108 @@
+/// Tests del modelo: reglas de salud, orden de la lista y antigüedad.
+namespace venule
+
+fn base_rollout() -> Rollout {
+    Rollout {
+        ready: 3,
+        desired: 3,
+        updated: 3,
+        observed_current: true,
+        deadline_exceeded: false,
+        replica_failure: false,
+        rollout_done: true,
+        paused: false,
+        changed_at: 1000,
+    }
+}
+
+test "health rules" {
+    let base = base_rollout()
+    assert health(base, 1010) == .Healthy
+    assert health(Rollout { ready: 0, desired: 0, updated: 0, ..base }, 1010) == .Healthy
+    assert health(Rollout { ready: 1, ..base }, 1010) == .Broken
+    assert health(Rollout { ready: 2, rollout_done: false, ..base }, 1060) == .Rolling
+    assert health(Rollout { ready: 2, rollout_done: false, ..base }, 1121) == .Broken
+    assert health(Rollout { deadline_exceeded: true, ..base }, 1010) == .Broken
+}
+
+test "health rule edges" {
+    let base = base_rollout()
+    assert health(Rollout { replica_failure: true, ..base }, 1010) == .Broken
+    assert health(Rollout { observed_current: false, ..base }, 1010) == .Rolling
+    assert health(Rollout { updated: 2, ..base }, 1010) == .Rolling
+    assert health(Rollout { ready: 2, rollout_done: false, ..base }, 1120) == .Rolling
+}
+
+test "a spec not yet observed is rolling" {
+    let base = base_rollout()
+    let day_later: i64 = 1000 + 86400
+    assert health(Rollout { observed_current: false, ..base }, day_later) == .Rolling
+    assert health(Rollout { observed_current: false, ready: 1, ..base }, day_later) == .Rolling
+    assert health(Rollout { observed_current: false, replica_failure: true, ..base }, day_later) == .Broken
+    assert health(Rollout { observed_current: false, deadline_exceeded: true, ..base }, day_later) == .Broken
+    assert health(base, day_later) == .Healthy
+}
+
+test "a paused deploy with everything ready is healthy" {
+    let paused = Rollout { paused: true, updated: 0, rollout_done: false, ..base_rollout() }
+    let day_later: i64 = 1000 + 86400
+    assert health(paused, day_later) == .Healthy
+    assert health(Rollout { paused: false, ..paused }, day_later) == .Broken
+    assert health(Rollout { ready: 2, ..paused }, day_later) == .Broken
+    assert health(Rollout { replica_failure: true, ..paused }, day_later) == .Broken
+    assert health(Rollout { deadline_exceeded: true, ..paused }, day_later) == .Broken
+}
+
+test "ago in words" {
+    assert ago(.Es, 1000, 1030) == "ahora"
+    assert ago(.Es, 1000, 1240) == "hace 4 min"
+    assert ago(.Es, 1000, 1000 + 7200) == "hace 2 h"
+    assert ago(.Es, 1000, 1000 + 259200) == "hace 3 días"
+    assert ago(.Es, 1000, 1000 + 86400) == "hace 1 día"
+}
+
+test "ago rounds down and treats the future as now" {
+    assert ago(.Es, 1000, 1000 + 59) == "ahora"
+    assert ago(.Es, 1000, 1000 + 60) == "hace 1 min"
+    assert ago(.Es, 1000, 1000 + 3599) == "hace 59 min"
+    assert ago(.Es, 1000, 1000 + 3600) == "hace 1 h"
+    assert ago(.Es, 1000, 1000 + 86399) == "hace 23 h"
+    assert ago(.Es, 1000, 1000 + 172799) == "hace 1 día"
+    assert ago(.Es, 2000, 1000) == "ahora"
+}
+
+fn sample_deploy(ns: str, name: str, health: Health) -> Workload {
+    Workload {
+        kind: .Deployment,
+        r#namespace: ns.clone(),
+        name: name.clone(),
+        image: "app:1",
+        ready: 1,
+        desired: 1,
+        updated: 1,
+        changed_at: 1000,
+        health,
+        selector: "app=x",
+        pod_labels: Vec.new(),
+    }
+}
+
+test "broken first" {
+    let ds: Vec<Workload> = Vec.new()
+    ds.push(sample_deploy("a", "sano", .Healthy))
+    ds.push(sample_deploy("a", "subiendo", .Rolling))
+    ds.push(sample_deploy("b", "api", .Broken))
+    ds.push(sample_deploy("a", "web", .Broken))
+    ds.push(sample_deploy("a", "api", .Broken))
+    sort_workloads(mut ds)
+    let order: Vec<str> = Vec.new()
+    for d in ds {
+        order.push("${d.r#namespace}/${d.name}")
+    }
+    assert order.len() == 5
+    assert order[0] == "a/api"
+    assert order[1] == "a/web"
+    assert order[2] == "b/api"
+    assert order[3] == "a/subiendo"
+    assert order[4] == "a/sano"
+}

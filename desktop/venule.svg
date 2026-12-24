@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>Venule: un corazón con un timón dentro</title>
+  <rect width="128" height="128" rx="28" fill="#17171a"/>
+  <path fill="#e5484d" d="M64 110C46 95 16 73 16 46c0-15 11-26 25-26 10 0 18 5 23 14 5-9 13-14 23-14 14 0 25 11 25 26 0 27-30 49-48 64z"/>
+  <g fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round">
+    <circle cx="64" cy="59" r="15"/>
+    <path d="M64 34v50M39 59h50M46.3 41.3l35.4 35.4M81.7 41.3L46.3 76.7"/>
+  </g>
+  <circle cx="64" cy="59" r="5.5" fill="#e5484d" stroke="#fff" stroke-width="4"/>
+</svg>

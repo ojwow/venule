@@ -1,0 +1,469 @@
+/// Tests de lo que rodea a las pantallas: menú, cabecera, avisos, buscador y ventana estrecha.
+namespace venule
+
+fn found_id(i: u64) -> ui.Id { finder_id().child("results").child("found-$i") }
+
+fn sample(kind: Kind, ns: str, name: str, health: Health) -> Workload {
+    Workload { kind, ..sample_deploy(ns, name, health) }
+}
+
+fn arrives(mut s: State, kind: Kind, move items: Vec<Workload>) {
+    apply_reply(mut s, Reply.Listed { rows: Rows.Workloads { kind, items }, at: AT, only: "" })
+}
+
+/// Un clúster con cargas de los tres tipos, abierto en Latido.
+fn cluster() -> State {
+    let s = State.new()
+    s.cluster = "venule-demo"
+    arrives(mut s, .Deployment, sample_list())
+    arrives(mut s, .StatefulSet, [sample(.StatefulSet, "datos", "redis", .Broken), sample(.StatefulSet, "datos", "postgres", .Healthy)])
+    arrives(mut s, .DaemonSet, [sample(.DaemonSet, "interno", "registro", .Rolling)])
+    apply_reply(mut s, Reply.Listed { rows: Rows.Jobs { items: Vec.new() }, at: AT, only: "" })
+    apply_reply(mut s, Reply.Listed { rows: Rows.CronJobs { items: Vec.new() }, at: AT, only: "" })
+    apply_reply(mut s, Reply.Listed { rows: Rows.Nodes { items: Vec.new() }, at: AT, only: "" })
+    s
+}
+
+/// Abre `route` como lo haría un clic.
+fn on_route(move s: State, route: Route) -> State {
+    let jobs = std.sync.Channel.new<Job>(4)
+    go(mut s, route.clone(), jobs)
+    s.detail.graph_pending = false
+    std.sync.Channel.release(move jobs)
+    s
+}
+
+fn Screen.has(x: Screen, id: ui.Id) -> bool { x.w.rect_of(id) is .Some(_) }
+
+/// Lo que hay escrito dentro de una entrada del menú: el contador, si lo hay.
+fn Screen.count_of(x: Screen, title: Text) -> bool { x.has(nav_id(false, title).child("count")) }
+
+test "venule opens on latido and a click changes the section" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    assert x.log.s.route == .Latido
+    assert x.texts().contains("redis\ndatos")
+    x.input(.Activate { id: nav_id(false, .Deployments) })
+    assert x.log.s.route == Route.Workloads { kind: .Deployment }
+    assert x.texts().contains("pagos-api\ntienda")
+    x.input(.Activate { id: nav_id(false, .Hpas) })
+    assert x.log.s.wanted.len() == 1 && x.log.s.wanted[0] == .Hpas
+    x.input(.Activate { id: nav_id(false, .Latido) })
+    assert x.log.s.wanted.len() == 0
+}
+
+test "the menu is walked with the keyboard alone" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    x.input(.Focus { id: nav_id(false, .Latido) })
+    // El título del grupo va en medio.
+    x.input(.Key { key: .Tab })
+    x.input(.Key { key: .Tab })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == Route.Workloads { kind: .Deployment }
+}
+
+test "a group folds and unfolds" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    assert x.has(nav_id(false, .Pods))
+    x.input(.Activate { id: nav_id(false, .Workloads) })
+    assert !x.has(nav_id(false, .Pods)) && x.has(nav_id(false, .Latido))
+    x.input(.Activate { id: nav_id(false, .Workloads) })
+    assert x.has(nav_id(false, .Pods))
+}
+
+test "each section says how many are failing, in the chosen namespace, and never zero" {
+    let s = cluster()
+    let x = screen(s.clone(), 1440.0, 900.0)
+    assert x.texts().contains("Deployments\n1\nStatefulSets\n1\nDaemonSets\nPods")
+    assert !x.count_of(.DaemonSets) && !x.count_of(.Pods) && !x.count_of(.Latido)
+    s.namespace_filter = "datos"
+    let y = screen(move s, 1440.0, 900.0)
+    assert !y.count_of(.Deployments) && y.count_of(.StatefulSets)
+}
+
+test "the namespace picker has those of every kind and works on any screen" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    x.input(.Activate { id: picker_id() })
+    assert x.texts().contains("todos\nblog\ndatos\ninterno\ntienda")
+    x.input(.Activate { id: option_id("datos") })
+    assert x.log.s.namespace_filter == "datos" && !x.log.s.picker_open
+}
+
+// El buscador.
+
+/// Ctrl+K.
+fn Screen.open_finder(mut x: Screen) { x.input(.Key { key: .Char { ch: 'k' }, mods: ctrl() }) }
+
+test "ctrl k finds any workload and opens it, by keyboard alone" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    x.open_finder()
+    assert x.log.s.finder_open && x.w.eph.focus == finder_field_id()
+    x.input(.Commit { text: "redis" })
+    assert x.texts().contains("redis\nStatefulSet en datos")
+    x.input(.Key { key: .Enter })
+    assert !x.log.s.finder_open
+    assert x.log.s.route == Route.Detail { kind: .StatefulSet, r#namespace: "datos", name: "redis", tab: .Map }
+    assert x.texts().contains("Volver\nredis")
+}
+
+test "ctrl k finds sections, and the arrows go round the results" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    x.open_finder()
+    x.input(.Commit { text: "jobs" })
+    assert found(x.log.s).len() == 2
+    x.input(.Key { key: .Down })
+    assert x.log.s.finder_at == 1
+    x.input(.Key { key: .Down })
+    assert x.log.s.finder_at == 0
+    x.input(.Key { key: .Up })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == .CronJobs
+}
+
+test "the finder says when there is nothing and closes with escape" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    x.open_finder()
+    x.input(.Commit { text: "zzz" })
+    assert x.texts().contains("Nada con ese nombre.")
+    x.input(.Key { key: .Enter })
+    assert x.log.s.finder_open && x.log.s.route == .Latido
+    x.input(.Key { key: .Escape })
+    assert !x.log.s.finder_open
+    // Al abrirlo otra vez está vacío.
+    x.input(.Activate { id: find_id() })
+    assert x.log.s.finder_open && x.log.s.finder_text == ""
+}
+
+test "the marked result is always in view" {
+    let s = with_deploys(many(300))
+    let x = screen(move s, 1440.0, 900.0)
+    x.open_finder()
+    assert found(x.log.s).len() == MAX_FOUND
+    for i in 0..MAX_FOUND {
+        assert x.log.s.finder_at == i
+        let .Some(r) = x.w.rect_of(found_id(i)) else { assert false; return }
+        let .Some(list) = x.w.rect_of(finder_id().child("results")) else { assert false; return }
+        assert r.y >= list.y && r.y + r.h <= list.y + list.h
+        x.input(.Key { key: .Down })
+    }
+}
+
+/// Mayúsculas y tabulador.
+fn back_tab() -> ui.Input { .Key { key: .Tab, mods: ui.Mods { shift: true } } }
+
+test "tab moves the marked result, and enter opens that one" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    x.open_finder()
+    for _ in 0..3u64 { x.input(.Key { key: .Tab }) }
+    x.input(back_tab())
+    // El teclado no sale del campo: lo señalado es lo que se abre.
+    assert x.log.s.finder_at == 2 && x.w.eph.focus == finder_field_id()
+    let wanted = found(x.log.s)[2].route.clone()
+    x.input(.Key { key: .Enter })
+    assert !x.log.s.finder_open && x.log.s.route == wanted
+    // Sin resultados tampoco se escapa.
+    x.open_finder()
+    x.input(.Commit { text: "zzz" })
+    x.input(.Key { key: .Tab })
+    assert x.w.eph.focus == finder_field_id()
+}
+
+test "closing the finder gives the keyboard back to where it was" {
+    let x = screen(on_route(cluster(), Route.Workloads { kind: .Deployment }), 1440.0, 900.0)
+    let places: Vec<ui.Id> = [
+        row_id("tienda/catalogo"), nav_id(false, .Pods), nav_id(false, .Workloads), picker_id(), find_id(),
+        theme_id(false), body_id().child("head").child("filter"), page_id(x.log.s.route),
+    ]
+    for place in places {
+        x.input(.Focus { id: place })
+        assert x.w.eph.focus == place
+        x.open_finder()
+        assert x.w.eph.focus == finder_field_id()
+        x.input(.Key { key: .Escape })
+        assert !x.log.s.finder_open && x.w.eph.focus == place
+    }
+}
+
+test "after navigating by keyboard, the keyboard is on the screen" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    for title in [Text.Deployments, Text.Pods] {
+        x.input(.Focus { id: nav_id(false, title) })
+        x.input(.Key { key: .Enter })
+        assert x.log.s.route.section().title == title
+        assert x.w.eph.focus == page_id(x.log.s.route)
+    }
+    x.open_finder()
+    x.input(.Commit { text: "redis" })
+    x.input(.Key { key: .Enter })
+    assert x.w.eph.focus == page_id(x.log.s.route) && x.has(page_id(x.log.s.route))
+    // Y al volver, en la pantalla desde la que se buscó.
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Pods && x.w.eph.focus == page_id(x.log.s.route)
+}
+
+test "a click does not move the keyboard to the screen" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    let .Some(r) = x.w.rect_of(nav_id(false, .Deployments)) else { assert false; return }
+    x.input(.Down { x: r.x + 60.0, y: r.y + 10.0 })
+    x.input(.Up { x: r.x + 60.0, y: r.y + 10.0 })
+    assert x.log.s.route == Route.Workloads { kind: .Deployment }
+    assert x.w.eph.focus != page_id(x.log.s.route)
+}
+
+// Los avisos.
+
+test "a lost connection or session is said on every screen, with the age of the data" {
+    let causes: Vec<KubeError> = [.ProxyGone, .Unreachable, .Login]
+    for route in every_route() {
+        for cause in causes {
+            let s = on_route(cluster(), route)
+            for list in QUICK_LISTS { apply_reply(mut s, Reply.ListFailed { list, error: cause.clone(), at: AT + 5 }) }
+            let text = screen(move s, 1440.0, 900.0).texts()
+            assert std.text.count(text, message(.Es, cause)) == 1
+            assert text.contains("${message(.Es, cause)}\nDatos de las 19:45, sin actualizar")
+        }
+    }
+}
+
+test "venule without kubectl says so on every screen" {
+    for route in every_route() {
+        let text = screen(on_route(State.failed(.NoKubectl), route), 1440.0, 900.0).texts()
+        assert std.text.count(text, message(.Es, .NoKubectl)) == 1
+        assert !text.contains("sin actualizar")
+    }
+}
+
+test "one list that fails does not say that the cluster is down" {
+    let s = cluster()
+    apply_reply(mut s, Reply.ListFailed { list: .Jobs, error: .Unreachable, at: AT + 5 })
+    apply_reply(mut s, Reply.ListFailed { list: .StatefulSets, error: .Unreachable, at: AT + 5 })
+    let deploys = Route.Workloads { kind: .Deployment }
+    assert !screen(on_route(s.clone(), deploys), 1440.0, 900.0).texts().contains("El clúster no responde.")
+    assert screen(on_route(move s, .Jobs), 1440.0, 900.0).texts().contains("El clúster no responde.")
+}
+
+test "on latido one list that fails is not the whole cluster either" {
+    for list in LATIDO_LISTS {
+        let s = cluster()
+        apply_reply(mut s, Reply.ListFailed { list, error: .Unreachable, at: AT + 5 })
+        assert s.outage() is .None
+        let text = screen(move s, 1440.0, 900.0).texts()
+        assert !text.contains("El clúster no responde.") && !text.contains("sin actualizar")
+    }
+}
+
+test "with one list forbidden and the others down, the cluster is down" {
+    let s = cluster()
+    apply_reply(mut s, Reply.ListFailed { list: .Deployments, error: .Forbidden { list: .Deployments }, at: AT })
+    assert s.outage() is .None
+    apply_reply(mut s, Reply.ListFailed { list: .StatefulSets, error: .Unreachable, at: AT })
+    apply_reply(mut s, Reply.ListFailed { list: .DaemonSets, error: .Unreachable, at: AT })
+    assert screen(on_route(move s, .Pods), 1440.0, 900.0).texts().contains("El clúster no responde.")
+}
+
+test "a permission lost with data on screen is said once, and only where it matters" {
+    let s = cluster()
+    apply_reply(mut s, Reply.ListFailed { list: .StatefulSets, error: .Forbidden { list: .StatefulSets }, at: AT })
+    let sets = screen(on_route(s.clone(), Route.Workloads { kind: .StatefulSet }), 1440.0, 900.0).texts()
+    assert std.text.count(sets, "No tienes permiso para ver StatefulSets.") == 1
+    assert !screen(on_route(move s, .Pods), 1440.0, 900.0).texts().contains("No tienes permiso")
+}
+
+// Ventana estrecha, tema e idioma.
+
+test "in a narrow window the menu comes out with a button and goes away on its own" {
+    let x = screen(cluster(), 760.0, 800.0)
+    assert !x.has(side_id(false)) && !x.has(side_id(true))
+    x.input(.Activate { id: menu_button_id() })
+    assert x.has(side_id(true))
+    x.input(.Key { key: .Escape })
+    assert !x.has(side_id(true))
+    x.input(.Activate { id: menu_button_id() })
+    x.input(.Activate { id: nav_id(true, .Deployments) })
+    assert !x.has(side_id(true))
+    assert x.log.s.route == Route.Workloads { kind: .Deployment }
+}
+
+test "the drawer is walked with the keyboard and nothing else is a stop" {
+    let x = screen(cluster(), 760.0, 800.0)
+    x.input(.Focus { id: menu_button_id() })
+    x.input(.Key { key: .Enter })
+    let stops: Vec<Text> = [
+        .Latido, .Workloads, .Deployments, .StatefulSets, .DaemonSets, .Pods, .Jobs, .CronJobs, .Hpas, .Operators, .Installed, .Helm, .OwnResources, .Observe, .Logs,
+        .Events, .VersionHistory,
+    ]
+    for title in stops {
+        assert x.w.eph.focus == nav_id(true, title)
+        x.input(.Key { key: .Tab })
+    }
+    assert x.w.eph.focus == theme_id(true)
+    x.input(.Key { key: .Tab })
+    assert x.w.eph.focus == nav_id(true, .Latido)
+    x.input(back_tab())
+    assert x.w.eph.focus == theme_id(true)
+    x.input(.Key { key: .Escape })
+    assert !x.log.s.menu_open && x.w.eph.focus == menu_button_id()
+    x.input(.Key { key: .Enter })
+    x.input(.Key { key: .Tab })
+    x.input(.Key { key: .Tab })
+    x.input(.Key { key: .Enter })
+    assert !x.log.s.menu_open && x.log.s.route == Route.Workloads { kind: .Deployment }
+    assert x.w.eph.focus == page_id(x.log.s.route)
+}
+
+test "a click outside the drawer or the picker still closes them" {
+    let x = screen(cluster(), 760.0, 800.0)
+    x.input(.Activate { id: menu_button_id() })
+    x.input(.Down { x: 600.0, y: 700.0 })
+    x.input(.Up { x: 600.0, y: 700.0 })
+    assert !x.log.s.menu_open
+    x.input(.Activate { id: picker_id() })
+    x.input(.Down { x: 600.0, y: 700.0 })
+    x.input(.Up { x: 600.0, y: 700.0 })
+    assert !x.log.s.picker_open
+}
+
+test "tab stays among the options of the picker" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    x.input(.Activate { id: picker_id() })
+    for name in ["blog", "datos", "interno", "tienda", ""] {
+        x.input(.Key { key: .Tab })
+        assert x.w.eph.focus == option_id(name)
+    }
+    x.input(back_tab())
+    assert x.w.eph.focus == option_id("tienda")
+}
+
+test "ctrl k works over the drawer and over the picker, and closes them" {
+    let x = screen(cluster(), 760.0, 800.0)
+    // Sacado con el ratón, sin que el teclado esté en él, y luego con el teclado dentro.
+    x.input(.Activate { id: menu_button_id() })
+    x.open_finder()
+    assert x.log.s.finder_open && !x.log.s.menu_open
+    x.input(.Key { key: .Escape })
+    x.input(.Activate { id: menu_button_id() })
+    x.input(.Focus { id: nav_id(true, .Pods) })
+    x.open_finder()
+    assert x.log.s.finder_open && !x.log.s.menu_open && x.w.eph.focus == finder_field_id()
+    // De donde se vino ya no está: el teclado va al botón que lo abrió.
+    x.input(.Key { key: .Escape })
+    assert x.w.eph.focus == menu_button_id()
+    x.input(.Activate { id: picker_id() })
+    x.open_finder()
+    assert x.log.s.finder_open && !x.log.s.picker_open && x.w.eph.focus == finder_field_id()
+    x.input(.Key { key: .Escape })
+    assert x.w.eph.focus == picker_id()
+}
+
+test "keyboard focus reads on the crimson menu in both themes" {
+    for dark in [true, false] {
+        let s = cluster()
+        s.theme = Theme.of(dark)
+        let x = screen(move s, 1440.0, 900.0)
+        for id in [nav_id(false, .Pods), nav_id(false, .Workloads), theme_id(false)] {
+            let .Some(ink) = x.focus_border(id) else { assert false; return }
+            assert contrast(ink, Theme.of(dark).side) >= 3.0
+        }
+    }
+}
+
+/// El control `id` enseña que tiene el teclado: con el marco de `ui` o con su propio borde.
+fn Screen.marks_focus(x: Screen, id: ui.Id) -> bool {
+    let d = x.w.slab.v.decl
+    d.styles.any { st => st.focus_for == id } || x.focus_border(id).is_some()
+}
+
+/// Da la vuelta a la pantalla con el tabulador: cada parada se tiene que ver.
+fn every_stop_shows(move x: Screen) -> bool {
+    x.input(.Key { key: .Tab })
+    let first = x.w.eph.focus
+    let stops: u64 = 0
+    loop {
+        if x.w.eph.focus.is_none() || !x.marks_focus(x.w.eph.focus) { return false }
+        stops += 1
+        x.input(.Key { key: .Tab })
+        if x.w.eph.focus == first { return stops > 3 }
+        if stops > 60 { return false }
+    }
+}
+
+test "wherever the keyboard stops, it can be seen" {
+    let redis = Route.Detail { kind: .StatefulSet, r#namespace: "datos", name: "redis", tab: .Map }
+    assert every_stop_shows(screen(on_route(cluster(), Route.Workloads { kind: .Deployment }), 1440.0, 900.0))
+    assert every_stop_shows(screen(on_route(cluster(), .Jobs), 760.0, 800.0))
+    assert every_stop_shows(screen(cluster(), 1440.0, 900.0)) && every_stop_shows(screen(cluster(), 760.0, 800.0))
+    let unfolded = with_pod_rows()
+    unfolded.table.unfolded = "tienda/suelto"
+    assert every_stop_shows(screen(move unfolded, 1440.0, 900.0))
+    assert every_stop_shows(screen(on_route(cluster(), redis), 1440.0, 900.0))
+    assert every_stop_shows(screen(with_events(three_pods(), "pod-b", Vec.new()), 1440.0, 900.0))
+    let y = screen(cluster(), 1440.0, 900.0)
+    y.input(.Activate { id: picker_id() })
+    assert y.marks_focus(option_id("")) && y.marks_focus(option_id("datos"))
+}
+
+/// El borde que marca el foco en un control, si lo tiene.
+fn Screen.focus_border(x: Screen, id: ui.Id) -> Option<ui.Color> {
+    let d = x.w.slab.v.decl
+    let node = d.find(id)?
+    let style = d.styles[d.style[node.to_u64()].to_u64()]
+    if style.border_w > 0.0 { style.pressed_border } else { .None }
+}
+
+test "the theme follows the system until the user picks one" {
+    let x = screen(cluster(), 1440.0, 900.0)
+    apply_reply(mut x.log.s, Reply.Scheme { dark: false })
+    assert !x.log.s.want_dark
+    apply_reply(mut x.log.s, Reply.Scheme { dark: true })
+    x.input(.Activate { id: theme_id(false) })
+    // La ventana se para un momento para pintar los iconos del tema nuevo.
+    assert !x.log.s.want_dark && x.w.quit
+    apply_reply(mut x.log.s, Reply.Scheme { dark: true })
+    assert !x.log.s.want_dark
+}
+
+test "the frame speaks english" {
+    let s = cluster()
+    s.lang = .En
+    let text = screen(on_route(move s, Route.Workloads { kind: .Deployment }), 1440.0, 900.0).texts()
+    for word in ["Workloads", "Autoscaling", "all", "Search or go to…", "Name\nNamespace\nStatus\nReady\nImage\nChanged", "Failing", "Data from 19:45"] {
+        assert text.contains(word)
+    }
+}
+
+/// Los textos que se salen de la ventana o de su caja, y los iconos sin pintar.
+fn Screen.misplaced(x: Screen, w: f32) -> str {
+    let d = x.w.slab.v.decl
+    let out = ""
+    for i in 0..d.len() {
+        if d.text_len[i] == 0 { continue }
+        let .Some(r) = x.w.rect_of(d.id[i]) else { continue }
+        if r.x < 0.0 || r.x + r.w > w + 0.01 { out.push("${std.text.from_utf8_lossy(d.bytes[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()])} ") }
+    }
+    if x.texts().contains("FALTA EN icon_set") { out.push("icono") }
+    out
+}
+
+test "everything fits at any width, on every screen and in both languages" {
+    let widths: [f32; 5] = [640.0, 760.0, 900.0, 1100.0, 1440.0]
+    for w in widths {
+        for route in every_route() {
+            for lang in [Lang.Es, Lang.En] {
+                let s = on_route(cluster(), route)
+                s.lang = lang
+                s.cluster = "arn:aws:eks:eu-west-1:123456789012:cluster/produccion-principal"
+                s.menu_open = true
+                assert screen(s.clone(), w, 600.0).misplaced(w) == ""
+                s.finder_open = true
+                assert screen(move s, w, 600.0).misplaced(w) == ""
+            }
+        }
+    }
+}
+
+test "in the logs too, wherever the keyboard stops it can be seen" {
+    let s = on_logs(todays_lines(300))
+    s.logs.stay(LogTop { place: 0, off: 0.0 })
+    assert every_stop_shows(screen(s.clone(), 1440.0, 900.0)) && every_stop_shows(screen(s.clone(), 760.0, 800.0))
+    s.logs.choosing = true
+    assert every_stop_shows(screen(move s, 1440.0, 900.0))
+}

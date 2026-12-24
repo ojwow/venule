@@ -1,0 +1,386 @@
+/// Las versiones en pantalla: la pestaña de una carga y la sección con lo último que ha cambiado en todas.
+namespace venule
+
+/// Lo que hay por encima y por debajo de cada versión, y lo que mide su primer renglón y cada uno de los demás.
+const VERSION_PAD: f32 = 13.0
+const VERSION_LINE_H: f32 = 22.0
+const CHANGE_H: f32 = 20.0
+const CHANGES_TOP: f32 = 4.0
+/// La columna del número y, en la sección, la del nombre de la carga.
+const NUMBER_W: f32 = 70.0
+const NAME_W: f32 = 200.0
+/// Las versiones que se enseñan en la pestaña, y los cambios de cada una en la sección. Con más, se dice cuántos faltan.
+const MAX_VERSIONS: u64 = 100
+const MAX_LATEST: u64 = 6
+/// Letras de un valor que se enseñan. De uno más largo se ve el trozo que cambia.
+const LONG_VALUE: u64 = 160
+const AROUND_CHANGE: u64 = 40
+
+@derive(Copy, Eq)
+enum LineTone { Quiet, Gone, New, Plain }
+
+struct VersionLine {
+    text: str,
+    tone: LineTone,
+}
+
+// Lo que se dice de cada cambio.
+
+/// El campo con los nombres de la API, menos los dos de todos los días. `several`: la carga tiene varios contenedores.
+fn change_name(lang: Lang, c: Change, several: bool) -> str {
+    if c.field == "" { return fill(tr(lang, .ContainerField), [clean(c.container)]) }
+    let name = if c.field == "image" { tr(lang, .ImageField) } else if c.field.starts_with("env.") { fill(tr(lang, .EnvField), [clean(c.field[4..c.field.len])]) } else { clean(c.field) }
+    if several && c.container != "" { fill(tr(lang, .InContainer), [clean(c.container), name]) } else { name }
+}
+
+/// Un cambio, en un renglón o en dos: lo que se quita y lo que se pone. Un valor que parece un secreto no se enseña.
+fn change_lines(lang: Lang, c: Change, several: bool) -> Vec<VersionLine> {
+    let name = change_name(lang, c, several)
+    let hidden = (c.before is .Some(b) && b.secret) || (c.after is .Some(a) && a.secret)
+    if hidden && c.before is .Some(b) && c.after is .Some(a) && b.secret == a.secret { return [VersionLine { text: "  $name: ${tr(lang, .ValueChanges)}", tone: .Plain }] }
+    let (before, after) = seen_values(lang, c)
+    let out: Vec<VersionLine> = Vec.new()
+    // De un contenedor que entra o sale basta con su nombre.
+    if before is .Some(text) { out.push(VersionLine { text: if c.field == "" && c.after is .None { "- $name" } else { "- $name: $text" }, tone: .Gone }) }
+    if after is .Some(text) { out.push(VersionLine { text: if c.field == "" && c.before is .None { "+ $name" } else { "+ $name: $text" }, tone: .New }) }
+    out
+}
+
+fn seen_values(lang: Lang, c: Change) -> (Option<str>, Option<str>) {
+    let x = c.before.clone() ?? FieldValue { text: "" }
+    let y = c.after.clone() ?? FieldValue { text: "" }
+    if c.before.is_some() && c.after.is_some() && !x.secret && !y.secret {
+        let (from, to) = changed_part(x.text, y.text)
+        // Un espacio o un salto de más no se ve: así, sí.
+        if clean(from) == clean(to) && x.reference == y.reference { from = std.json.encode(x.text); to = std.json.encode(y.text) }
+        x.text = from
+        y.text = to
+    }
+    (if c.before is .None { .None } else { .Some(value_text(lang, x)) }, if c.after is .None { .None } else { .Some(value_text(lang, y)) })
+}
+
+fn value_text(lang: Lang, v: FieldValue) -> str {
+    if v.secret { return tr(lang, .HiddenValue) }
+    if v.reference { return fill(tr(lang, .ComesFrom), [clean(v.text)]) }
+    if v.text == "" { "\"\"" } else { shorten(clean(v.text), 400) }
+}
+
+/// De dos textos largos, el trozo en el que no coinciden con un poco de alrededor.
+fn changed_part(a: str, b: str) -> (str, str) {
+    if char_start(a, a.len).1 <= LONG_VALUE && char_start(b, b.len).1 <= LONG_VALUE { return (a.clone(), b.clone()) }
+    let least = std.num.min(a.len, b.len)
+    let head: u64 = 0
+    while head < least && a.byte(head) == b.byte(head) { head += 1 }
+    let tail: u64 = 0
+    while tail < least - head && a.byte(a.len - 1 - tail) == b.byte(b.len - 1 - tail) { tail += 1 }
+    head = if head > AROUND_CHANGE { head - AROUND_CHANGE } else { 0 }
+    tail = if tail > AROUND_CHANGE { tail - AROUND_CHANGE } else { 0 }
+    (cut_out(a, head, tail), cut_out(b, head, tail))
+}
+
+/// `text` sin sus `head` primeros bytes ni los `tail` últimos, y sin partir ninguna letra.
+fn cut_out(text: str, head: u64, tail: u64) -> str {
+    let from = head
+    let to = text.len - tail
+    while from > 0 && from < text.len && text.byte(from) >= 128 && text.byte(from) < 192 { from -= 1 }
+    while to < text.len && text.byte(to) >= 128 && text.byte(to) < 192 { to += 1 }
+    "${if from > 0 { "…" } else { "" }}${text[from..to]}${if to < text.len { "…" } else { "" }}"
+}
+
+/// Cuándo, con qué imagen, cuántos pods tiene y por qué se hizo, si alguien lo apuntó.
+fn version_about(s: State, x: Version) -> str {
+    let made = ago_text(s, .Some(x.created_at))
+    let when = if !x.returned { made } else if x.back_at == 0 { fill(tr(s.lang, .CameBack), [made]) } else { fill(tr(s.lang, .CameBackAt), [made, ago_text(s, .Some(x.back_at))]) }
+    let parts: Vec<str> = [when, clean(x.image)]
+    if x.pods is .Some(n) && n > 0 { parts.push(if n == 1 { tr(s.lang, .OnePod) } else { fill(tr(s.lang, .PodCount), ["$n"]) }) }
+    // `kubectl --record` apunta ahí la orden entera, con las contraseñas que llevara.
+    if x.cause != "" { parts.push(if holds_secret(x.cause) { tr(s.lang, .HiddenCause) } else { shorten(clean(x.cause), 300) }) }
+    std.text.join([p.clone() for p in parts if p != ""], ", ")
+}
+
+/// Lo que cambió en una versión y, si no se puede comparar con la de justo antes, con cuál.
+fn version_lines(lang: Lang, x: Version) -> Vec<VersionLine> {
+    let out: Vec<VersionLine> = Vec.new()
+    if x.previous == 0 { return [VersionLine { text: tr(lang, .FirstVersion), tone: .Quiet }] }
+    if x.previous < x.number - 1 { out.push(VersionLine { text: fill(tr(lang, .ComparedWith), ["${x.previous}"]), tone: .Quiet }) }
+    if x.changes.len() == 0 { out.push(VersionLine { text: tr(lang, .SameTemplate), tone: .Quiet }) }
+    let several = x.image.contains(", ") || (x.changes.any { c => c.field == "" })
+    for c in x.changes { out.append_move(change_lines(lang, c, several)) }
+    out
+}
+
+// Un bloque: a la izquierda qué es, y a la derecha lo que cambió.
+
+struct VersionBlock {
+    top: str,
+    below: str,
+    about: Vec<str>,
+    lines: Vec<VersionLine>,
+}
+
+fn VersionBlock.height(b: VersionBlock) -> f32 {
+    let right = b.about.len().to_f32() * VERSION_LINE_H + CHANGES_TOP + b.lines.len().to_f32() * CHANGE_H
+    std.f32.max(right, 2.0 * VERSION_LINE_H) + 2.0 * VERSION_PAD + 1.0
+}
+
+fn line_ink(t: Theme, tone: LineTone) -> ui.Color {
+    match tone { .Quiet => t.muted, .Gone => t.bad, .New => t.ok, .Plain => t.ink }
+}
+
+fn draw_block(mut v: ui.View<Msg>, t: Theme, b: VersionBlock, left: f32, w: f32) {
+    let strong = v.style(ui.Style { font: t.strong(TEXT_PT), color: .Some(t.ink) })
+    let quiet = v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.muted) })
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+    v.row("block", ui.Box { h: .Fixed(b.height() - 1.0), pad: ui.Insets.xy(0.0, VERSION_PAD), gap: 14.0 }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(left) }) { mut v =>
+            v.text_box("top", fit(mut v, b.top, t.strong(TEXT_PT), left), .Fixed(left), .Fixed(VERSION_LINE_H), strong)
+            v.text_box("below", fit(mut v, b.below, t.font(TEXT_PT), left), .Fixed(left), .Fixed(VERSION_LINE_H), quiet)
+        }
+        v.col("right", ui.Box { w: .Fixed(w - left - 14.0) }) { mut v =>
+            for i in 0..b.about.len() { v.text_box("about-$i", b.about[i], .Fixed(w - left - 14.0), .Fixed(VERSION_LINE_H), quiet) }
+            v.spacer("gap", .Fill, .Fixed(CHANGES_TOP))
+            for i in 0..b.lines.len() {
+                let x = b.lines[i]
+                let look = v.style(ui.Style { font: t.mono(SMALL_PT), color: .Some(line_ink(t, x.tone)) })
+                v.text_box("change-$i", x.text, .Fixed(w - left - 14.0), .Fixed(CHANGE_H), look)
+            }
+        }
+    }
+}
+
+/// Parte un renglón de letra de ancho fijo en trozos de `cols` letras, mejor por un espacio. Los de detrás van sangrados.
+fn mono_lines(x: VersionLine, cols: u64) -> Vec<VersionLine> {
+    let out: Vec<VersionLine> = Vec.new()
+    let rest = x.text.clone()
+    while char_start(rest, rest.len).1 > cols {
+        let end = char_start(rest, cols).0
+        let cut = end
+        // No tan atrás que el renglón quede casi vacío.
+        while cut > end / 2 && rest.byte(cut) != ' ' { cut -= 1 }
+        if cut <= end / 2 { cut = end }
+        out.push(VersionLine { text: rest[0..cut].clone(), tone: x.tone })
+        rest = "    ${rest[cut..rest.len].trim()}"
+    }
+    out.push(VersionLine { text: rest, tone: x.tone })
+    out
+}
+
+// La pestaña.
+
+/// La número 1 sin nada antes: no hay con qué compararla porque nunca ha habido otra.
+fn first_and_only(x: Version) -> bool { x.number == 1 && x.previous == 0 }
+
+/// Cuántas cargas sin cambios se dejan fuera del historial, con el namespace elegido.
+fn unchanged_words(s: State) -> str {
+    let n = s.latest_unchanged.count { place => s.namespace_filter == "" || place == s.namespace_filter }
+    if n == 0 { "" } else if n == 1 { tr(s.lang, .UnchangedOne) } else { fill(tr(s.lang, .UnchangedMany), ["$n"]) }
+}
+
+fn versions_id() -> ui.Id { body_id().child("versions") }
+
+/// Lo que hay que saber antes de la lista.
+fn versions_notes(s: State, h: VersionHistory) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if s.detail.versions.error is .Some(e) { out.push(message(s.lang, e)) }
+    if !(h.versions.any { x => x.current }) && !s.detail.gone { out.push(tr(s.lang, .NoVersionYet)) }
+    out
+}
+
+fn draw_versions(s: State, mut v: ui.View<Msg>, area: Area) {
+    let t = s.theme
+    let tab = s.detail.versions
+    let .Some(h) = tab.history else {
+        return draw_empty(mut v, t, area, if tab.error is .Some(e) { message(s.lang, e) } else { fill(tr(s.lang, .Loading), [tr(s.lang, .Versions)]) })
+    }
+    if h.versions.len() == 0 { return draw_empty(mut v, t, area, tr(s.lang, .NoVersions)) }
+    let w = area.w - 2.0 * area.pad
+    let right = w - NUMBER_W - 14.0
+    let cols = std.num.max((right / v.measure_text("0", t.mono(SMALL_PT))).to_u64(), 12) - 1
+    let blocks: Vec<VersionBlock> = Vec.new()
+    let shown = std.num.min(h.versions.len(), MAX_VERSIONS)
+    for i in 0..shown {
+        let x = h.versions[i]
+        let lines: Vec<VersionLine> = Vec.new()
+        let said = version_lines(s.lang, x)
+        if h.versions.len() == 1 && first_and_only(x) {
+            said.clear()
+            said.push(VersionLine { text: tr(s.lang, .OnlyVersion), tone: .Quiet })
+        }
+        for l in said { lines.append_move(mono_lines(l, cols)) }
+        blocks.push(VersionBlock { top: fill(tr(s.lang, .NumberOf), ["${x.number}"]), below: if x.current { tr(s.lang, .CurrentOne) } else { "" }, about: break_text(mut v, version_about(s, x), right, t.font(TEXT_PT)), lines })
+    }
+    let notes: Vec<str> = Vec.new()
+    for n in versions_notes(s, h) { notes.append_move(break_text(mut v, n, w, t.font(TEXT_PT))) }
+    let after: Vec<str> = Vec.new()
+    if h.versions.len() > shown { after.push(fill(tr(s.lang, .MoreVersions), ["${h.versions.len() - shown}"])) }
+    let n = h.oldest_kept()
+    if n != 0 { after.append_move(break_text(mut v, fill(tr(s.lang, .OldestVersion), ["$n", "${h.limit}"]), w, t.font(TEXT_PT))) }
+
+    let top = if notes.len() == 0 { 0.0 } else { notes.len().to_f32() * VERSION_LINE_H + 8.0 }
+    let all = top + after.len().to_f32() * VERSION_LINE_H + 2.0 * VERSION_PAD
+    for b in blocks { all += b.height() }
+    let end = std.f32.max(all - area.h, 0.0)
+    let scroll = std.f32.clamp(tab.scroll, 0.0, end)
+    let clip = v.style(ui.Style { clip_children: true, focus_for: versions_id() })
+    let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - scroll, sticky: .None, count: 1 }
+    let quiet = v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.muted) })
+    v.list("versions", ui.Box { h: .Fixed(area.h), style: clip }, at) { mut v =>
+        v.stack("all", ui.Box { h: .Fixed(std.f32.max(all, area.h)) }) { mut v =>
+            for i in 0..notes.len() {
+                v.col("note-$i", ui.Box { pad: ui.Insets { left: area.pad, top: i.to_f32() * VERSION_LINE_H, right: 0.0, bottom: 0.0 } }) { mut v => v.text_box("text", notes[i], .Fixed(w), .Fixed(VERSION_LINE_H), quiet) }
+            }
+            let y = top
+            for i in 0..blocks.len() {
+                let from = y
+                y += blocks[i].height()
+                // Lo que no se ve no se declara.
+                if y < scroll || from > scroll + area.h { continue }
+                v.col("version-$i", ui.Box { pad: ui.Insets { left: area.pad, top: from, right: area.pad, bottom: 0.0 } }) { mut v => draw_block(mut v, t, blocks[i], NUMBER_W, w) }
+            }
+            for i in 0..after.len() {
+                v.col("after-$i", ui.Box { pad: ui.Insets { left: area.pad, top: y + VERSION_PAD + i.to_f32() * VERSION_LINE_H, right: 0.0, bottom: 0.0 } }) { mut v => v.text_box("text", after[i], .Fixed(w), .Fixed(VERSION_LINE_H), quiet) }
+            }
+        }
+    }
+    v.on_input { move e => versions_input(e, scroll, end, area.h) }
+}
+
+/// La rueda y las teclas de moverse.
+fn versions_input(e: ui.InputEvent, scroll: f32, end: f32, view: f32) -> ui.Reply<Msg> {
+    let to = match e.kind {
+        .Wheel { dy, .. } => scroll + dy,
+        .Key { key: .Down, .. } => scroll + 2.0 * VERSION_LINE_H,
+        .Key { key: .Up, .. } => scroll - 2.0 * VERSION_LINE_H,
+        .Key { key: .PageDown, .. } => scroll + view - VERSION_LINE_H,
+        .Key { key: .PageUp, .. } => scroll - view + VERSION_LINE_H,
+        .Key { key: .Home, .. } => 0.0,
+        .Key { key: .End, .. } => end,
+        _ => return key_input(e, versions_id(), .None),
+    }
+    let y = std.f32.clamp(to, 0.0, end)
+    if y == scroll { if e.kind is .Wheel { .. } { .Pass } else { .Take } } else { .Send(Msg.Detail(.ScrollVersions(y))) }
+}
+
+// La sección.
+
+/// El bloque de una carga. Cada renglón es uno solo: lo entero está en su pestaña.
+fn latest_block(s: State, r: LatestVersion) -> VersionBlock {
+    let lines = version_lines(s.lang, r.version)
+    if lines.len() > MAX_LATEST {
+        let rest = lines.len() - MAX_LATEST + 1
+        lines.truncate(MAX_LATEST - 1)
+        lines.push(VersionLine { text: "  ${fill(tr(s.lang, .MoreLines), ["$rest"])}", tone: .Quiet })
+    }
+    let number = fill(tr(s.lang, .NumberOf), ["${r.version.number}"])
+    VersionBlock { top: clean(r.name), below: "$number, ${clean(r.r#namespace)}", about: [version_about(s, r.version)], lines }
+}
+
+/// Cada carga es una fila de la tabla de siempre, que las filtra y las ordena, pero se dibuja como un bloque.
+impl TableRow for LatestVersion {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    /// Dos cargas de distinto tipo pueden llamarse igual.
+    fn name(r: Self) -> str { "${r.name} ${kind_word(r.kind)}" }
+    fn state(_r: Self) -> Health { .Healthy }
+    fn image(r: Self) -> str { "${r.version.image} ${r.version.cause}" }
+    fn own_order(r: Self) -> SortKey { SortKey.Number(0 - r.version.since()) }
+    fn sort_key(r: Self, _column: Text, _now: i64) -> SortKey { TableRow.own_order(r) }
+    fn unfolds(_r: Self) -> bool { false }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, _column: Text, w: f32, _ink: ui.Color) {
+        let t = s.theme
+        let left = std.f32.min(NAME_W, std.f32.floor(w * 0.3))
+        let right = w - left - 14.0
+        let b = latest_block(s, r)
+        b.about = [fit_start(mut v, b.about[0], t.font(TEXT_PT), right)]
+        for l in mut b.lines { l.text = fit_start(mut v, l.text, t.mono(SMALL_PT), right) }
+        v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(b.height()) }) { mut v => draw_block(mut v, t, b, left, w) }
+    }
+    fn fields(_r: Self, _s: State) -> Vec<Field> { Vec.new() }
+}
+
+/// Dónde empieza cada fila y, al final, lo que miden todas.
+fn latest_tops(s: State) -> Vec<f32> {
+    let out: Vec<f32> = [0.0]
+    for row in s.table.rows {
+        let h = if row.gone { 2.0 * VERSION_LINE_H + 2.0 * VERSION_PAD + 1.0 } else { latest_block(s, s.latest.items[row.at.to_u64()]).height() }
+        out.push(out[out.len() - 1] + h)
+    }
+    out
+}
+
+fn draw_latest(s: State, mut v: ui.View<Msg>, area: Area) {
+    let t = s.theme
+    let info = s.list_info(.Versions)
+    let tops = latest_tops(s)
+    let count = s.table.rows.len()
+    let unchanged = unchanged_words(s)
+    let foot = if unchanged == "" { 0.0 } else { LATIDO_NOTE_H }
+    let height = area.h - TITLE_TOP - TITLE_H - TITLE_GAP - s.latest_failed.len().to_f32() * LATIDO_NOTE_H - foot
+    let end = std.f32.max(tops[count] - height, 0.0)
+    let scroll = std.f32.clamp(s.table.spot.scroll, 0.0, end)
+    let spot = Spot { scroll, height }
+    let entry = if count == 0 { Msg.Focus(page_id(s.route)) } else { focus_latest(s, tops, s.table.index_of(s.table.selected) ?? 0, spot) }
+    draw_table_head(s, mut v, t, area, info, s.latest.items.len(), false, entry)
+    for i in 0..s.latest_failed.len() {
+        v.row("failed-$i", ui.Box { h: .Fixed(LATIDO_NOTE_H), pad: ui.Insets.xy(area.pad, 0.0) }) { mut v => cell(mut v, "text", message(s.lang, s.latest_failed[i]), area.w - 2.0 * area.pad, t.font(SMALL_PT), t.mid, .Left) }
+    }
+    if !s.typing { v.key(.Char { ch: '/' }, ui.Mods {}, Msg.Focus(filter_id())); v.key(.Char { ch: '/' }, ui.Mods { shift: true }, Msg.Focus(filter_id())) }
+    if count == 0 {
+        if s.latest.items.len() == 0 && unchanged != "" && info.last_ok != 0 { return draw_empty(mut v, t, area, unchanged) }
+        return draw_no_rows(s, mut v, t, area, info, s.latest.items.len(), false)
+    }
+    v.key(.Down, ui.Mods {}, entry.clone())
+    let first: u64 = 0
+    while first + 1 < count && tops[first + 1] <= scroll { first += 1 }
+    let last = first + 1
+    while last < count && tops[last] < scroll + height { last += 1 }
+    let at = ui.ListAt { first, end: last, anchor: first, top: tops[first] - scroll, sticky: .None, count }
+    let w = area.w - 2.0 * area.pad
+    // Con pocas filas, la nota va justo debajo de ellas.
+    let seen = if unchanged == "" { height } else { std.f32.min(height, tops[count]) }
+    v.list("rows", ui.Box { h: .Fixed(seen), pad: ui.Insets.xy(area.pad, 0.0), style: v.style(ui.Style { clip_children: true }) }, at) { mut v =>
+        for i in first..last {
+            let row = s.table.rows[i]
+            let look = ui.Style { hover_bg: .Some(t.sur), radius: 3.0, focus_for: row_id(row.key) }
+            if row.key == s.table.selected { look.bg = .Some(t.sur) }
+            v.col(row.key, ui.Box { h: .Fixed(tops[i + 1] - tops[i]), style: v.style(look) }) { mut v =>
+                v.on_click(Msg.OpenRow(row.key.clone(), spot, .Mouse))
+                if row.gone {
+                    cell(mut v, "gone", "${clean(name_of(row.key))}: ${tr(s.lang, .GoneRow)}", w, t.font(TEXT_PT), t.muted, .Left)
+                } else {
+                    TableRow.draw_cell(s.latest.items[row.at.to_u64()], s, mut v, "cell", .Versions, w, t.ink)
+                }
+            }
+            v.on_input { move e => latest_input(e, s, tops, i, spot, end) }
+        }
+    }
+    if unchanged != "" {
+        v.row("unchanged", ui.Box { h: .Fixed(LATIDO_NOTE_H), align: .Center, pad: ui.Insets.xy(area.pad, 0.0) }) { mut v => cell(mut v, "text", unchanged, w, t.font(SMALL_PT), t.muted, .Left) }
+    }
+}
+
+/// Pasa el teclado a la fila `i`, moviendo la lista lo justo para que se vea.
+fn focus_latest(s: State, tops: Vec<f32>, i: u64, spot: Spot) -> Msg {
+    let y = std.f32.min(std.f32.max(spot.scroll, tops[i + 1] - spot.height), tops[i])
+    Msg.FocusRow(s.table.rows[i].key.clone(), Spot { scroll: y, ..spot })
+}
+
+fn latest_input(e: ui.InputEvent, s: State, tops: Vec<f32>, i: u64, spot: Spot, end: f32) -> ui.Reply<Msg> {
+    let key = s.table.rows[i].key.clone()
+    let mine = s.table.keys && s.table.selected == key
+    match e.kind {
+        .Wheel { dy, .. } => {
+            let y = std.f32.clamp(spot.scroll + dy, 0.0, end)
+            return if y == spot.scroll { .Pass } else { .Send(Msg.Scroll(Spot { scroll: y, ..spot })) }
+        },
+        .Move => return if s.table.pointer && std.perf.now_ns() < s.table.touched_ns + TOUCH_NS { .Pass } else { .Send(Msg.Touch(.PointerIn, spot)) },
+        .Leave => return .Send(Msg.Touch(.PointerOut, spot)),
+        .Focus => return if mine { .Pass } else { .Send(Msg.Touch(Touch.KeysIn(key), spot)) },
+        .Blur => return if mine { .Send(Msg.Touch(.KeysOut, spot)) } else { .Pass },
+        _ => (),
+    }
+    let kind = if e.mods == (ui.Mods {}) { letter_key(e.kind) } else { e.kind.clone() }
+    match key_target(kind, i, s.table.rows.len(), 5) {
+        .Some(to) => .Send(focus_latest(s, tops, to, spot)),
+        .None => key_input(e, row_id(key), .Some(Msg.OpenRow(key.clone(), spot, .Keys))),
+    }
+}

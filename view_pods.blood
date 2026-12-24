@@ -1,0 +1,89 @@
+/// La lista de Pods.
+namespace venule
+
+fn pod_columns() -> Vec<Column> {
+    [
+        Column { title: .Name, min: 136.0, share: 3.0 },
+        Column { title: .Namespace, min: 98.0, share: 0.8 },
+        Column { title: .Status, min: 148.0, share: 1.0 },
+        Column { title: .Containers, min: 94.0, share: 0.2, align: .Right, drop: 2 },
+        // El número y, detrás, cuándo fue el último.
+        Column { title: .Restarts, min: 150.0, drop: 1, big_first: true, want: 176.0 },
+        Column { title: .Node, min: 90.0, share: 1.0, drop: 4 },
+        Column { title: .Created, min: 104.0, share: 0.2, drop: 3 },
+    ]
+}
+
+/// Lo que ocupa el número de reinicios, que acaba donde el título de su columna.
+const RESTARTS_W: f32 = 62.0
+
+/// La carga de la que es un pod, si es de una de las que Venule conoce.
+fn pod_workload(s: State, p: PodRow) -> Option<Workload> {
+    let .Some(kind) = kind_named(p.owner_kind) else { return .None }
+    find_workload(s, kind, p.r#namespace, p.owner)
+}
+
+/// De quién es y, si abrirlo no lleva a su carga, por qué: no se ha podido leer su lista o no está en ella.
+fn owner_line(s: State, p: PodRow) -> str {
+    if p.owner == "" { return tr(s.lang, .NoOwner) }
+    let owner = clean("${p.owner_kind} ${p.owner}")
+    let .Some(kind) = kind_named(p.owner_kind) else { return owner }
+    if pod_workload(s, p) is .Some(_) { return owner }
+    let info = s.list_info(list_for(kind))
+    if info.error is .Some(e) { return "$owner. ${message(s.lang, e)}" }
+    if info.last_ok == 0 { return "$owner. ${fill(tr(s.lang, .Loading), [list_name(s.lang, list_for(kind))])}" }
+    fill(tr(s.lang, .OwnerNotListed), [owner])
+}
+
+/// Cómo está un pod, con la palabra de Kubernetes, que no se traduce. Si se quedó sin memoria, eso y no que se reintenta.
+fn pod_word(p: PodRow) -> str {
+    if p.finished { return "Completed" }
+    if p.healthy { return "Running" }
+    if p.out_of_memory { "OOMKilled" } else { clean(p.reason) }
+}
+
+impl TableRow for PodRow {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    fn state(r: Self) -> Health { pod_health(r) }
+    fn image(r: Self) -> str { r.image.clone() }
+    fn sort_key(r: Self, column: Text, _now: i64) -> SortKey {
+        match column {
+            .Namespace => SortKey.Words(r.r#namespace.clone()),
+            .Status => state_key(pod_health(r), pod_word(r)),
+            .Containers => SortKey.Number(share_of(r.ready, r.containers)),
+            .Restarts => SortKey.Number(r.restarts.to_i64()),
+            .Node => if r.node == "" { .Unknown } else { SortKey.Words(r.node.clone()) },
+            .Created => age_key(.Some(r.created_at)),
+            _ => SortKey.Words(r.name.clone()),
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        match column {
+            .Name => cell(mut v, key, clean(r.name), w, t.strong(TEXT_PT), ink, .Left),
+            .Namespace => text_cell(mut v, t, key, clean(r.r#namespace), w, ink, .Left),
+            .Status => status_cell(mut v, t, key, pod_health(r), pod_word(r), w, ink),
+            .Containers => text_cell(mut v, t, key, "${r.ready}/${r.containers}", w, ink, .Right),
+            .Restarts => v.row(key, ui.Box { w: .Fixed(w), gap: 8.0, align: .Center }) { mut v =>
+                text_cell(mut v, t, "count", "${r.restarts}", RESTARTS_W, ink, .Right)
+                cell(mut v, "last", ago_text(s, r.restarted_at), w - RESTARTS_W - 8.0, t.font(TEXT_PT), t.muted, .Left)
+            },
+            .Node => text_cell(mut v, t, key, clean(r.node), w, ink, .Left),
+            _ => text_cell(mut v, t, key, ago_text(s, .Some(r.created_at)), w, ink, .Left),
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        let last = ago_text(s, r.restarted_at)
+        let state = if r.finished || r.healthy { pod_word(r) } else { pod_reason(s.lang, r.reason) }
+        [
+            Field { name: tr(s.lang, .Status), value: if r.out_of_memory { "$state ${tr(s.lang, .OutOfMemory)}" } else { state } },
+            Field { name: tr(s.lang, .Containers), value: fill(tr(s.lang, .ReadyOf), ["${r.ready}", "${r.containers}"]) },
+            Field { name: tr(s.lang, .Image), value: clean(r.image) },
+            Field { name: tr(s.lang, .Restarts), value: if last == "" { "${r.restarts}" } else { fill(tr(s.lang, .LastRestart), ["${r.restarts}", last]) } },
+            Field { name: tr(s.lang, .Node), value: clean(r.node) },
+            Field { name: tr(s.lang, .Created), value: ago_text(s, .Some(r.created_at)) },
+            Field { name: tr(s.lang, .Owner), value: owner_line(s, r) },
+        ]
+    }
+}

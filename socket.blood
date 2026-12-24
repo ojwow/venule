@@ -1,0 +1,139 @@
+/// El camino hasta el proxy: un socket Unix en una carpeta que solo puede abrir este usuario,
+/// y el `http.Client` que habla por él.
+namespace venule
+
+/// Permiso 0700.
+const PRIVATE_MODE: u32 = 448
+const DIR_PREFIX: str = "$APP_ID-"
+
+fn socket_path(dir: str) -> str { "$dir/proxy.sock" }
+
+fn random_name() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(8)?.view_of())
+}
+
+/// Una carpeta nueva y privada para el socket: en `XDG_RUNTIME_DIR` o, si ahí no se puede o la
+/// ruta del socket no cabría, en la temporal. De paso borra las de Venules que murieron de golpe.
+fn make_private_dir() -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { KubeError }
+{
+    let name = try { "$DIR_PREFIX${random_name()?}" } catch { std.os.Errno { .. } => fail .NoPrivateDir }
+    let places: Vec<str> = [std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", std.sys.temp_dir(), "/tmp"]
+    for place in places {
+        let dir = "$place/$name"
+        if !place.starts_with("/") || socket_path(dir).len > std.os.UNIX_PATH_MAX { continue }
+        remove_dead_dirs(place)
+        let made = try { std.sys.Fs.create_dir_mode(dir, PRIVATE_MODE)?; true } catch { std.sys.IoError { .. } => false }
+        if made { return dir }
+    }
+    fail .NoPrivateDir
+}
+
+/// Una carpeta es de una Venule muerta si su socket sigue ahí y nadie escucha en él. En las de
+/// otros usuarios no se puede ni probar, así que no se tocan.
+fn remove_dead_dirs(place: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let entries = try { std.sys.Fs.list(place)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.kind != .Dir || !e.name.starts_with(DIR_PREFIX) { continue }
+        let dir = "$place/${e.name}"
+        let dead = try {
+            std.sys.Net.close_quiet(std.sys.Unix.connect(socket_path(dir))?)
+            false
+        } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Other { code: std.os.ECONNREFUSED } }
+        if dead { remove_private_dir(dir) }
+    }
+}
+
+/// Borra el socket y su carpeta. Nada más: si hubiera otra cosa dentro, la carpeta se queda.
+fn remove_private_dir(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(socket_path(dir)) ?? ()
+    std.sys.Fs.remove(dir) ?? ()
+}
+
+/// Una respuesta abierta, que ya está leída entera.
+struct OpenBody {
+    id: u32,
+    bytes: Vec<u8>,
+    /// Los que ya se han dado.
+    given: u64 = 0,
+}
+
+struct OpenBodies {
+    next: u32 = 0,
+    all: Vec<OpenBody> = Vec.new(),
+}
+
+/// Un `http.Client` que habla siempre por el socket `path`, diga lo que diga la dirección.
+/// `http.ClientFetch` solo sabe ir por TCP.
+layer UnixClient(path: str): http.Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let store: std.sync.Shared<std.sync.Mutex<OpenBodies>> = std.sync.Shared.new_mutex<OpenBodies>(OpenBodies {})
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, headers, bytes) = exchange(path, req)?
+        let id: u32 = 0
+        std.sync.Shared.with_mutex(store) { mut s =>
+            id = s.next
+            s.next += 1
+            s.all.push(OpenBody { id, bytes })
+        }
+        http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, id, 0))
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((id, _)) = http.BodyHandle.parts(cap, handle) else { fail wrong_handle() }
+        let chunk = http.ClientBodyChunk { done: true }
+        std.sync.Shared.with_mutex(store) { mut s =>
+            for i in 0..s.all.len() {
+                if s.all[i].id != id { continue }
+                let from = s.all[i].given
+                let to = std.num.min(from + max_bytes, s.all[i].bytes.len())
+                chunk.data.push_bytes(s.all[i].bytes.view_of()[from..to])
+                chunk.done = to == s.all[i].bytes.len()
+                s.all[i].given = to
+            }
+        }
+        chunk
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((id, _)) = http.BodyHandle.unpack(cap, move handle) else { fail wrong_handle() }
+        std.sync.Shared.with_mutex(store) { mut s => s.all.retain { b => b.id != id } }
+    }
+    /// Venule no pide por lotes.
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        [.Err(http.ClientError.Request {
+            method: r.method,
+            url: r.url.clone(),
+            kind: http.RequestError.Transport { detail: "UnixClient no pide por lotes" },
+        }) for r in reqs]
+    }
+}
+
+fn wrong_handle() -> http.ClientError {
+    http.invalid_body_handle_error(.Get, "", "la respuesta no es de este cliente")
+}
+
+/// Una petición y su respuesta entera, en una conexión propia.
+fn exchange(path: str, req: http.ClientRequest) -> (u16, http.ClientHeaders, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError }
+{
+    let fd = try { provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? } } catch {
+        e => fail http.ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: http.RequestError.Connect { detail: "$e" },
+        },
+    }
+    provide { http.TlsNone } {
+        let stream = http.HttpStream.open_fd(move fd, req, http.StreamConfig {
+            allow_http: true,
+            max_body_bytes: .Some(req.max_response_bytes),
+        })?
+        defer http.HttpStream.close(move stream)
+        let bytes = stream.read_all_bytes()?
+        (stream.status(), stream.headers(), move bytes)
+    }
+}

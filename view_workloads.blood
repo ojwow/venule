@@ -1,0 +1,191 @@
+/// Las listas de Deployments, StatefulSets, DaemonSets y Autoescalado.
+namespace venule
+
+fn workload_columns() -> Vec<Column> {
+    [
+        Column { title: .Name, min: 124.0, share: 3.0 },
+        Column { title: .Namespace, min: 92.0, share: 1.0 },
+        Column { title: .Status, min: 114.0, share: 0.6 },
+        Column { title: .Ready, min: 60.0, align: .Right },
+        Column { title: .Image, min: 150.0, share: 3.0, drop: 1 },
+        // Cabe "hace 1000 días" también con letras más anchas.
+        Column { title: .Changed, min: 140.0, share: 0.4 },
+    ]
+}
+
+impl TableRow for Workload {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    fn state(r: Self) -> Health { r.health }
+    fn image(r: Self) -> str { r.image.clone() }
+    fn sort_key(r: Self, column: Text, _now: i64) -> SortKey {
+        match column {
+            .Namespace => SortKey.Words(r.r#namespace.clone()),
+            .Status => SortKey.Number(health_rank(r.health).to_i64()),
+            // Los que tienen menos de lo que piden, delante.
+            .Ready => SortKey.Number(share_of(r.ready, r.desired)),
+            .Image => SortKey.Words(r.image.clone()),
+            .Changed => age_key(.Some(r.changed_at)),
+            _ => SortKey.Words(r.name.clone()),
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        match column {
+            .Name => cell(mut v, key, clean(r.name), w, t.strong(TEXT_PT), ink, .Left),
+            .Namespace => text_cell(mut v, t, key, clean(r.r#namespace), w, ink, .Left),
+            .Status => status_cell(mut v, t, key, r.health, health_word(s.lang, r.health), w, ink),
+            .Ready => text_cell(mut v, t, key, "${r.ready}/${r.desired}", w, ink, .Right),
+            .Image => text_cell(mut v, t, key, clean(r.image), w, ink, .Left),
+            _ => text_cell(mut v, t, key, ago_text(s, .Some(r.changed_at)), w, ink, .Left),
+        }
+    }
+    // Todo lo suyo está en su pantalla.
+    fn unfolds(_r: Self) -> bool { false }
+    fn fields(_r: Self, _s: State) -> Vec<Field> { Vec.new() }
+}
+
+/// Qué parte de `total` es `n`, en milésimas. De nada no falta nada.
+fn share_of(n: u32, total: u32) -> i64 { if total == 0 { 1_000 } else { n.to_i64() * 1_000 / total.to_i64() } }
+
+fn hpa_columns() -> Vec<Column> {
+    [
+        Column { title: .Name, min: 108.0, share: 2.0 },
+        Column { title: .Namespace, min: 88.0, share: 1.0 },
+        Column { title: .Status, min: 134.0, share: 1.4 },
+        Column { title: .Target, min: 150.0, share: 2.0, drop: 1 },
+        Column { title: .Replicas, min: 80.0, align: .Right },
+        Column { title: .Metric, min: 128.0, share: 3.0, big_first: true },
+    ]
+}
+
+/// Cómo está un autoescalado, de lo que hay que mirar a lo que no.
+@derive(Copy, Eq)
+enum HpaState { Stuck, AtMax, Scaling, Steady }
+
+fn HpaRow.standing(h: HpaRow) -> HpaState {
+    if h.health == .Broken { return .Stuck }
+    // Con el mínimo y el máximo iguales está siempre en él, y es a propósito.
+    if h.max > h.min && h.current >= h.max { return .AtMax }
+    if h.current != h.desired { .Scaling } else { .Steady }
+}
+
+impl TableRow for HpaRow {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    fn state(r: Self) -> Health {
+        match r.standing() {
+            .Stuck => .Broken,
+            .AtMax | .Scaling => .Rolling,
+            .Steady => .Healthy,
+        }
+    }
+    fn image(_r: Self) -> str { "" }
+    fn sort_key(r: Self, column: Text, _now: i64) -> SortKey {
+        match column {
+            .Namespace => SortKey.Words(r.r#namespace.clone()),
+            .Status => state_key(TableRow.state(r), if r.standing() == .AtMax { "0" } else { "1" }),
+            .Target => SortKey.Words("${r.target} ${r.target_kind}"),
+            .Replicas => SortKey.Number(r.current.to_i64()),
+            .Metric => load_key(r),
+            _ => SortKey.Words(r.name.clone()),
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        match column {
+            .Name => cell(mut v, key, clean(r.name), w, t.strong(TEXT_PT), ink, .Left),
+            .Namespace => text_cell(mut v, t, key, clean(r.r#namespace), w, ink, .Left),
+            .Status => draw_standing(r, s, mut v, key, w, ink),
+            .Target => text_cell(mut v, t, key, target_text(r), w, ink, .Left),
+            .Replicas => text_cell(mut v, t, key, replicas_text(s.lang, r), w, ink, .Right),
+            _ => text_cell(mut v, t, key, metrics_line(s.lang, r), w, ink, .Left),
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        let state = standing_word(s.lang, r.standing())
+        let out: Vec<Field> = [
+            Field { name: tr(s.lang, .Status), value: if r.failure == "" { state } else { "$state: ${shorten(clean(r.failure), MAX_FAILURE)}" } },
+            Field { name: tr(s.lang, .Target), value: target_text(r) },
+            Field { name: tr(s.lang, .ReplicasNow), value: "${r.current}" },
+            Field { name: tr(s.lang, .ReplicasWanted), value: "${r.desired}" },
+            Field { name: tr(s.lang, .ReplicasRange), value: fill(tr(s.lang, .RangeOf), ["${r.min}", "${r.max}"]) },
+        ]
+        for m in r.metrics { out.push(Field { name: metric_name(m), value: metric_text(s.lang, m) }) }
+        out
+    }
+}
+
+fn standing_word(lang: Lang, h: HpaState) -> str {
+    tr(lang, match h {
+        .Stuck => Text.CannotScale,
+        .AtMax => .AtMaximum,
+        .Scaling => .Scaling,
+        .Steady => .Stable,
+    })
+}
+
+/// En el máximo no está roto ni se mueve: lleva una flecha contra el techo.
+fn draw_standing(r: HpaRow, s: State, mut v: ui.View<Msg>, key: str, w: f32, ink: ui.Color) {
+    let t = s.theme
+    let word = standing_word(s.lang, r.standing())
+    if r.standing() != .AtMax { return status_cell(mut v, t, key, TableRow.state(r), word, w, ink) }
+    v.row(key, ui.Box { w: .Fixed(w), gap: 6.0, align: .Center }) { mut v =>
+        v.row("icon", ui.Box { w: .Fixed(16.0), align: .Center }) { mut v =>
+            v.spacer("left", .Fixed(2.0), .Fixed(0.0))
+            draw_icon(mut v, t, "arrow", .ArrowUp, 12, .Mid)
+        }
+        cell(mut v, "word", word, w - 22.0, t.font(TEXT_PT), t.mid, .Left)
+    }
+}
+
+fn target_text(r: HpaRow) -> str { clean("${r.target_kind} ${r.target}") }
+
+fn replicas_text(lang: Lang, r: HpaRow) -> str { fill(tr(lang, .ReplicasIn), ["${r.current}", "${r.min}", "${r.max}"]) }
+
+/// La primera medida y cuántas más hay.
+fn metrics_line(lang: Lang, r: HpaRow) -> str {
+    if r.metrics.len() == 0 { return "" }
+    let first = "${metric_name(r.metrics[0])} ${metric_text(lang, r.metrics[0])}"
+    if r.metrics.len() == 1 { first } else { fill(tr(lang, .AndMore), [first, "${r.metrics.len() - 1}"]) }
+}
+
+fn metric_name(m: HpaMetric) -> str {
+    let name = if m.name == "cpu" { "CPU" } else { clean(m.name) }
+    if m.container == "" { name } else { "$name (${clean(m.container)})" }
+}
+
+/// Cómo está ahora y cómo tendría que estar.
+fn metric_text(lang: Lang, m: HpaMetric) -> str {
+    let goal = amount_words(lang, m.goal)
+    fill(tr(lang, if m.now is .Unknown { .MetricUnknown } else { .MetricOf }), [amount_words(lang, m.now), goal])
+}
+
+fn amount_words(lang: Lang, a: Amount) -> str {
+    match a {
+        .Percent(n) => fill(tr(lang, .PercentOf), ["$n"]),
+        .Quantity(text) => clean(text),
+        .Unknown => "?",
+    }
+}
+
+/// Cuánto se acerca a su objetivo la medida que más lo hace, que es la que manda.
+fn load_key(r: HpaRow) -> SortKey {
+    let worst: Option<i64> = .None
+    for m in r.metrics {
+        let .Some(now) = amount_number(m.now) else { continue }
+        let .Some(goal) = amount_number(m.goal) else { continue }
+        if goal <= 0.0 { continue }
+        let load = (now * 1_000.0 / goal).to_i64()
+        worst = .Some(std.num.max(worst ?? load, load))
+    }
+    if worst is .Some(n) { SortKey.Number(n) } else { .Unknown }
+}
+
+fn amount_number(a: Amount) -> Option<f64> {
+    match a {
+        .Percent(n) => .Some(n.to_f64()),
+        .Quantity(text) => quantity(text),
+        .Unknown => .None,
+    }
+}

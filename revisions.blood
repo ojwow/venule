@@ -1,0 +1,260 @@
+/// Las versiones de una carga, del JSON de la API al modelo: cuáles guarda el clúster, cuál es la que se pide y qué
+/// cambió en cada una. Las de un Deployment son sus ReplicaSets, y las de un StatefulSet o un DaemonSet, sus
+/// ControllerRevisions. Funciones puras.
+namespace venule
+
+struct Version {
+    /// El nombre del ReplicaSet o del ControllerRevision. No cambia, y el número sí: al volver a una versión, Kubernetes
+    /// le pone uno nuevo.
+    object: str,
+    number: i64,
+    /// Los números que ha tenido antes, si el clúster los guarda: solo lo hace con los Deployments.
+    was: Vec<i64> = Vec.new(),
+    created_at: i64,
+    /// Se ha vuelto a ella después de otra. `back_at` es cuándo; 0 si no se sabe.
+    returned: bool = false,
+    back_at: i64 = 0,
+    /// Si no se sabe cuándo, fue después de esto: de que se creara la que había entonces.
+    back_after: i64 = 0,
+    /// Es la que se pide ahora.
+    current: bool = false,
+    /// Los pods que hay de ella, si se sabe.
+    pods: Option<u32> = .None,
+    /// Las de todos sus contenedores.
+    image: str,
+    /// Lo que se escribió en `kubernetes.io/change-cause`.
+    cause: str,
+    template: std.json.Value,
+    /// En qué se diferencia de `previous`, la versión de antes que aún se guarda; 0 si no hay ninguna.
+    changes: Vec<Change> = Vec.new(),
+    previous: i64 = 0,
+}
+
+struct VersionHistory {
+    /// La de número más alto, primero.
+    versions: Vec<Version> = Vec.new(),
+    /// Cuántas de las que ya no se usan guarda el clúster (`revisionHistoryLimit`).
+    limit: i64 = 10,
+}
+
+/// Lo último que ha cambiado en una carga, y sus marcas.
+struct LatestVersion {
+    kind: Kind,
+    r#namespace: str,
+    name: str,
+    version: Version,
+    marks: Vec<VersionMark>,
+}
+
+/// Un cambio de versión en el tiempo, para señalarlo en un trazo de Latido.
+@derive(Eq)
+struct VersionMark {
+    at: i64,
+    revision: i64,
+    image: str,
+}
+
+/// Cuándo empezó cada versión, de la más vieja a la más nueva. Si se volvió a una y no se sabe cuándo, esa vez no sale.
+fn version_marks(h: VersionHistory) -> Vec<VersionMark> {
+    let out: Vec<VersionMark> = Vec.new()
+    for v in h.versions {
+        // Al crearla tenía su primer número, que de una a la que se ha vuelto puede no saberse.
+        let first = if v.was.len() > 0 { v.was[0] } else if v.returned { 0 } else { v.number }
+        if v.created_at != 0 && first != 0 { out.push(VersionMark { at: v.created_at, revision: first, image: v.image.clone() }) }
+        if v.back_at != 0 { out.push(VersionMark { at: v.back_at, revision: v.number, image: v.image.clone() }) }
+    }
+    out.sort_by { (a: VersionMark, b: VersionMark) -> std.Ordering => a.at.cmp(b.at).then(a.revision.cmp(b.revision)) }
+    out
+}
+
+/// Desde cuándo está en marcha, para ordenar.
+fn Version.since(v: Version) -> i64 { std.num.max(std.num.max(v.back_at, v.back_after), v.created_at) }
+
+/// Una carga, con lo que hace falta para saber cuál de sus versiones es la que se pide.
+struct Asked {
+    r#namespace: str,
+    name: str,
+    uid: str,
+    template: std.json.Value,
+    limit: i64,
+    /// En un StatefulSet, la versión que se pide y la de los pods que aún no se han cambiado, con cuántos hay de cada.
+    update: str,
+    updated: u32,
+    old: str,
+    old_pods: u32,
+}
+
+/// Junta las versiones de una carga. De las `depth` primeras se mira qué cambió.
+fn history_of(kind: Kind, w: Asked, move versions: Vec<Version>, depth: u64) -> VersionHistory {
+    versions.sort_by { (a: Version, b: Version) -> std.Ordering => b.number.cmp(a.number) }
+    mark_current(kind, w, mut versions)
+    if kind != .Deployment { find_returned(mut versions) }
+    for i in 0..std.num.min(depth, versions.len()) {
+        let .Some((at, number)) = version_before(versions, i) else { continue }
+        let changes = template_changes(versions[at].template, versions[i].template)
+        versions[i].changes = changes
+        if versions[i].returned { versions[i].back_after = versions[at].created_at }
+        versions[i].previous = number
+    }
+    VersionHistory { versions, limit: w.limit }
+}
+
+/// La que se pide es la que tiene su misma plantilla, no la de número más alto. Si no la tiene ninguna, el clúster aún no
+/// la ha creado.
+fn mark_current(kind: Kind, w: Asked, mut versions: Vec<Version>) {
+    let found: Option<u64> = .None
+    for i in 0..versions.len() {
+        let v = versions[i]
+        if found is .None && (if w.update != "" { v.object == w.update } else { template_changes(v.template, w.template).len() == 0 }) { found = .Some(i) }
+    }
+    if kind == .StatefulSet { for v in mut versions { if v.object == w.old { v.pods = .Some(w.old_pods) } } }
+    let .Some(i) = found else { return }
+    versions[i].current = true
+    // Un ReplicaSet dice él mismo cuántos tiene.
+    if kind != .Deployment { versions[i].pods = .Some(w.updated) }
+}
+
+/// Un ControllerRevision no dice que se ha vuelto a él, pero se nota: es más viejo que otro de número más bajo. Lo único que
+/// cambia en él desde que se crea es el número, así que su última escritura es de entonces.
+fn find_returned(mut versions: Vec<Version>) {
+    for i in 0..versions.len() {
+        let newest: i64 = 0
+        for j in i + 1..versions.len() { newest = std.num.max(newest, versions[j].created_at) }
+        let v = versions[i].clone()
+        if newest <= v.created_at { versions[i].back_at = 0; continue }
+        versions[i].returned = true
+        if v.back_at < newest { versions[i].back_at = 0 }
+    }
+}
+
+/// La de antes de la `i`, y qué número tenía entonces: puede ser una a la que luego se volvió, y ahora tiene otro.
+fn version_before(versions: Vec<Version>, i: u64) -> Option<(u64, i64)> {
+    let wanted = versions[i].number - 1
+    for j in 0..versions.len() { if j != i && (versions[j].number == wanted || versions[j].was.contains(wanted)) { return .Some((j, wanted)) } }
+    if i + 1 < versions.len() { .Some((i + 1, versions[i + 1].number)) } else { .None }
+}
+
+/// La más vieja que se guarda, si antes hubo otras: 0 si están todas.
+fn VersionHistory.oldest_kept(h: VersionHistory) -> i64 {
+    if h.versions.len() == 0 { return 0 }
+    let out = h.versions[h.versions.len() - 1].number
+    for v in h.versions { for n in v.was { out = std.num.min(out, n) } }
+    if out <= 1 { 0 } else { out }
+}
+
+// Del JSON.
+
+fn parse_asked(kind: Kind, json: str) -> Vec<Asked> fails { ParseError } {
+    let body: ApiList<ApiAsked> = decode_list<ApiAsked>(json)?
+    let out: Vec<Asked> = Vec.new()
+    for item in body.items.all {
+        let meta = item.metadata ?? ApiVersionMeta {}
+        let spec = item.spec ?? ApiAskedSpec {}
+        let status = item.status ?? ApiAskedStatus {}
+        out.push(Asked {
+            r#namespace: meta.r#namespace ?? "", name: meta.name ?? "", uid: meta.uid ?? "",
+            template: spec.template ?? std.json.Value.Null, limit: spec.revisionHistoryLimit ?? 10,
+            update: if kind == .StatefulSet { status.updateRevision ?? "" } else { "" },
+            updated: status.updatedNumberScheduled ?? (status.updatedReplicas ?? 0),
+            old: status.currentRevision ?? "", old_pods: status.currentReplicas ?? 0,
+        })
+    }
+    out
+}
+
+/// Las versiones de la página, cada una con el `uid` de su dueño. Las que no son de nadie o no tienen número no cuentan.
+fn parse_versions(json: str) -> Vec<(str, Version)> fails { ParseError } {
+    let body: ApiList<ApiVersion> = decode_list<ApiVersion>(json)?
+    let out: Vec<(str, Version)> = Vec.new()
+    for item in body.items.all {
+        let meta = item.metadata ?? ApiVersionMeta {}
+        let notes: std.Map<str, str> = meta.annotations ?? std.Map.new()
+        let number = item.revision ?? whole_number(notes.lookup_str("deployment.kubernetes.io/revision") ?? "")
+        let owner = ""
+        for o in meta.ownerReferences ?? Vec.new() { if o.controller ?? false { owner = o.uid.clone() ?? "" } }
+        if number == 0 || owner == "" { continue }
+        let was = [whole_number(n) for n in std.text.split(notes.lookup_str("deployment.kubernetes.io/revision-history") ?? "", ",") if whole_number(n) != 0]
+        let written: i64 = 0
+        for m in meta.managedFields ?? Vec.new() { written = std.num.max(written, seconds(m.time)) }
+        let template = version_template(item)
+        out.push((owner, Version {
+            object: meta.name ?? "", number, returned: was.len() > 0, was, created_at: seconds(meta.creationTimestamp),
+            // Solo vale para un ControllerRevision: ver `find_returned`.
+            back_at: if item.revision is .Some(_) { written } else { 0 },
+            pods: if item.status is .Some(status) { status.replicas } else { .None },
+            image: template_images(template), cause: notes.lookup_str("kubernetes.io/change-cause") ?? "", template,
+        }))
+    }
+    out
+}
+
+/// Está en `spec.template` y, en un ControllerRevision, dentro de `data`.
+fn version_template(v: ApiVersion) -> std.json.Value {
+    let spec: Option<std.json.Value> = if v.data is .Some(data) { member(data, "spec") } else { v.spec.clone() }
+    if spec is .Some(x) { member(x, "template") ?? std.json.Value.Null } else { .Null }
+}
+
+fn member(v: std.json.Value, key: str) -> Option<std.json.Value> { if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None } }
+
+fn template_images(template: std.json.Value) -> str {
+    let out: Vec<str> = Vec.new()
+    if template.get_view("spec") is .Some(spec) && spec.get_view("containers") is .Some(.List { items }) {
+        for c in items.view_of() { out.push(short_image(text_at(c, "image"))) }
+    }
+    std.text.join(out, ", ")
+}
+
+@derive(std.Json)
+struct ApiVersionMeta {
+    name: Option<str> = .None,
+    @std.Json(rename: "namespace") r#namespace: Option<str> = .None,
+    uid: Option<str> = .None,
+    creationTimestamp: Option<str> = .None,
+    annotations: Option<std.Map<str, str>> = .None,
+    ownerReferences: Option<Vec<ApiVersionOwner>> = .None,
+    managedFields: Option<Vec<ApiManaged>> = .None,
+}
+
+@derive(std.Json)
+struct ApiVersionOwner {
+    uid: Option<str> = .None,
+    controller: Option<bool> = .None,
+}
+
+@derive(std.Json)
+struct ApiVersion {
+    metadata: Option<ApiVersionMeta> = .None,
+    /// De un ReplicaSet.
+    spec: Option<std.json.Value> = .None,
+    status: Option<ApiVersionStatus> = .None,
+    /// De un ControllerRevision.
+    revision: Option<i64> = .None,
+    data: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+struct ApiVersionStatus {
+    replicas: Option<u32> = .None,
+}
+
+@derive(std.Json)
+struct ApiAsked {
+    metadata: Option<ApiVersionMeta> = .None,
+    spec: Option<ApiAskedSpec> = .None,
+    status: Option<ApiAskedStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiAskedSpec {
+    template: Option<std.json.Value> = .None,
+    revisionHistoryLimit: Option<i64> = .None,
+}
+
+@derive(std.Json)
+struct ApiAskedStatus {
+    updateRevision: Option<str> = .None,
+    currentRevision: Option<str> = .None,
+    updatedReplicas: Option<u32> = .None,
+    currentReplicas: Option<u32> = .None,
+    updatedNumberScheduled: Option<u32> = .None,
+}

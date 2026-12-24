@@ -1,0 +1,92 @@
+/// Tests de las versiones de una carga: cuál es la que se pide, qué cambió en cada una y qué falta.
+namespace venule
+
+fn template_json(image: str) -> str { r#"{"metadata":{"labels":{"app":"x"}},"spec":{"containers":[{"name":"app","image":"IMAGE"}]}}"#.replace("IMAGE", image) }
+
+/// Un ReplicaSet de la carga `u1`, creado en el minuto `minute`. `was` son sus números de antes.
+fn replicaset_json(number: u64, was: str, image: str, minute: u64) -> str {
+    r#"{"metadata":{"name":"web-NUMBER","creationTimestamp":"2026-12-24T10:MIN:00Z","annotations":{"deployment.kubernetes.io/revision":"NUMBER","deployment.kubernetes.io/revision-history":"WAS","kubernetes.io/change-cause":"causa NUMBER"},"ownerReferences":[{"kind":"Deployment","uid":"u1","controller":true}]},"spec":{"replicas":1,"template":TEMPLATE},"status":{"replicas":2}}"#
+        .replace("NUMBER", "$number").replace("MIN", two_digits(minute)).replace("WAS", was).replace("TEMPLATE", template_json(image).replace(r#""app":"x""#, r#""app":"x","pod-template-hash":"$number""#))
+}
+
+/// Un ControllerRevision, con la hora de su última escritura.
+fn revision_json(number: u64, image: str, minute: u64, written: u64) -> str {
+    r#"{"metadata":{"name":"redis-IMAGE","creationTimestamp":"2026-12-24T10:MIN:00Z","managedFields":[{"time":"2026-12-24T10:WRITTEN:00Z"}],"ownerReferences":[{"uid":"u1","controller":true}]},"revision":NUMBER,"data":{"spec":{"template":TEMPLATE}}}"#
+        .replace("NUMBER", "$number").replace("MIN", two_digits(minute)).replace("WRITTEN", two_digits(written))
+        .replace("TEMPLATE", template_json(image).replace(r#"{"metadata""#, r#"{"$patch":"replace","metadata""#)).replace("redis-IMAGE", "redis-$image")
+}
+
+fn asked_json(image: str, more: str) -> str {
+    r#"{"items":[{"metadata":{"name":"web","namespace":"tienda","uid":"u1"},"spec":{"revisionHistoryLimit":3,"template":TEMPLATE},"status":{MORE}}]}"#
+        .replace("TEMPLATE", template_json(image)).replace("MORE", more)
+}
+
+fn versions_of(items: Vec<str>) -> Vec<Version> fails { ParseError } {
+    [v.1.clone() for v in parse_versions(r#"{"items":[ALL]}"#.replace("ALL", std.text.join(items, ",")))?]
+}
+
+fn history_from(kind: Kind, image: str, more: str, items: Vec<str>) -> VersionHistory fails { ParseError } {
+    history_of(kind, parse_asked(kind, asked_json(image, more))?[0], versions_of(items)?, 100)
+}
+
+/// Cada versión: número, si es la actual, con cuál se compara y qué imagen cambió.
+fn versions_said(h: VersionHistory) -> str {
+    let out: Vec<str> = Vec.new()
+    for v in h.versions {
+        let changed = std.text.join([value_said(c.before) for c in v.changes], ",")
+        out.push("${v.number}${if v.current { "*" } else { "" }}${if v.returned { " vuelta" } else { "" }} ${v.image} <${v.previous} $changed".trim())
+    }
+    std.text.join(out, "|")
+}
+
+test "a deployment: number, image, pods, cause, what changed and which one is asked for" {
+    let h = history_from(.Deployment, "web:3", "", [replicaset_json(2, "", "web:2", 20), replicaset_json(3, "", "web:3", 30), replicaset_json(1, "", "web:1", 10)])?
+    assert versions_said(h) == "3* web:3 <2 web:2|2 web:2 <1 web:1|1 web:1 <0"
+    assert h.versions[0].pods == .Some(2) && h.versions[0].cause == "causa 3" && h.versions[0].created_at == 1_798_106_400 + 1800
+    assert h.limit == 3 && h.oldest_kept() == 0
+}
+
+test "after a rollback the version keeps its old numbers, and the one in between compares with what it was" {
+    // 1, 2 y 3; se vuelve a la 2, que pasa a ser la 4.
+    let h = history_from(.Deployment, "web:2", "", [replicaset_json(1, "", "web:1", 10), replicaset_json(3, "", "web:3", 30), replicaset_json(4, "2", "web:2", 20)])?
+    assert versions_said(h) == "4* vuelta web:2 <3 web:3|3 web:3 <2 web:2|1 web:1 <0"
+    assert h.oldest_kept() == 0
+    // La vuelta no tiene hora: no se inventa una marca.
+    assert [m.revision for m in version_marks(h)] == [1i64, 2, 3]
+    // Pero fue después de crearse la 3, y con eso se ordena.
+    assert h.versions[0].since() == h.versions[1].created_at
+}
+
+test "the current one is the one with the same template, not the highest number" {
+    let old: Vec<str> = [replicaset_json(1, "", "web:1", 10), replicaset_json(2, "", "web:2", 20)]
+    assert versions_said(history_from(.Deployment, "web:1", "", old.clone())?) == "2 web:2 <1 web:1|1* web:1 <0"
+    // Lo que se acaba de pedir aún no tiene versión: ninguna es la actual.
+    assert !(history_from(.Deployment, "web:9", "", old)?.versions.any { v => v.current })
+}
+
+test "versions the cluster has deleted are noticed" {
+    let h = history_from(.Deployment, "web:9", "", [replicaset_json(9, "", "web:9", 40), replicaset_json(6, "", "web:6", 30)])?
+    assert versions_said(h) == "9* web:9 <6 web:6|6 web:6 <0" && h.oldest_kept() == 6
+}
+
+test "a statefulset halfway through: the one asked for, the old one and the pods of each" {
+    let status = r#""updateRevision":"redis-r:2","currentRevision":"redis-r:1","updatedReplicas":1,"currentReplicas":2"#
+    let h = history_from(.StatefulSet, "r:2", status, [revision_json(1, "r:1", 10, 10), revision_json(2, "r:2", 20, 20)])?
+    assert versions_said(h) == "2* r:2 <1 r:1|1 r:1 <0"
+    assert h.versions[0].pods == .Some(1) && h.versions[1].pods == .Some(2)
+}
+
+test "a daemonset, and a rollback seen by its dates" {
+    // Se crean la 1, la 2 y la 3, y a las 10:40 se vuelve a la 1, que pasa a ser la 4.
+    let h = history_from(.DaemonSet, "a:1", r#""updatedNumberScheduled":6"#, [revision_json(2, "a:2", 20, 20), revision_json(4, "a:1", 10, 40), revision_json(3, "a:3", 30, 30)])?
+    assert versions_said(h) == "4* vuelta a:1 <3 a:3|3 a:3 <2 a:2|2 a:2 <0"
+    assert h.versions[0].back_at == 1_798_106_400 + 2400 && h.versions[0].pods == .Some(6) && h.versions[1].back_at == 0
+    // La 1 de entonces ya no se sabe que era ella, así que solo cuenta la vuelta.
+    assert [(m.revision, m.at - 1_798_106_400) for m in version_marks(h)] == [(2i64, 1200i64), (3, 1800), (4, 2400)]
+}
+
+test "what is not a version of anybody is left out" {
+    assert parse_versions(r#"{"items":[{},{"metadata":{"name":"suelto"}},{"metadata":{"name":"x","ownerReferences":[{"uid":"u","controller":true}]},"revision":0}]}"#)?.len() == 0
+    let h = history_of(.Deployment, parse_asked(.Deployment, r#"{"items":[{}]}"#)?[0], Vec.new(), 100)
+    assert h.versions.len() == 0 && h.oldest_kept() == 0 && version_marks(h).len() == 0
+}

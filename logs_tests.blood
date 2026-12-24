@@ -1,0 +1,256 @@
+/// Tests del búfer de los logs, del orden de las horas, de los filtros y de por dónde va el usuario.
+namespace venule
+
+/// Una línea del segundo `at`, con su orden de llegada.
+fn line_at(at: i64, seq: u64, text: str) -> LogLine {
+    LogLine { seq, at: at * 1_000_000_000, ..read_line(text, 0, 0) }
+}
+
+/// `n` líneas seguidas desde el segundo `from`: `línea 0`, `línea 1`…
+fn some_lines(from: i64, n: u64) -> Vec<LogLine> { [line_at(from + i.to_i64(), i, "línea $i") for i in 0..n] }
+
+fn texts_in(b: LogBuffer) -> str { std.text.join([l.text.clone() for l in b.lines], " ") }
+
+/// Unos logs abiertos con estas líneas ya puestas.
+fn with_lines(move lines: Vec<LogLine>) -> Logs {
+    let l = Logs {}
+    l.put(move lines)
+    l
+}
+
+/// 10 líneas a la vista, de 40 columnas.
+const FIT: LogFit = LogFit { cols: 40, height: 10.0 * LOG_ROW_H }
+
+/// La primera y la última línea que se ven, con lo que asoma por arriba.
+fn seen(l: Logs) -> str {
+    let top = l.top(FIT)
+    let last = l.last_seen(FIT)
+    "${l.line(top.place).text}+${(top.off / LOG_ROW_H).to_u64()}..${l.line(last).text}"
+}
+
+test "lines from several pods end up in the order of their times" {
+    let b = LogBuffer {}
+    let _ = b.add([line_at(1, 0, "a1"), line_at(4, 1, "a4")])
+    assert b.add([line_at(5, 2, "b5")]) == 2
+    // La que llega tarde va a su sitio, y dice desde dónde ha cambiado.
+    assert b.add([line_at(2, 3, "c2"), line_at(4, 4, "c4")]) == 1
+    assert texts_in(b) == "a1 c2 a4 c4 b5"
+}
+
+test "the buffer keeps 50000 lines, drops the oldest and counts them" {
+    let b = LogBuffer {}
+    let _ = b.add(some_lines(0, 49_999))
+    assert b.lines.len() == 49_999 && b.base == 0
+    let _ = b.add([line_at(60_000, 0, "x"), line_at(60_001, 1, "y"), line_at(60_002, 2, "z")])
+    assert b.lines.len() == LOG_LINES_MAX && b.base == 2
+    assert b.lines[0].text == "línea 2" && b.lines[LOG_LINES_MAX - 1].text == "z"
+}
+
+test "the buffer never holds more than 32 MB" {
+    let b = LogBuffer {}
+    let long = std.text.repeat("x", LOG_LINE_MAX)
+    for i in 0..50u64 {
+        let _ = b.add([line_at((i * 100 + j).to_i64(), 0, long) for j in 0..100u64])
+        assert b.bytes <= LOG_BYTES_MAX
+    }
+    let held: u64 = 0
+    for l in b.lines { held += l.text.len }
+    assert held <= LOG_BYTES_MAX && held > LOG_BYTES_MAX * 9 / 10
+    assert b.lines.len() + b.base == 5_000
+}
+
+test "lines wait a moment so that a slow pod gets in before them" {
+    let q = LogSorter {}
+    let ms: u64 = 1_000_000
+    q.take([line_at(10, 0, "a10")], 1_000 * ms)
+    assert q.ready(1_000 * ms, 2).len() == 0
+    q.take([line_at(9, 1, "b9")], 1_100 * ms)
+    let out = q.ready(1_000 * ms + REORDER_NS, 2)
+    assert std.text.join([l.text.clone() for l in out], " ") == "b9 a10"
+    assert !q.waiting()
+    // Con un solo contenedor no hay a quién esperar.
+    q.take([line_at(11, 2, "a11")], 2_000 * ms)
+    assert q.ready(2_000 * ms, 1).len() == 1
+}
+
+test "following shows the end, and scrolling up stops it and counts what is new" {
+    let l = with_lines(some_lines(0, 100))
+    assert l.follow && seen(l) == "línea 90+0..línea 99"
+    l.scroll(0.0 - 3.0 * LOG_ROW_H, FIT)
+    assert !l.follow && seen(l) == "línea 87+0..línea 96"
+    l.put(some_lines(200, 5))
+    assert seen(l) == "línea 87+0..línea 96" && l.fresh == 5
+    l.go(.End, false, FIT)
+    assert l.follow && l.fresh == 0
+    l.put(some_lines(300, 1))
+    assert l.top(FIT).place == 96
+}
+
+test "scrolling down to the end follows again" {
+    let l = with_lines(some_lines(0, 100))
+    l.scroll(0.0 - 50.0, FIT)
+    assert !l.follow
+    l.scroll(100_000.0, FIT)
+    assert l.follow
+    l.scroll(-100_000.0, FIT)
+    assert !l.follow && seen(l) == "línea 0+0..línea 9"
+}
+
+test "with few lines there is nothing to scroll" {
+    let l = with_lines(some_lines(0, 4))
+    assert seen(l) == "línea 0+0..línea 3"
+    l.scroll(-100.0, FIT)
+    assert l.follow
+}
+
+test "what is being read stays in place while old lines are dropped" {
+    let l = with_lines(some_lines(0, LOG_LINES_MAX))
+    l.go(.Home, false, FIT)
+    l.scroll(100.0 * LOG_ROW_H, FIT)
+    assert seen(l) == "línea 100+0..línea 109"
+    l.put(some_lines(60_000, 50))
+    assert seen(l) == "línea 100+0..línea 109" && l.buffer.base == 50
+    // Cuando se tira también lo que se leía, lo más viejo que queda.
+    l.put(some_lines(70_000, 100))
+    assert seen(l) == "línea 150+0..línea 159"
+}
+
+test "a wrapped line takes the rows it needs" {
+    let l = with_lines([line_at(1, 0, std.text.repeat("x", 100)), line_at(2, 1, "corta"), line_at(3, 2, std.text.repeat("ñ", 80))])
+    l.wrap = true
+    assert l.rows_at(0, 40) == 3 && l.rows_at(1, 40) == 1 && l.rows_at(2, 40) == 2
+    assert l.rows_at(0, 1000) == 1
+    l.wrap = false
+    assert l.rows_at(0, 40) == 1
+    // Una cortada lleva un renglón más, que dice lo que falta.
+    let cut = with_lines([LogLine { lost: 9, ..line_at(1, 0, "x") }])
+    assert cut.rows_at(0, 40) == 2
+    assert text_rows("", 0, 10).len() == 1
+    let wide = read_line("日本日本", 0, 0)
+    // No cabe media letra: tres columnas llevan una de dos.
+    assert text_rows(wide.text, wide.width, 3).len() == 4
+}
+
+test "searching counts, goes around and comes back" {
+    let l = with_lines(some_lines(0, 100))
+    l.search("LÍNEA 1")
+    assert l.hits.len() == 0
+    l.search("nea 1")
+    assert l.hits.len() == 11 && l.hit_number() == 0
+    // Hacia delante desde lo que se ve, que es el final: da la vuelta.
+    l.next_hit(false, FIT)
+    assert l.hit_number() == 1 && !l.follow && seen(l).starts_with("línea 0+0")
+    l.next_hit(false, FIT)
+    assert l.hit_number() == 2
+    l.next_hit(true, FIT)
+    l.next_hit(true, FIT)
+    assert l.hit_number() == 11
+    l.put([line_at(500, 0, "línea 1000")])
+    assert l.hits.len() == 12 && l.hit_number() == 11
+    l.search("")
+    assert l.hits.len() == 0 && l.count() == 101
+}
+
+test "filters hide the other lines and combine" {
+    let l = with_lines([line_at(1, 0, "GET /a 200"), line_at(2, 1, "ERROR falta a"), line_at(3, 2, "ERROR otra"), line_at(4, 3, "GET /b")])
+    l.sift(true, false, FIT)
+    assert l.count() == 2 && l.line(0).text == "ERROR falta a"
+    l.search("falta")
+    assert l.count() == 2 && l.hits.len() == 1
+    l.sift(true, true, FIT)
+    assert l.count() == 1
+    l.sift(false, true, FIT)
+    l.search("GET")
+    assert l.count() == 2
+    l.put([line_at(5, 4, "GET /c"), line_at(6, 5, "nada")])
+    assert l.count() == 3 && l.line(2).text == "GET /c"
+    // Con una búsqueda vacía no se esconde nada.
+    l.search("")
+    assert l.count() == 6
+}
+
+test "filtering keeps the place" {
+    let l = with_lines([line_at(i.to_i64(), i, if i % 10 == 0 { "ERROR $i" } else { "bien $i" }) for i in 0..1000u64])
+    l.go(.Home, false, FIT)
+    l.scroll(500.0 * LOG_ROW_H, FIT)
+    l.sift(true, false, FIT)
+    assert l.line(l.top(FIT).place).text == "ERROR 500"
+    l.sift(false, false, FIT)
+    assert l.line(l.top(FIT).place).text == "ERROR 500"
+}
+
+test "the name of the pod is also searched" {
+    let l = with_lines([LogLine { who: 1, ..line_at(1, 0, "hola") }, line_at(2, 1, "hola")])
+    l.board.sources = [LogSource { pod: "web-a", label: "aaa" }, LogSource { pod: "web-b", label: "x7k2p" }]
+    l.search("X7K")
+    assert l.hits.len() == 1
+}
+
+test "the keyboard moves a line, shift selects and it is copied as it is seen" {
+    let l = with_lines(some_lines(0, 100))
+    l.go(.Up, false, FIT)
+    assert l.is_selected(l.line(99)) && !l.is_selected(l.line(98)) && !l.follow
+    l.go(.Up, true, FIT)
+    l.go(.Up, true, FIT)
+    assert l.selected_text(0) == "00:01:37 línea 97\n00:01:38 línea 98\n00:01:39 línea 99"
+    l.times = .Hidden
+    assert l.selected_text(0) == "línea 97\nlínea 98\nlínea 99"
+    for _ in 0..20u64 { l.go(.Up, false, FIT) }
+    assert seen(l) == "línea 77+0..línea 86"
+    l.go(.PageUp, false, FIT)
+    assert l.is_selected(l.line(67)) && l.top(FIT).place == 67
+    l.go(.Home, false, FIT)
+    assert seen(l) == "línea 0+0..línea 9"
+}
+
+test "without a selection, what is copied is what is seen" {
+    let l = with_lines(some_lines(0, 100))
+    l.times = .Hidden
+    let text = l.copied(FIT, 0)
+    assert text.0.starts_with("línea 90\n") && text.0.ends_with("\nlínea 99") && text.1 == 10
+}
+
+test "a JSON line unfolds in place and what is below moves down" {
+    let l = with_lines([line_at(1, 0, r#"{"a":1,"b":2}"#), line_at(2, 1, "fin")])
+    l.fold(l.line(0).key())
+    assert l.rows_at(0, 40) == 4
+    l.fold(l.line(1).key())
+    assert l.rows_at(1, 40) == 1
+    l.fold(l.line(0).key())
+    assert l.rows_at(0, 40) == 1
+}
+
+test "the saved file has every line, its whole time and its pod" {
+    let l = with_lines([LogLine { who: 1, ..read_line("2026-12-24T18:45:00.120Z \u{1b}[31mhola\u{1b}[0m", 0, 0) }])
+    l.board.sources = [LogSource { pod: "web-a" }, LogSource { pod: "web-b", container: "app" }]
+    assert l.whole_text() == "2026-12-24T18:45:00.120Z web-b app hola\n"
+}
+
+test "going to a match under a huge line leaves it in view" {
+    let l = with_lines([line_at(1, 0, std.text.repeat("x", 9_000)), line_at(2, 1, "aquí"), line_at(3, 2, "fin")])
+    for i in 0..40u64 { l.put([line_at(10 + i.to_i64(), 3 + i, "más")]) }
+    l.search("aqu")
+    l.next_hit(false, FIT)
+    let top = l.top(FIT)
+    assert top.place == 0 && l.last_seen(FIT) > 1
+    // Hacia la mitad: 4 renglones de la enorme por encima.
+    assert l.height_at(0, FIT) - top.off == 4.0 * LOG_ROW_H
+}
+
+test "what was selected and has been dropped is not copied as something else" {
+    let l = with_lines(some_lines(0, LOG_LINES_MAX))
+    l.go(.Home, false, FIT)
+    l.select(l.line(0).key(), false)
+    l.select(l.line(3).key(), true)
+    l.put(some_lines(60_000, 2))
+    l.times = .Hidden
+    assert l.selected_text(0) == "línea 2\nlínea 3"
+    l.put(some_lines(70_000, 50))
+    assert l.selected is .None
+}
+
+test "the saved file has no foreign names as they come" {
+    let l = with_lines([line_at(1, 0, "hola")])
+    l.board.sources = [LogSource { pod: "a\n2026 b", container: "c\u{1b}[31m" }]
+    assert std.text.lines(l.whole_text()).len() == 1 && !l.whole_text().contains("\u{1b}")
+}

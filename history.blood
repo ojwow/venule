@@ -1,0 +1,771 @@
+/// El historial de Latido: qué se ha visto de cada carga y cuándo, y cómo se escribe. Aquí no hay ni
+/// disco ni ventana: el archivo está en `history_file.blood`.
+///
+/// Todo son apuntes (`Entry`), y lo mismo sirve para el archivo, para la ventana y para leerlo otra vez.
+/// Hay dos cosas aparte: qué ratos se ha estado leyendo cada lista (`Cover`) y qué se vio (`Mark`), que
+/// solo se apunta cuando cambia. Un rato sin leer es un hueco, digan lo que digan los apuntes de antes.
+namespace venule
+
+/// Lo que se guarda.
+const KEPT_SECS: i64 = 7 * 86_400
+/// Con una hora anterior a 2025, el reloj del PC está mal: no se apunta nada.
+const EARLIEST: i64 = 1_735_689_600
+/// Ni una posterior a 2100, que solo puede salir de un archivo estropeado.
+const LATEST: i64 = 4_102_444_800
+
+/// De las que se apunta cuándo se han leído, y la letra de cada una en el archivo. Las ejecuciones de los
+/// CronJobs salen de sus Jobs. Lo que usan los nodos se apunta con ellos, pero llega por su lado: sus ratos también.
+const TRACKED: [ListKind; 6] = [.Deployments, .StatefulSets, .DaemonSets, .Jobs, .Nodes, .NodeUsage]
+const LETTERS: [u8; 6] = ['D', 'S', 'A', 'J', 'N', 'U']
+
+fn index_in<T: std.Eq + std.Copy>(all: [T], x: T) -> Option<u64> {
+    for i in 0..all.len { if all[i] == x { return .Some(i) } }
+    .None
+}
+
+/// El sitio de una lista en `TRACKED`, si está.
+fn track_of(list: ListKind) -> Option<u64> { index_in(TRACKED, list) }
+
+/// Cómo estaba algo.
+@derive(Copy, Eq)
+enum Seen {
+    Replicas { ready: u32, desired: u32, health: Health },
+    /// Los usos, en tanto por ciento; `.None` si no se sabían.
+    Node { memory: Option<u8>, cpu: Option<u8>, health: Health },
+    /// Ya no estaba.
+    Gone,
+}
+
+/// Desde cuándo estaba así.
+@derive(Copy, Eq)
+struct Mark {
+    at: i64,
+    seen: Seen,
+}
+
+/// Un rato en el que la lista se ha leído sin fallar, con los dos extremos dentro.
+@derive(Copy, Eq)
+struct Cover {
+    since: i64,
+    to: i64,
+}
+
+/// Una ejecución acabada de un CronJob.
+@derive(Copy, Eq)
+struct Run {
+    start: i64,
+    end: i64,
+    ok: bool,
+}
+
+/// `key` es la letra de la lista, el namespace y el nombre: `D tienda pagos-api`.
+@derive(Eq)
+enum Entry {
+    /// La lista se ha leído con normalidad entre las dos horas.
+    Read { track: u64, since: i64, at: i64 },
+    /// Se empieza de cero con una lista: lo que no vuelva a salir ya no está. Si es antes de lo último
+    /// apuntado, el reloj del PC ha retrocedido, y lo posterior se tira.
+    Start { track: u64, at: i64 },
+    Marked { key: str, mark: Mark },
+    Ran { key: str, run: Run },
+}
+
+fn track_key(track: u64, ns: str, name: str) -> str {
+    let place = if ns == "" { "-" } else { ns }
+    let out = std.bytes.Bytes.with_capacity(place.len + name.len + 3)
+    out.push_byte(LETTERS[track])
+    out.push_byte(' ')
+    out.push_str(place)
+    out.push_byte(' ')
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+/// Un nombre que cabe en una línea. Los de Kubernetes caben siempre.
+fn writable(name: str) -> bool { name != "" && std.text.find_byte_from(name, 0) { c => c <= ' ' || c == 127 } is .None }
+
+fn one_per_track<T>() -> Vec<std.Map<str, T>> {
+    let out: Vec<std.Map<str, T>> = Vec.new()
+    for _ in 0..TRACKED.len { out.push(std.Map.new()) }
+    out
+}
+
+struct History {
+    /// Uno por cada lista de `TRACKED`, por orden y sin tocarse.
+    covers: Vec<Vec<Cover>> = [Vec.new(), Vec.new(), Vec.new(), Vec.new(), Vec.new(), Vec.new()],
+    /// Los cambios de cada cosa, por orden.
+    marks: Vec<std.Map<str, Vec<Mark>>> = one_per_track<Vec<Mark>>(),
+    /// Las ejecuciones de cada CronJob, según acabaron.
+    runs: std.Map<str, Vec<Run>> = std.Map.new(),
+    /// Lo que se da de quien no tiene ninguna.
+    no_runs: Vec<Run> = Vec.new(),
+}
+
+fn History.apply(mut h: History, move e: Entry) {
+    match move e {
+        .Read { track, since, at } => add_cover(mut h.covers[track], since, at),
+        .Start { track, at } => {
+            cut_covers(mut h.covers[track], at)
+            // Cerrar Venule y abrirla enseguida no es un hueco.
+            let i = h.covers[track].len()
+            if i > 0 && at - h.covers[track][i - 1].to <= max_silence(TRACKED[track]) { h.covers[track][i - 1].to = at }
+            h.marks[track].for_each_mut { _key, mut list =>
+                while list.len() > 0 && list[list.len() - 1].at > at { list.truncate(list.len() - 1) }
+                if list.len() > 0 { add_mark(mut list, Mark { at, seen: .Gone }) }
+            }
+        },
+        .Marked { key, mark } => {
+            let track = track_of_letter(std.text.byte(key, 0)) ?? 0
+            let i = h.marks[track].ensure(move key, Vec.new())
+            h.marks[track].with_value_mut(i) { mut list => add_mark(mut list, mark) }
+        },
+        .Ran { key, run } => {
+            let i = h.runs.ensure(move key, Vec.new())
+            h.runs.with_value_mut(i) { mut list => add_run(mut list, run) }
+        },
+    }
+}
+
+fn track_of_letter(letter: u8) -> Option<u64> { index_in(LETTERS, letter) }
+
+fn add_cover(mut covers: Vec<Cover>, since: i64, to: i64) {
+    let new = Cover { since, to: std.num.max(since, to) }
+    // Lo normal es alargar el último.
+    while covers.len() > 0 {
+        let last = covers[covers.len() - 1]
+        if last.to < new.since { break }
+        new = Cover { since: std.num.min(last.since, new.since), to: std.num.max(last.to, new.to) }
+        covers.truncate(covers.len() - 1)
+    }
+    covers.push(new)
+}
+
+fn cut_covers(mut covers: Vec<Cover>, at: i64) {
+    while covers.len() > 0 && covers[covers.len() - 1].since > at { covers.truncate(covers.len() - 1) }
+    let last = covers.len()
+    if last > 0 && covers[last - 1].to > at { covers[last - 1].to = at }
+}
+
+fn add_mark(mut marks: Vec<Mark>, m: Mark) {
+    while marks.len() > 0 && marks[marks.len() - 1].at >= m.at { marks.truncate(marks.len() - 1) }
+    if marks.len() > 0 && marks[marks.len() - 1].seen == m.seen { return }
+    marks.push(m)
+}
+
+fn add_run(mut runs: Vec<Run>, run: Run) {
+    let i = runs.len()
+    while i > 0 && (runs[i - 1].end > run.end || (runs[i - 1].end == run.end && runs[i - 1].start > run.start)) { i -= 1 }
+    if i > 0 && runs[i - 1].end == run.end && runs[i - 1].start == run.start { return }
+    runs.insert(i, run) ?? ()
+}
+
+/// Olvida lo anterior a `before`, menos cómo estaba cada cosa entonces.
+fn History.forget(mut h: History, before: i64) {
+    for i in 0..TRACKED.len {
+        forget_covers(mut h.covers[i], before)
+        forget_marks(mut h.marks[i], before)
+    }
+    h.runs.for_each_mut { _key, mut list => forget_runs(mut list, before) }
+    h.runs.retain { _key, list => list.len() > 0 }
+}
+
+fn forget_covers(mut covers: Vec<Cover>, before: i64) {
+    covers.retain { c => c.to >= before }
+    if covers.len() > 0 && covers[0].since < before { covers[0].since = before }
+}
+
+fn forget_marks(mut all: std.Map<str, Vec<Mark>>, before: i64) {
+    all.for_each_mut { _key, mut list =>
+        let from = passed(list, before)
+        if from > 1 { list = list[from - 1..list.len()].to_vec() }
+        if list.len() == 1 && list[0].seen is .Gone { list.clear() }
+    }
+    all.retain { _key, list => list.len() > 0 }
+}
+
+fn forget_runs(mut runs: Vec<Run>, before: i64) {
+    let old: u64 = 0
+    while old < runs.len() && runs[old].end < before { old += 1 }
+    if old > 0 { runs = runs[old..runs.len()].to_vec() }
+}
+
+/// Cuántos cambios hay hasta la hora `at`, con ella dentro.
+fn passed(marks: [Mark], at: i64) -> u64 {
+    let low: u64 = 0
+    let high = marks.len
+    while low < high {
+        let mid = (low + high) / 2
+        if marks[mid].at <= at { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Desde cuándo hay algo apuntado; `.None` si no hay nada.
+fn History.started_at(h: History) -> Option<i64> {
+    let out: Option<i64> = .None
+    for covers in h.covers {
+        if covers.len() == 0 { continue }
+        let since = covers[0].since
+        if out is .Some(at) && at <= since { continue }
+        out = .Some(since)
+    }
+    out
+}
+
+/// Hasta cuándo vale lo último que se sabe de una lista: hasta ahora, si se sigue leyendo. Entre dos
+/// lecturas no falta nada; falta cuando no llega ninguna en mucho rato.
+fn History.live_until(h: History, track: u64, now: i64) -> i64 {
+    let covers = h.covers[track]
+    if covers.len() == 0 { return 0 }
+    let to = covers[covers.len() - 1].to
+    if now > to && now - to <= max_silence(TRACKED[track]) { now } else { to }
+}
+
+/// Lo que se ve en cada una de `count` columnas de `step` segundos, desde `from`: lo menos que tuvo listo en ella, para
+/// que una caída de un minuto se vea también cuando una columna son varios. `.None` si no se sabe nada, porque no
+/// se leía la lista o porque eso aún no existía. Un hueco tan ancho como una columna deja siempre alguna vacía. `live`
+/// es lo que dice `live_until`.
+fn History.ready_between(h: History, key: str, from: f64, step: f64, count: u64, live: i64) -> Vec<Option<Seen>> {
+    let out: Vec<Option<Seen>> = Vec.with_capacity(count)
+    let track = track_of_letter(std.text.byte(key, 0)) ?? 0
+    let covers = h.covers[track].view_of()
+    let known = h.marks[track].index_of_str_opt(key)
+    let none: Vec<Mark> = Vec.new()
+    let marks: [Mark] = if known is .Some(i) { h.marks[track].values_view()[i].view_of() } else { none.view_of() }
+    let c = first_cover(covers, from)
+    let next = passed(marks, std.f64.floor(from).to_i64())
+    for i in 0..count {
+        let start = from + step * i.to_f64()
+        let end = start + step
+        let worst: Option<Seen> = .None
+        while c < covers.len && cover_end(covers, c, live) < start { c += 1 }
+        let k = c
+        while k < covers.len && covers[k].since.to_f64() < end {
+            let open = std.f64.max(covers[k].since.to_f64(), start)
+            let close = std.f64.min(cover_end(covers, k, live), end)
+            // Cómo estaba al empezar el rato, y luego cada cambio.
+            while next < marks.len && marks[next].at.to_f64() <= open { next += 1 }
+            if next > 0 { worst = worse(worst, marks[next - 1].seen) }
+            while next < marks.len && marks[next].at.to_f64() <= close && marks[next].at.to_f64() < end {
+                worst = worse(worst, marks[next].seen)
+                next += 1
+            }
+            k += 1
+        }
+        out.push(worst)
+    }
+    for i in blind_columns(covers, from, step, count) { out[i] = .None }
+    out
+}
+
+/// Las columnas que hay que dejar vacías porque el hueco que las toca mide al menos una columna y, por caer entre dos,
+/// no llena ninguna: de las dos, la que más ocupa. Lo poco que se midiera en ella no se ve.
+fn blind_columns(covers: [Cover], from: f64, step: f64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in std.num.max(first_cover(covers, from), 1)..covers.len {
+        let (lost, back) = (covers[i - 1].to.to_f64(), covers[i].since.to_f64())
+        if lost >= from + step * count.to_f64() { break }
+        if back - lost < step { continue }
+        let (first, last) = (std.f64.floor((lost - from) / step), std.f64.floor((back - from) / step))
+        if last - first != 1.0 { continue }
+        let edge = from + step * last
+        let column = if edge - lost >= back - edge { first } else { last }
+        if column >= 0.0 && column < count.to_f64() { out.push(column.to_u64()) }
+    }
+    out
+}
+
+/// Los ratos en los que se ha leído una lista, en las mismas columnas.
+fn History.read_between(h: History, track: u64, from: f64, step: f64, count: u64, live: i64) -> Vec<bool> {
+    let covers = h.covers[track].view_of()
+    let c = first_cover(covers, from)
+    let out: Vec<bool> = Vec.with_capacity(count)
+    for i in 0..count {
+        let start = from + step * i.to_f64()
+        while c < covers.len && cover_end(covers, c, live) < start { c += 1 }
+        out.push(c < covers.len && covers[c].since.to_f64() < start + step)
+    }
+    for i in blind_columns(covers, from, step, count) { out[i] = false }
+    out
+}
+
+fn first_cover(covers: [Cover], from: f64) -> u64 {
+    let i = covers.len
+    while i > 0 && covers[i - 1].to.to_f64() >= from { i -= 1 }
+    i
+}
+
+fn cover_end(covers: [Cover], i: u64, live: i64) -> f64 {
+    let to = covers[i].to
+    (if i + 1 == covers.len { std.num.max(to, live) } else { to }).to_f64()
+}
+
+/// Lo peor de los dos: lo que tiene menos réplicas listas y, con las mismas, lo que más pedía.
+fn worse(old: Option<Seen>, new: Seen) -> Option<Seen> {
+    if new is .Gone { return old }
+    let .Some(was) = old else { return .Some(new) }
+    match new {
+        .Replicas { ready, desired, .. } => {
+            let .Replicas { ready: before, desired: asked, .. } = was else { return .Some(new) }
+            .Some(if ready < before || (ready == before && desired > asked) { new } else { was })
+        },
+        .Node { memory, cpu, health } => {
+            let .Node { memory: m, cpu: c, health: before } = was else { return .Some(new) }
+            .Some(Seen.Node { memory: most(m, memory), cpu: most(c, cpu), health: if health_rank(health) < health_rank(before) { health } else { before } })
+        },
+        .Gone => old,
+    }
+}
+
+fn most(a: Option<u8>, b: Option<u8>) -> Option<u8> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.max(x, y))
+}
+
+/// Cuántas réplicas le faltan.
+fn missing(s: Seen) -> u32 {
+    match s {
+        .Replicas { ready, desired, .. } => if desired > ready { desired - ready } else { 0 },
+        _ => 0,
+    }
+}
+
+// El archivo: una línea por apunte, y cada una se entiende sola. Se separan por espacios:
+//
+//     HORA + DESDE D             la lista D se ha leído entre las dos horas (U es el uso de los nodos)
+//     HORA * D                   se empieza de cero con ella
+//     HORA D NS NOMBRE 2 3 x     2 réplicas listas de 3, con fallos (~ desplegando, v bien)
+//     HORA N - NOMBRE 48 31 v    un nodo: memoria y CPU en tanto por ciento, o -
+//     HORA D NS NOMBRE !         ya no está
+//     FIN J NS CRONJOB INICIO v  una ejecución acabada (x si falló)
+//
+// Ninguna línea cortada se lee como otra que valga.
+
+/// La primera línea. El número cambia si una Venule vieja no pudiera entender lo que sigue.
+const HISTORY_HEAD: str = "$APP_ID-latido 1"
+
+fn Entry.write(e: Entry, mut out: std.bytes.Bytes) {
+    match e {
+        .Read { track, since, at } => {
+            out.push_i64(at)
+            out.push_str(" + ")
+            out.push_i64(since)
+            out.push_byte(' ')
+            out.push_byte(LETTERS[track])
+        },
+        .Start { track, at } => {
+            out.push_i64(at)
+            out.push_str(" * ")
+            out.push_byte(LETTERS[track])
+        },
+        .Marked { key, mark } => {
+            out.push_i64(mark.at)
+            out.push_byte(' ')
+            out.push_str(key)
+            match mark.seen {
+                .Gone => out.push_str(" !"),
+                .Replicas { ready, desired, health } => {
+                    push_number(mut out, .Some(ready))
+                    push_number(mut out, .Some(desired))
+                    push_health(mut out, health)
+                },
+                .Node { memory, cpu, health } => {
+                    push_number(mut out, if memory is .Some(n) { .Some(n.to_u32()) } else { .None })
+                    push_number(mut out, if cpu is .Some(n) { .Some(n.to_u32()) } else { .None })
+                    push_health(mut out, health)
+                },
+            }
+        },
+        .Ran { key, run } => {
+            out.push_i64(run.end)
+            out.push_byte(' ')
+            out.push_str(key)
+            out.push_byte(' ')
+            out.push_i64(run.start)
+            push_health(mut out, if run.ok { .Healthy } else { .Broken })
+        },
+    }
+    out.push_byte('\n')
+}
+
+fn push_number(mut out: std.bytes.Bytes, n: Option<u32>) {
+    out.push_byte(' ')
+    if n is .Some(x) { out.push_u64(x.to_u64()) } else { out.push_byte('-') }
+}
+
+fn push_health(mut out: std.bytes.Bytes, h: Health) {
+    out.push_str(match h {
+        .Broken => " x",
+        .Rolling => " ~",
+        .Healthy => " v",
+    })
+}
+
+/// Una línea del archivo, sin su salto; `.None` si no se entiende.
+fn read_entry(line: [u8]) -> Option<Entry> {
+    // Dónde empieza cada parte; acaba justo antes de la siguiente.
+    let starts: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let n: u64 = 1
+    for i in 0..line.len {
+        if line[i] != ' ' { continue }
+        if n == 7 { return .None }
+        starts[n] = i + 1
+        n += 1
+    }
+    starts[n] = line.len + 1
+    if n < 3 { return .None }
+    let at = time_in(part(line, starts, 0))?
+    if starts[2] - starts[1] != 2 { return .None }
+    let kind = line[starts[1]]
+    if kind == '+' {
+        if n != 4 { return .None }
+        let since = time_in(part(line, starts, 2))?
+        if since > at { return .None }
+        return .Some(Entry.Read { track: letter_in(part(line, starts, 3))?, since, at })
+    }
+    if kind == '*' {
+        if n != 3 { return .None }
+        return .Some(Entry.Start { track: letter_in(part(line, starts, 2))?, at })
+    }
+    let track = track_of_letter(kind)?
+    if n < 5 || starts[3] - starts[2] < 2 || starts[4] - starts[3] < 2 { return .None }
+    let text = try std.text.from_utf8_slice(line[starts[1]..starts[4] - 1])
+    let .Ok(key) = move text else { return .None }
+    let last = part(line, starts, n - 1)
+    if TRACKED[track] == .Jobs {
+        if n != 6 { return .None }
+        let start = time_in(part(line, starts, 4))?
+        let ok = health_in(last)?
+        return .Some(Entry.Ran { key, run: Run { start, end: at, ok: ok == .Healthy } })
+    }
+    if n == 5 { return if last.len == 1 && last[0] == '!' { .Some(Entry.Marked { key, mark: Mark { at, seen: .Gone } }) } else { .None } }
+    if n != 7 || TRACKED[track] == .NodeUsage { return .None }
+    let health = health_in(last)?
+    let first = number_in(part(line, starts, 4))
+    let second = number_in(part(line, starts, 5))
+    if TRACKED[track] == .Nodes {
+        return .Some(Entry.Marked { key, mark: Mark { at, seen: Seen.Node { memory: percent_in(first), cpu: percent_in(second), health } } })
+    }
+    .Some(Entry.Marked { key, mark: Mark { at, seen: Seen.Replicas { ready: first?, desired: second?, health } } })
+}
+
+fn part(line: [u8], starts: [u64; 8], i: u64) -> [u8] from { line } { line[starts[i]..starts[i + 1] - 1] }
+
+fn time_in(text: [u8]) -> Option<i64> {
+    if text.len > 10 { return .None }
+    let out: i64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return .None }
+        out = out * 10 + (c - '0').to_i64()
+    }
+    if out < EARLIEST || out > LATEST { .None } else { .Some(out) }
+}
+
+fn number_in(text: [u8]) -> Option<u32> {
+    if text.len == 0 || text.len > 9 { return .None }
+    let out: u32 = 0
+    for c in text {
+        if c < '0' || c > '9' { return .None }
+        out = out * 10 + (c - '0').to_u32()
+    }
+    .Some(out)
+}
+
+fn percent_in(n: Option<u32>) -> Option<u8> { if n is .Some(x) { .Some(std.num.min(x, 255).to_u8()) } else { .None } }
+
+fn letter_in(text: [u8]) -> Option<u64> { if text.len == 1 { track_of_letter(text[0]) } else { .None } }
+
+fn health_in(text: [u8]) -> Option<Health> {
+    if text.len != 1 { return .None }
+    match text[0] {
+        'x' => .Some(.Broken),
+        '~' => .Some(.Rolling),
+        'v' => .Some(.Healthy),
+        _ => .None,
+    }
+}
+
+/// Lo que había en un archivo.
+struct Reading {
+    history: History = History {},
+    /// Empieza como los de esta Venule.
+    known: bool = false,
+    /// Líneas que se han entendido.
+    lines: u64 = 0,
+    /// La hora más antigua.
+    oldest: i64 = LATEST,
+}
+
+/// Lee un archivo entero, con lo que se entienda de él: lo cortado, lo estropeado y lo de otra versión se
+/// salta línea a línea.
+fn read_history(text: [u8]) -> Reading {
+    let out = Reading {}
+    let at: u64 = 0
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, '\n')
+        let line = text[at..end]
+        if at == 0 { out.known = std.text.from_utf8_lossy(line) == HISTORY_HEAD }
+        if read_entry(line) is .Some(e) {
+            out.lines += 1
+            out.oldest = std.num.min(out.oldest, e.time())
+            out.history.apply(move e)
+        }
+        at = end + 1
+    }
+    out
+}
+
+fn Entry.time(e: Entry) -> i64 {
+    match e {
+        .Read { since, .. } => since,
+        .Start { at, .. } => at,
+        .Marked { mark, .. } => mark.at,
+        .Ran { run, .. } => run.end,
+    }
+}
+
+/// El archivo entero, sin nada que sobre.
+fn History.write(h: History) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(HISTORY_HEAD)
+    out.push_byte('\n')
+    for i in 0..TRACKED.len {
+        for c in h.covers[i] { Entry.write(Entry.Read { track: i, since: c.since, at: c.to }, mut out) }
+        h.marks[i].for_each { key, list =>
+            for mark in list { Entry.write(Entry.Marked { key: key.clone(), mark }, mut out) }
+        }
+    }
+    h.runs.for_each { key, list =>
+        for run in list { Entry.write(Entry.Ran { key: key.clone(), run }, mut out) }
+    }
+    out
+}
+
+/// Lo que hay que añadir al archivo que escribía otra Venule, `file`, con lo que ha apuntado esta en `text`. De cada lista se
+/// sigue desde la primera lectura de aquí posterior a la última suya, y ahí se dice otra vez cómo estaba todo: lo que ella
+/// midió no se toca, y lo último que vio no pasa de esa lectura. Si aún no hay ninguna, no se añade nada (ver
+/// `Recorder.restate`).
+fn take_over(text: [u8], file: History) -> std.bytes.Bytes {
+    let ends: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0..TRACKED.len { if file.covers[i].len() > 0 { ends[i] = file.covers[i][file.covers[i].len() - 1].to } }
+    let mine = History {}
+    // La hora de esa lectura; 0 si no la hay.
+    let from: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    let at: u64 = 0
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, '\n')
+        if read_entry(text[at..end]) is .Some(e) {
+            // El reloj ha retrocedido: lo de después ya no cuenta.
+            if e is .Start { track, at: start } && from[track] > start { from[track] = 0 }
+            if e is .Read { track, at: read, .. } && from[track] == 0 && read > ends[track] { from[track] = read }
+            mine.apply(move e)
+        }
+        at = end + 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    for i in 0..TRACKED.len {
+        let start = from[i]
+        if start == 0 { continue }
+        Entry.write(Entry.Start { track: i, at: start }, mut out)
+        mine.marks[i].for_each { key, list =>
+            let next = passed(list, start)
+            if next > 0 && !(list[next - 1].seen is .Gone) {
+                Entry.write(Entry.Marked { key: key.clone(), mark: Mark { at: start, seen: list[next - 1].seen } }, mut out)
+            }
+            for k in next..list.len() { Entry.write(Entry.Marked { key: key.clone(), mark: list[k] }, mut out) }
+        }
+        for c in mine.covers[i] { if c.to >= start { Entry.write(Entry.Read { track: i, since: std.num.max(c.since, start), at: c.to }, mut out) } }
+    }
+    mine.runs.for_each { key, list =>
+        for run in list { Entry.write(Entry.Ran { key: key.clone(), run }, mut out) }
+    }
+    out
+}
+
+/// Cómo estaba algo la última vez.
+fn History.last_seen(h: History, track: u64, key: str) -> Seen {
+    let .Some(i) = h.marks[track].index_of_str_opt(key) else { return .Gone }
+    let list = h.marks[track].values_view()[i]
+    if list.len() == 0 { .Gone } else { list[list.len() - 1].seen }
+}
+
+/// Cuántos segundos de lectura hay, entre todas las listas.
+fn History.read_secs(h: History) -> i64 {
+    let n: i64 = 0
+    for covers in h.covers { for c in covers { n += c.to - c.since } }
+    n
+}
+
+/// Cuántas líneas ocuparía.
+fn History.size(h: History) -> u64 {
+    let n: u64 = 0
+    for i in 0..TRACKED.len {
+        n += h.covers[i].len()
+        for list in h.marks[i].values_view() { n += list.len() }
+    }
+    for list in h.runs.values_view() { n += list.len() }
+    n
+}
+
+// Quien toma los apuntes.
+
+/// De lo que uno de estos cambia en un nodo no se apunta nada: no se vería, y serían miles de líneas.
+const MEMORY_STEP: u8 = 2
+const CPU_STEP: u8 = 5
+
+/// Mira cada lista que llega y dice qué hay que apuntar. Lo usan las tareas que piden las listas, y no la
+/// ventana, para que no falte nada con ella parada u oculta.
+struct Recorder {
+    /// Cuándo se leyó cada lista por última vez; 0 si aún no.
+    last: [i64; 6] = [0, 0, 0, 0, 0, 0],
+    /// Lo último apuntado de cada cosa.
+    seen: Vec<std.Map<str, Seen>> = one_per_track<Seen>(),
+    /// Las ejecuciones que siguen en el clúster, por su Job.
+    runs: std.Map<str, (str, Run)> = std.Map.new(),
+    /// Los nodos y su uso llegan por separado.
+    nodes: Vec<NodeRow> = Vec.new(),
+    usage: Vec<NodeUsage> = Vec.new(),
+    usage_at: i64 = 0,
+}
+
+/// Ha llegado una lista entera, leída a la hora `at`.
+fn Recorder.note(mut r: Recorder, rows: Rows, at: i64) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.new()
+    if at < EARLIEST { return out }
+    match rows {
+        .Workloads { kind, items } => {
+            let track = track_of(list_for(kind)) ?? 0
+            r.open(mut out, track, at)
+            let now: Vec<(str, Seen)> = Vec.with_capacity(items.len())
+            for w in items {
+                if !writable(w.name) || !writable(w.r#namespace) { continue }
+                now.push((track_key(track, w.r#namespace, w.name), Seen.Replicas { ready: w.ready, desired: w.desired, health: w.health }))
+            }
+            r.compare(mut out, track, move now, at)
+        },
+        .Nodes { items } => {
+            let track = track_of(.Nodes) ?? 0
+            r.open(mut out, track, at)
+            r.nodes = items.clone()
+            r.note_nodes(mut out, track, at)
+        },
+        .NodeUsage { items } => {
+            r.open(mut out, track_of(.NodeUsage) ?? 0, at)
+            r.usage = items.clone()
+            r.usage_at = at
+            let track = track_of(.Nodes) ?? 0
+            // Los nodos de hace mucho ya no dicen nada, y los de más tarde son de antes de que el reloj retrocediera.
+            if at >= r.last[track] && at - r.last[track] <= max_silence(.Nodes) { r.note_nodes(mut out, track, at) }
+        },
+        .Jobs { items } => {
+            r.open(mut out, track_of(.Jobs) ?? 0, at)
+            r.note_runs(mut out, items)
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Apunta que se ha leído una lista: seguido, tras un hueco o, si es la primera vez o el reloj ha
+/// retrocedido, de cero.
+fn Recorder.open(mut r: Recorder, mut out: Vec<Entry>, track: u64, at: i64) {
+    let last = r.last[track]
+    if last == 0 || at < last {
+        out.push(Entry.Start { track, at })
+        r.seen[track].clear()
+        last = at
+    } else if at - last > max_silence(TRACKED[track]) {
+        last = at
+    }
+    out.push(Entry.Read { track, since: last, at })
+    r.last[track] = at
+}
+
+fn Recorder.note_nodes(mut r: Recorder, mut out: Vec<Entry>, track: u64, at: i64) {
+    let nodes = r.nodes.clone()
+    let fresh = at - r.usage_at <= max_silence(.NodeUsage)
+    add_usage(mut nodes, if fresh { r.usage.view_of() } else { r.usage.view_of()[0..0] })
+    let now: Vec<(str, Seen)> = Vec.new()
+    for n in nodes {
+        if !writable(n.name) { continue }
+        let key = track_key(track, "", n.name)
+        let new = Seen.Node { memory: percent_of(n.memory), cpu: percent_of(n.cpu), health: n.health }
+        // Lo que casi no ha cambiado sigue como estaba.
+        if r.seen[track].get_view_str(key) is .Some(old) && !worth_noting(old, new) { new = old.to_owned() }
+        now.push((key, new))
+    }
+    r.compare(mut out, track, move now, at)
+}
+
+fn percent_of(u: Option<Usage>) -> Option<u8> { if u is .Some(x) { .Some(std.num.min(x.percent(), 255).to_u8()) } else { .None } }
+
+fn worth_noting(old: Seen, new: Seen) -> bool {
+    let .Node { memory: m, cpu: c, health: h } = old else { return true }
+    let .Node { memory, cpu, health } = new else { return true }
+    health != h || moved(m, memory, MEMORY_STEP) || moved(c, cpu, CPU_STEP)
+}
+
+fn moved(old: Option<u8>, new: Option<u8>, step: u8) -> bool {
+    let .Some(a) = old else { return new.is_some() }
+    let .Some(b) = new else { return true }
+    std.num.max(a, b) - std.num.min(a, b) >= step
+}
+
+/// Apunta lo que ha cambiado y lo que ya no está.
+fn Recorder.compare(mut r: Recorder, mut out: Vec<Entry>, track: u64, move now: Vec<(str, Seen)>, at: i64) {
+    let count = now.len()
+    let keys: Vec<str> = if r.seen[track].len() == 0 { Vec.new() } else { r.seen[track].keys() }
+    let found: std.Set<str> = std.Set.new()
+    if keys.len() > 0 { for item in now { let _ = found.insert(item.0.clone()) } }
+    for item in move now {
+        let (key, seen) = move item
+        if r.seen[track].get_view_str(key) is .Some(old) && old == seen { continue }
+        out.push(Entry.Marked { key: key.clone(), mark: Mark { at, seen } })
+        let _ = r.seen[track].put(move key, seen)
+    }
+    if r.seen[track].len() == count { return }
+    for key in keys {
+        if found.contains(key) { continue }
+        out.push(Entry.Marked { key: key.clone(), mark: Mark { at, seen: .Gone } })
+        r.seen[track].remove(key)
+    }
+}
+
+/// Las ejecuciones que han acabado. Se recuerdan aunque luego el clúster borre su Job.
+fn Recorder.note_runs(mut r: Recorder, mut out: Vec<Entry>, jobs: Vec<JobRow>) {
+    let now: std.Map<str, (str, Run)> = std.Map.new()
+    for j in jobs {
+        let done = j.state == .Complete || j.state == .Failed
+        let .Some(end) = j.ended_at else { continue }
+        if !done || !writable(j.cron) || !writable(j.r#namespace) || end < EARLIEST { continue }
+        let run = Run { start: std.num.max(j.started_at ?? end, EARLIEST), end, ok: j.state == .Complete }
+        let key = track_key(track_of(.Jobs) ?? 0, j.r#namespace, j.cron)
+        let job = row_key(j.r#namespace, j.name)
+        if !r.runs.contains(job) { out.push(Entry.Ran { key: key.clone(), run }) }
+        let _ = now.put(move job, (key, run))
+    }
+    r.runs = now
+}
+
+/// La próxima lectura de cada lista dirá cómo está todo, y no solo lo que cambie: lo último del archivo lo ha escrito otra.
+fn Recorder.restate(mut r: Recorder) {
+    r.last = [0, 0, 0, 0, 0, 0]
+    r.seen = one_per_track<Seen>()
+}
+
+/// Todo lo que se sabe ahora, para quien ha perdido apuntes. Vale desde la última lectura y no desde antes: lo que
+/// falte por escribir es un hueco.
+fn Recorder.snapshot(r: Recorder) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.new()
+    for track in 0..TRACKED.len {
+        let at = r.last[track]
+        if at == 0 { continue }
+        out.push(Entry.Start { track, at })
+        out.push(Entry.Read { track, since: at, at })
+        r.seen[track].for_each { key, seen => out.push(Entry.Marked { key: key.clone(), mark: Mark { at, seen } }) }
+    }
+    for item in r.runs.values_view() { out.push(Entry.Ran { key: item.0.clone(), run: item.1 }) }
+    out
+}

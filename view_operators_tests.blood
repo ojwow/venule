@@ -1,0 +1,333 @@
+/// Tests de las pantallas de operadores: lo que se lee en ellas y lo que hace falta para abrir una dirección.
+namespace venule
+
+fn some_operators() -> Vec<OperatorRow> {
+    let apps = CrdRef { name: "applications.argoproj.io", group: "argoproj.io", version: "v1alpha1", plural: "applications", kind: "Application" }
+    let projects = CrdRef { name: "appprojects.argoproj.io", group: "argoproj.io", version: "v1alpha1", plural: "appprojects", kind: "AppProject" }
+    [
+        OperatorRow {
+            source: .Olm, r#namespace: "argocd", name: "Argo CD", id: "argocd-operator.v2.14.3", version: "2.14.3", phase: "Succeeded", health: .Healthy,
+            owned: [Owned { crd: apps, count: .Some(14) }, Owned { crd: projects, count: .Some(3) }],
+            web: [Link { name: "Web", url: "https://argo-cd.readthedocs.io/en/stable/" }, Link { name: "Código", url: "https://github.com/argoproj/argo-cd" }],
+            panel: Panel.Found([Link { name: "Ingress argocd", url: "https://argocd.tienda.com/", proof: .Some(Proof { workload: "Deployment argocd-server", owner: "ArgoCD argocd" }) }]),
+        },
+        OperatorRow { source: .Olm, r#namespace: "datos", name: "Strimzi", id: "strimzi.v0.45.0", version: "0.45.0", phase: "Failed", reason: "InstallComponentFailed", message: "faltan permisos", health: .Broken, panel: Panel.Nothing(["datos"]) },
+        OperatorRow { source: .Olm, r#namespace: "external-secrets", name: "External Secrets", id: "eso.v0.15.0", version: "0.14.2", next: "0.15.0", phase: "Installing", health: .Rolling, panel: Panel.Nothing(["external-secrets"]) },
+        OperatorRow { source: .Helm, r#namespace: "cert-manager", name: "cert-manager", id: "cert-manager", revision: 3, phase: "deployed", health: .Healthy, panel: Panel.Unsure(.Forbidden { list: .Ingresses }) },
+    ]
+}
+
+fn installed_reply(move items: Vec<OperatorRow>, looked: Looked) -> Reply { Reply.Listed { rows: Rows.Own(OwnRows.Installed { items, looked: looked.clone() }), at: AT, only: "" } }
+
+/// Lo que se ha mirado cuando no falla nada.
+fn all_looked() -> Looked { Looked { olm: Look.Found(3), olm_v1: .Absent, helm: Look.Found(1), crds: Look.Found(9) } }
+
+fn in_operators(move items: Vec<OperatorRow>, looked: Looked) -> State {
+    let s = on_screen(State.new(), .Operators)
+    apply_reply(mut s, installed_reply(move items, looked))
+    s
+}
+
+fn operators_screen() -> Screen { screen(in_operators(some_operators(), all_looked()), 1440.0, 900.0) }
+
+test "each operator says its version, where it is, how it is and what it has" {
+    let text = operators_screen().texts()
+    assert text.contains("Operadores\n4\n")
+    assert text.contains("Argo CD\n2.14.3, en argocd\n14 Applications, 3 AppProjects\nAbrir panel\nWeb del proyecto")
+    assert text.contains("Strimzi\n0.45.0, en datos\n✗\nFailed: InstallComponentFailed\n")
+    assert text.contains("External Secrets\n0.14.2, en external-secrets\n↻\nActualizando a 0.15.0\n")
+    // Sin saber su versión, la revisión de Helm, y sin botones que no llevan a ningún sitio.
+    assert text.contains("cert-manager\nrevisión 3, en cert-manager\nNo declara recursos propios")
+    assert std.text.count(text, "Abrir panel") == 1 && std.text.count(text, "Web del proyecto") == 1
+    // Lo roto, primero.
+    assert (std.text.find(text, "Strimzi") ?? 0) < (std.text.find(text, "Argo CD") ?? 0)
+}
+
+test "an unfolded row says everything, and where it looked for what it did not find" {
+    let x = operators_screen()
+    x.input(.Activate { id: row_id("datos/Strimzi") })
+    let text = x.texts()
+    assert text.contains("Failed. InstallComponentFailed. faltan permisos")
+    assert text.contains("OLM (ClusterServiceVersion strimzi.v0.45.0)")
+    assert text.contains("Ingress y las Routes de datos")
+    assert text.contains("no da ninguna en spec.links")
+    x.input(.Activate { id: row_id("cert-manager/cert-manager") })
+    let other = x.texts()
+    assert other.contains("No se sabe si tiene. No tienes permiso para ver Ingress.") && other.contains("Helm lo guarda dentro de un Secret, y Venule no lo abre.")
+    x.input(.Activate { id: row_id("argocd/Argo CD") })
+    assert x.texts().contains("https://argocd.tienda.com/ (Ingress argocd)") && x.texts().replace("\n", " ").contains("Lleva a los pods de Deployment argocd-server. Es suyo porque lo ha creado para ArgoCD argocd,")
+}
+
+fn web_button() -> ui.Id { links_button_id("argocd/Argo CD", false) }
+
+fn visits(x: Screen) -> str {
+    let out: Vec<str> = Vec.new()
+    for m in x.log.sent { if m is .Operators(.Visit(url)) { out.push(url.clone()) } }
+    std.text.join(out, " ")
+}
+
+test "an address is seen whole before it is opened, with the mouse" {
+    let x = operators_screen()
+    let .Some(r) = x.w.rect_of(web_button()) else { assert false; return }
+    x.input(.Down { x: r.x + 5.0, y: r.y + 5.0 })
+    x.input(.Up { x: r.x + 5.0, y: r.y + 5.0 })
+    assert visits(x) == "" && x.log.s.table.unfolded == ""
+    let text = x.texts()
+    assert text.contains("argo-cd.readthedocs.io\nWeb\nhttps://argo-cd.readthedocs.io/en/stable/")
+    assert text.contains("github.com\nCódigo\nhttps://github.com/argoproj/argo-cd")
+    // El menú sale debajo de su botón.
+    let .Some(first) = x.w.rect_of(link_id(0)) else { assert false; return }
+    assert first.y > r.y + r.h && first.y < r.y + r.h + 20.0
+    x.input(.Activate { id: link_id(1) })
+    assert visits(x) == "https://github.com/argoproj/argo-cd" && x.log.s.operators.links is .None
+}
+
+test "and with the keyboard, which goes back to the button" {
+    let x = operators_screen()
+    x.input(.Focus { id: web_button() })
+    x.input(.Key { key: .Enter })
+    assert x.w.eph.focus == link_id(0) && visits(x) == ""
+    x.input(.Key { key: .Down })
+    assert x.w.eph.focus == link_id(1)
+    x.input(.Key { key: .Tab })
+    assert x.w.eph.focus == link_id(0)
+    x.input(.Key { key: .Escape })
+    assert x.log.s.operators.links is .None && x.w.eph.focus == web_button() && visits(x) == ""
+    x.input(.Key { key: .Enter })
+    x.input(.Key { key: .Enter })
+    assert visits(x) == "https://argo-cd.readthedocs.io/en/stable/" && x.w.eph.focus == web_button()
+}
+
+test "the panel has its own menu, with the ingress it comes from" {
+    let x = operators_screen()
+    x.input(.Activate { id: links_button_id("argocd/Argo CD", true) })
+    assert x.texts().contains("argocd.tienda.com\nIngress argocd\nhttps://argocd.tienda.com/")
+}
+
+test "a hostile address is said and cannot be opened in any way" {
+    let evil: Vec<Link> = [
+        Link { name: "Documentación oficial", url: "https://argo-cd.readthedocs.io@evil.example/" }, Link { name: "x", url: "javascript:alert(1)" },
+        Link { name: "y", url: "https://example.com/\u{202e}moc" }, Link { name: "github.com", url: "https://evil.example/" },
+    ]
+    let x = screen(in_operators([OperatorRow { source: .Olm, r#namespace: "a", name: "Gratis", id: "g.v1", health: .Healthy, web: evil }], all_looked()), 1440.0, 900.0)
+    x.input(.Activate { id: links_button_id("a/Gratis", false) })
+    let text = x.texts()
+    assert text.contains("No se abre\nDocumentación oficial\nlleva un usuario delante del sitio\nhttps://argo-cd.readthedocs.io@evil.example/")
+    assert text.contains("solo se abren direcciones http y https\njavascript:alert(1)")
+    assert text.contains("lleva espacios, letras invisibles o de control\nhttps://example.com/")
+    assert !text.contains("\u{202e}")
+    // Se llame como se llame, delante va el sitio de verdad.
+    assert text.contains("evil.example\ngithub.com\nhttps://evil.example/")
+    for i in 0..3u64 {
+        x.input(.Activate { id: link_id(i) })
+        x.input(.Focus { id: link_id(i) })
+        x.input(.Key { key: .Enter })
+        x.input(.Key { key: .Space })
+    }
+    assert visits(x) == ""
+}
+
+test "whatever asks for it, only a good address reaches the browser" {
+    let s = in_operators(some_operators(), all_looked())
+    let jobs = std.sync.Channel.new<Job>(1)
+    let scribe = new_scribe()
+    for url in ["file:///etc/passwd", "https://a@b.example/", "https://example.com/\n", "https://example.com/bien"] {
+        update_operators(mut s, OperatorMsg.Visit(url.clone()), jobs)
+        leave_errands(mut s, scribe)
+    }
+    let left = scribe.with { mut w => std.text.join([a.url.clone() for a in w.errands.visits], " ") }
+    assert left == "https://example.com/ https://example.com/bien"
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move scribe)
+}
+
+test "a browser that does not open is said on the screen until something else is opened" {
+    let x = operators_screen()
+    apply_reply(mut x.log.s, Reply.NotOpened { why: .NoXdgOpen })
+    x.show()
+    assert x.texts().contains("falta xdg-open")
+    x.input(.Activate { id: web_button() })
+    assert !x.texts().contains("falta xdg-open")
+}
+
+test "a cluster with none says what was looked for and what each place gave" {
+    let none = Looked { olm: .Absent, olm_v1: .Absent, helm: Look.Found(0), crds: Look.Found(0) }
+    let text = screen(in_operators(Vec.new(), none), 1440.0, 900.0).texts()
+    assert text.contains("No se ha encontrado ningún operador.")
+    assert text.contains("OLM\nNo está instalado en este clúster.\nOLM v1\nNo está instalado en este clúster.\nHelm\nNo hay nada instalado con Helm.")
+    let some = Looked { olm: Look.Found(0), olm_v1: .Denied, helm: Look.Found(3), crds: Look.Found(0) }
+    let other = screen(in_operators(Vec.new(), some), 1440.0, 900.0).texts()
+    assert other.contains("no hay ningún ClusterServiceVersion") && other.contains("No tienes permiso para ver ClusterExtension.") && other.contains("Instalados con Helm: 3.")
+    // Sin ver los CRD no se sabe si los de Helm lo son.
+    let blind = Looked { helm: Look.Found(3), crds: .Denied, ..none }
+    assert screen(in_operators(Vec.new(), blind), 1440.0, 900.0).texts().contains("Helm\nNo tienes permiso para ver CustomResourceDefinition.")
+}
+
+test "when a place could not be looked at, the list says there may be more" {
+    let denied = Looked { helm: .Denied, ..all_looked() }
+    assert screen(in_operators(some_operators(), denied), 1440.0, 900.0).texts().contains("Helm: No tienes permiso para ver los Secrets en los que Helm guarda sus versiones. Puede haber más operadores.")
+    assert !operators_screen().texts().contains("Puede haber más")
+}
+
+test "releases whose resources have no mark may be operators too" {
+    let text = screen(in_operators(some_operators(), Looked { helm: Look.Found(3), ..all_looked() }), 1440.0, 900.0).texts()
+    assert text.contains("Otros instalados con Helm, que pueden ser operadores o no: 2.")
+}
+
+test "the filter looks at the version, the provider and what it owns" {
+    let s = in_operators(some_operators(), all_looked())
+    set_filter(mut s, "appproject")
+    let text = screen(move s, 1440.0, 900.0).texts()
+    assert text.contains("Argo CD") && !text.contains("Strimzi") && text.contains("1 de 4")
+}
+
+// Helm, los recursos propios y sus objetos.
+
+fn a_crd(plural: str, group: str, kind: str, owner: str, count: Option<u64>) -> CrdRow fails { ParseError } {
+    let c = parse_crds(list_json([crd_json(plural, group, kind, "")]))?[0].clone()
+    c.owner = owner.clone()
+    c.count = count
+    c
+}
+
+fn in_crds() -> State fails { ParseError } {
+    let s = on_screen(State.new(), .OwnResources)
+    let items: Vec<CrdRow> = [a_crd("kafkas", "kafka.strimzi.io", "Kafka", "Strimzi (OLM)", .Some(1))?, a_crd("applications", "argoproj.io", "Application", "Argo CD (OLM)", .Some(14))?, a_crd("nodepools", "karpenter.sh", "NodePool", "", .None)?]
+    apply_reply(mut s, Reply.Listed { rows: Rows.Own(OwnRows.Crds { items, more: false }), at: AT, only: "" })
+    s
+}
+
+test "helm releases say their revision and what cannot be known" {
+    let s = on_screen(State.new(), .Helm)
+    let items: Vec<ReleaseRow> = [ReleaseRow { r#namespace: "tienda", name: "pagos", revision: 14, status: "deployed", at: AT - 14_400, health: .Healthy }, ReleaseRow { r#namespace: "datos", name: "kafka", revision: 3, status: "failed", at: 0, health: .Broken }]
+    apply_reply(mut s, Reply.Listed { rows: Rows.Own(OwnRows.Releases { items }), at: AT, only: "" })
+    let x = screen(move s, 1440.0, 900.0)
+    let text = x.texts()
+    assert text.contains("kafka\ndatos\n✗\nfailed\n3\n-\n") && text.contains("pagos\ntienda\n✓\ndeployed\n14\nhace 4 h")
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Enter })
+    assert x.texts().contains("Chart\nNo se sabe. Helm lo guarda dentro de un Secret")
+}
+
+test "own resources go by group, and nobody is named as their owner without proof" {
+    let s = in_crds()?
+    // No son de ningún namespace.
+    s.namespace_filter = "tienda"
+    arrange(mut s, false)
+    let x = screen(move s, 1440.0, 900.0)
+    let text = x.texts()
+    assert text.contains("applications\nargoproj.io\nv1beta1, v1\nNamespace\n14\nArgo CD (OLM)\n")
+    assert text.contains("nodepools\nkarpenter.sh\nv1beta1, v1\nNamespace\n-\n-")
+    assert (std.text.find(text, "argoproj.io") ?? 0) < (std.text.find(text, "karpenter.sh") ?? 0)
+    x.input(.Focus { id: row_id("karpenter.sh/nodepools") })
+    x.input(.Key { key: .Space })
+    assert x.texts().contains("No está en la lista de ningún ClusterServiceVersion")
+}
+
+fn kafka_objects() -> Vec<ObjectRow> {
+    [ObjectRow { r#namespace: "datos", name: "pedidos", created_at: AT - 7200, cells: [Cell.Words("False"), .Empty, Cell.Amount("3", 3000)] },
+     ObjectRow { r#namespace: "tienda", name: "avisos", created_at: AT - 60, cells: [Cell.Words("True"), .Empty, .Empty] }]
+}
+
+test "opening a resource lists its objects with the columns of its definition, and back goes to its row" {
+    let x = screen(in_crds()?, 1440.0, 900.0)
+    x.input(.Focus { id: row_id("kafka.strimzi.io/kafkas") })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == .Objects && x.log.s.wanted == [.Objects]
+    assert x.texts().contains("Cargando Kafkas, kafka.strimzi.io/v1…")
+    // Los de otro recurso llegan tarde.
+    apply_reply(mut x.log.s, Reply.Listed { rows: Rows.Own(OwnRows.Objects { crd: "otros.x.io", items: kafka_objects(), more: false }), at: AT, only: "" })
+    assert x.log.s.operators.objects.items.len() == 0
+    apply_reply(mut x.log.s, Reply.Listed { rows: Rows.Own(OwnRows.Objects { crd: "kafkas.kafka.strimzi.io", items: kafka_objects(), more: true }), at: AT, only: "" })
+    x.show()
+    let text = x.texts()
+    assert text.contains("Kafkas, kafka.strimzi.io/v1\n2, hay más\nVolver")
+    assert text.contains("Nombre\nNamespace\nReady\nRaro\nCreado")
+    assert text.contains("pedidos\ndatos\nFalse\n-\nhace 2 h")
+    x.input(.Activate { id: row_id("datos/pedidos") })
+    assert x.texts().contains("Raro\nno se sabe leer: .spec..x\nAncho\n3")
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .OwnResources && x.w.eph.focus == row_id("kafka.strimzi.io/kafkas")
+}
+
+test "a date of a definition can be in the future" {
+    let s = in_crds()?
+    s.clock_at = AT
+    assert cell_words(s, Cell.When(AT + 60 * 86_400 + 5)) == "en 60 días"
+    assert cell_words(s, Cell.When(AT - 7200)) == "hace 2 h"
+}
+
+test "objects are sorted by the columns of their definition" {
+    let s = in_crds()?
+    open_crd(mut s, s.operators.crds.items[0].clone())
+    apply_reply(mut s, Reply.Listed { rows: Rows.Own(OwnRows.Objects { crd: "kafkas.kafka.strimzi.io", items: kafka_objects(), more: false }), at: AT, only: "" })
+    let x = screen(move s, 1440.0, 900.0)
+    x.input(.Activate { id: title_id(.Own1) })
+    let text = x.texts()
+    assert (std.text.find(text, "pedidos") ?? 0) < (std.text.find(text, "avisos") ?? 0)
+    x.input(.Activate { id: title_id(.Own1) })
+    let other = x.texts()
+    assert (std.text.find(other, "avisos") ?? 0) < (std.text.find(other, "pedidos") ?? 0)
+}
+
+test "nothing goes out of a narrow window, not even a long address" {
+    let long = "https://example.com/${std.text.repeat("camino/", 50)}"
+    let items = some_operators()
+    items[0].web = [Link { name: "Una dirección muy larga con un nombre que tampoco cabe en su sitio", url: long.clone() }]
+    for w in [640.0f32, 760.0, 1024.0] {
+        let x = screen(in_operators(items.clone(), all_looked()), w, 500.0)
+        for name in ["datos/Strimzi", "argocd/Argo CD"] {
+            let .Some(r) = x.w.rect_of(row_id(name)) else { assert false; return }
+            assert r.x >= 0.0 && r.x + r.w <= w && r.h == OPERATOR_H
+        }
+        x.input(.Activate { id: web_button() })
+        let .Some(link) = x.w.rect_of(link_id(0)) else { assert false; return }
+        assert link.x >= 0.0 && link.x + link.w <= w && link.y >= 0.0 && link.y + link.h <= 500.0
+        assert std.text.replace(x.texts(), "\n", "").contains(long)
+    }
+}
+
+/// El ratón está sobre la fila `key` y llega `reply`, en la que ya no está.
+fn loses(mut x: Screen, key: str, move reply: Reply) -> str {
+    let .Some(r) = x.w.rect_of(row_id(key)) else { return "no está la fila" }
+    x.input(.Move { x: r.x + 100.0, y: r.y + 10.0 })
+    x.gets(move reply)
+    x.texts()
+}
+
+test "an operator that goes away while the list is in use says so in its only column" {
+    let x = operators_screen()
+    let left: Vec<OperatorRow> = [o.clone() for o in some_operators() if o.name != "Strimzi"]
+    let text = loses(mut x, row_key("datos", "Strimzi"), installed_reply(move left, all_looked()))
+    assert text.contains("Strimzi: ya no existe") && text.contains("Argo CD\n2.14.3, en argocd")
+}
+
+test "an object without namespace nor columns of its own that goes away says so" {
+    let s = in_crds()?
+    let crd = CrdRow { namespaced: false, columns: Vec.new(), ..s.operators.crds.items[2].clone() }
+    open_crd(mut s, crd)
+    let two: Vec<ObjectRow> = [ObjectRow { r#namespace: "", name: n.clone(), created_at: AT - 60, cells: Vec.new() } for n in ["uno", "dos"]]
+    let one: Vec<ObjectRow> = [two[1].clone()]
+    apply_reply(mut s, Reply.Listed { rows: Rows.Own(OwnRows.Objects { crd: "nodepools.karpenter.sh", items: two, more: false }), at: AT, only: "" })
+    let x = screen(move s, 1440.0, 900.0)
+    let text = loses(mut x, row_key("", "uno"), Reply.Listed { rows: Rows.Own(OwnRows.Objects { crd: "nodepools.karpenter.sh", items: one, more: false }), at: AT, only: "" })
+    assert text.contains("uno: ya no existe") && text.contains("dos\nhace 1 min")
+}
+
+test "a workload found from the objects of a resource leaves the table of the resources alone" {
+    let s = in_deployments()
+    apply_reply(mut s, deploy_rows([("pagos", .Healthy)]))
+    enter(mut s, .OwnResources, .None)
+    let items: Vec<CrdRow> = [a_crd("kafkas", "kafka.strimzi.io", "Kafka", "", .None)?, a_crd("nodepools", "karpenter.sh", "NodePool", "", .None)?]
+    apply_reply(mut s, Reply.Listed { rows: Rows.Own(OwnRows.Crds { items, more: false }), at: AT, only: "" })
+    let x = screen(move s, 1440.0, 900.0)
+    x.input(.Focus { id: row_id("karpenter.sh/nodepools") })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == .Objects
+    x.finds("pagos")
+    assert x.log.s.route is .Detail { .. } && x.log.s.table_of == .Objects
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Objects
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .OwnResources && x.w.eph.focus == row_id("karpenter.sh/nodepools")
+}

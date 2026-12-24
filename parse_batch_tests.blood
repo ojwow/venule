@@ -1,0 +1,84 @@
+/// Tests de Jobs y CronJobs.
+namespace venule
+
+/// Un Job resumido: `ESTADO SALUD FALLOS MOTIVO`.
+fn job_text(spec: str, status: str) -> str fails { ParseError } {
+    let json = r#"{"items":[{"spec":SPEC,"status":STATUS}]}"#.replace("SPEC", spec).replace("STATUS", status)
+    let j = parse_jobs(json)?[0].clone()
+    let state = match j.state { .Running => "running", .Complete => "complete", .Failed => "failed", .Suspended => "suspended" }
+    "$state ${health_name(j.health)} ${j.failed} ${j.reason}"
+}
+
+test "a finished job: times, owner and state" {
+    let json = r#"{"items":[{"metadata":{"name":"copia-29411","namespace":"datos","ownerReferences":[{"kind":"Workflow","name":"x"},{"kind":"CronJob","name":"copia"}]},
+        "spec":{"completions":2},
+        "status":{"startTime":"2026-12-23T09:00:00Z","completionTime":"2026-12-23T09:04:12Z","succeeded":2,"failed":1,"conditions":[{"type":"SuccessCriteriaMet","status":"True"},{"type":"Complete","status":"True","lastTransitionTime":"2026-12-23T09:04:13Z"}]}}]}"#
+    let j = parse_jobs(json)?[0].clone()
+    assert "${j.r#namespace}/${j.name} ${j.cron} ${j.succeeded}/${j.completions} ${j.failed}" == "datos/copia-29411 copia 2/2 1"
+    assert j.state == .Complete
+    assert j.health == .Healthy
+    assert j.started_at == .Some(NOW - 3600)
+    assert j.ended_at == .Some(NOW - 3600 + 252)
+}
+
+test "a failed job ends when it is given up" {
+    let json = r#"{"items":[{"metadata":{"name":"migracion-0418"},"spec":{},"status":{"startTime":"2026-12-23T09:00:00Z","failed":3,"conditions":[{"type":"FailureTarget","status":"True"},{"type":"Failed","status":"True","reason":"BackoffLimitExceeded","lastTransitionTime":"2026-12-23T09:01:05Z"}]}}]}"#
+    let j = parse_jobs(json)?[0].clone()
+    assert j.state == .Failed
+    assert j.health == .Broken
+    assert j.failed == 3
+    assert j.reason == "BackoffLimitExceeded"
+    assert j.ended_at == .Some(NOW - 3600 + 65)
+    assert j.cron == ""
+}
+
+test "job states" {
+    assert job_text("{}", r#"{"active":1}"#)? == "running rolling 0 "
+    // Aún lo reintenta.
+    assert job_text("{}", r#"{"active":1,"failed":2}"#)? == "running rolling 2 "
+    // Sus pods todavía se están cerrando.
+    assert job_text("{}", r#"{"conditions":[{"type":"FailureTarget","status":"True"}]}"#)? == "running rolling 0 "
+    assert job_text(r#"{"suspend":true}"#, r#"{"conditions":[{"type":"Suspended","status":"True"}]}"#)? == "suspended healthy 0 "
+    // Los que se reanudan conservan la condición, en falso.
+    assert job_text("{}", r#"{"active":1,"conditions":[{"type":"Suspended","status":"False"}]}"#)? == "running rolling 0 "
+    assert job_text("null", "null")? == "running rolling 0 "
+}
+
+test "a job that has not started has no times" {
+    let j = parse_jobs(r#"{"items":[{"metadata":{"name":"a"}}]}"#)?[0].clone()
+    assert j.started_at is .None
+    assert j.ended_at is .None
+    assert j.completions == 1
+}
+
+/// La salud de un CronJob con este estado.
+fn cron_health_of(status: str) -> Health fails { ParseError } {
+    parse_cronjobs(r#"{"items":[{"spec":{"schedule":"* * * * *"},"status":STATUS}]}"#.replace("STATUS", status))?[0].health
+}
+
+test "a cronjob is read whole" {
+    let json = r#"{"items":[{"metadata":{"name":"cierre-caja","namespace":"tienda"},"spec":{"schedule":"0 0 * * *","timeZone":"Europe/Madrid","suspend":true},
+        "status":{"active":[{"name":"a"},{"name":"b"}],"lastScheduleTime":"2026-12-23T09:00:00Z","lastSuccessfulTime":"2026-12-22T10:00:00Z"}}]}"#
+    let c = parse_cronjobs(json)?[0].clone()
+    assert "${c.r#namespace}/${c.name} ${c.schedule} ${c.time_zone} ${c.suspended} ${c.active}" == "tienda/cierre-caja 0 0 * * * Europe/Madrid true 2"
+    assert c.last_at == .Some(NOW - 3600)
+    assert c.last_ok_at == .Some(NOW - 86400)
+    assert c.health == .Rolling
+}
+
+test "a cronjob is as healthy as its last run" {
+    assert cron_health_of(r#"{"lastScheduleTime":"2026-12-23T09:00:00Z","lastSuccessfulTime":"2026-12-23T09:00:05Z"}"#)? == .Healthy
+    assert cron_health_of(r#"{"lastScheduleTime":"2026-12-23T09:00:00Z","lastSuccessfulTime":"2026-12-23T08:00:05Z"}"#)? == .Broken
+    assert cron_health_of(r#"{"lastScheduleTime":"2026-12-23T09:00:00Z"}"#)? == .Broken
+    assert cron_health_of(r#"{"active":[{"name":"a"}],"lastScheduleTime":"2026-12-23T09:00:00Z"}"#)? == .Rolling
+    // Nunca le ha tocado.
+    assert cron_health_of("{}")? == .Healthy
+}
+
+test "the image of a job and of a cronjob is the one of its pods" {
+    let pods = r#"{"spec":{"containers":[{"name":"a","image":"registry.example.com/datos/copia:2.0"},{"name":"b","image":"otra:1"}]}}"#
+    let job = r#"{"items":[{"spec":{"template":PODS}},{}]}"#.replace("PODS", pods)
+    assert parse_jobs(job)?[0].image == "copia:2.0" && parse_jobs(job)?[1].image == ""
+    let cron = r#"{"items":[{"spec":{"jobTemplate":{"spec":{"template":PODS}}}},{}]}"#.replace("PODS", pods)
+    assert parse_cronjobs(cron)?[0].image == "copia:2.0" && parse_cronjobs(cron)?[1].image == ""
+}

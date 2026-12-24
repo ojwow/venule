@@ -1,0 +1,303 @@
+/// Los pods y sus eventos, del JSON de la API al modelo.
+namespace venule
+
+/// Algo que Kubernetes ha dicho de un pod, una o varias veces.
+struct Event {
+    reason: str,
+    message: str,
+    /// La última vez y la primera, en segundos Unix; 0 si no se sabe.
+    at: i64,
+    first: i64 = 0,
+    count: u64 = 1,
+    warning: bool = false,
+}
+
+fn parse_pods(json: str) -> Vec<PodRow> fails { ParseError } {
+    let body: ApiList<ApiPod> = decode_list<ApiPod>(json)?
+    let pods: Vec<PodRow> = Vec.new()
+    for item in body.items.all { pods.push(to_pod(item)) }
+    pods
+}
+
+fn parse_events(json: str) -> Vec<Event> fails { ParseError } {
+    let body: ApiList<ApiEvent> = decode_list<ApiEvent>(json)?
+    let events: Vec<Event> = Vec.new()
+    for item in body.items.all {
+        let (count, first, at) = event_times(item)
+        events.push(Event {
+            reason: item.reason.clone() ?? "",
+            message: item.message.clone() ?? "",
+            at,
+            first,
+            count,
+            warning: (item.r#type ?? "") == "Warning",
+        })
+    }
+    events
+}
+
+/// Los que dicen lo mismo, juntos, con las veces que lo cuenta el clúster. El más nuevo, primero.
+fn group_events(events: Vec<Event>) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new()
+    for e in events {
+        let known = out.find_index { o => o.reason == e.reason && o.message == e.message && o.warning == e.warning }
+        let .Some(i) = known else { out.push(e.clone()); continue }
+        out[i].count += e.count
+        out[i].at = std.num.max(out[i].at, e.at)
+        out[i].first = earliest(out[i].first, e.first)
+    }
+    out.sort_by { (a: Event, b: Event) -> std.Ordering => b.at.cmp(a.at) }
+    out
+}
+
+/// La primera de dos horas; 0 es que no se sabe.
+fn earliest(a: i64, b: i64) -> i64 { if a == 0 || b == 0 { std.num.max(a, b) } else { std.num.min(a, b) } }
+
+fn to_pod(p: ApiPod) -> PodRow {
+    let meta = p.metadata ?? ApiMeta {}
+    let status = p.status ?? ApiPodStatus {}
+    let reason = if meta.deletionTimestamp is .Some(_) {
+        "Terminating"
+    } else {
+        pod_problem(status)
+    }
+    let out_of_memory = reason == "CrashLoopBackOff" && crashed_out_of_memory(status)
+    let spec = p.spec ?? ApiPodSpec {}
+    let owner = pod_owner(meta)
+    let counts = count_containers(spec, status)
+    PodRow {
+        r#namespace: meta.r#namespace ?? "",
+        name: meta.name ?? "",
+        owner_kind: owner.kind ?? "",
+        owner: owner.name ?? "",
+        image: first_image(spec),
+        node: spec.nodeName ?? "",
+        created_at: seconds(meta.creationTimestamp),
+        ready: counts.ready,
+        containers: counts.total,
+        restarts: counts.restarts,
+        restarted_at: counts.restarted_at,
+        finished: (status.phase ?? "") == "Succeeded" && reason == "",
+        healthy: reason == "",
+        reason,
+        out_of_memory,
+    }
+}
+
+/// Quién lo mantiene en marcha. El ReplicaSet de un Deployment se llama como él, un guion y lo que lleva
+/// el pod en `pod-template-hash`: si no es así, es un ReplicaSet suelto.
+fn pod_owner(meta: ApiMeta) -> ApiOwner {
+    let owners: Vec<ApiOwner> = meta.ownerReferences ?? Vec.new()
+    if owners.len() == 0 { return ApiOwner {} }
+    let own = owners[0].clone()
+    for o in owners {
+        if o.controller ?? false { own = o.clone() }
+    }
+    if (own.kind ?? "") != "ReplicaSet" { return own }
+    let name = own.name ?? ""
+    for l in to_labels(meta.labels) {
+        if l.key != "pod-template-hash" || l.value == "" { continue }
+        let tail = "-${l.value}"
+        if name.ends_with(tail) && name.len > tail.len {
+            return ApiOwner { kind: .Some("Deployment"), name: .Some(name[0..name.len - tail.len].clone()) }
+        }
+    }
+    own
+}
+
+struct ContainerCounts {
+    ready: u32 = 0,
+    total: u32 = 0,
+    restarts: u32 = 0,
+    restarted_at: Option<i64> = .None,
+}
+
+/// Los contenedores que siguen en marcha con el pod: los normales y los de arranque que se reinician
+/// siempre. Los demás de arranque solo cuentan para los reinicios, y mientras arranca.
+fn count_containers(spec: ApiPodSpec, status: ApiPodStatus) -> ContainerCounts {
+    let out = ContainerCounts {}
+    let mains: Vec<ApiContainerStatus> = status.containerStatuses ?? Vec.new()
+    let declared: Vec<ApiContainer> = spec.containers ?? Vec.new()
+    out.total = std.num.max(declared.len(), mains.len()).to_u32()
+    for c in mains { add_container(mut out, c, true) }
+
+    let sidecars: Vec<str> = Vec.new()
+    for c in spec.initContainers ?? Vec.new() {
+        if (c.restartPolicy ?? "") == "Always" { sidecars.push(c.name.clone() ?? "") }
+    }
+    out.total += sidecars.len().to_u32()
+    let starting = (status.phase ?? "") == "Pending"
+    for c in status.initContainerStatuses ?? Vec.new() {
+        let stays = sidecars.contains(c.name ?? "")
+        if stays || starting { add_container(mut out, c, stays) }
+    }
+    out
+}
+
+fn add_container(mut out: ContainerCounts, c: ApiContainerStatus, stays: bool) {
+    if stays && (c.ready ?? false) { out.ready += 1 }
+    // Entre varios pueden no caber.
+    let restarts = out.restarts.to_u64() + (c.restartCount ?? 0).to_u64()
+    out.restarts = std.num.min(restarts, 4_294_967_295).to_u32()
+    if (c.restartCount ?? 0) == 0 { return }
+    let last = c.lastState ?? ApiContainerState {}
+    let ended = last.terminated ?? ApiStateDetail {}
+    let .Some(at) = instant(ended.finishedAt) else { return }
+    out.restarted_at = .Some(std.num.max(out.restarted_at ?? at, at))
+}
+
+/// Algún contenedor en CrashLoopBackOff acabó la última vez por falta de memoria.
+fn crashed_out_of_memory(status: ApiPodStatus) -> bool {
+    let all: Vec<ApiContainerStatus> = status.initContainerStatuses ?? Vec.new()
+    all.append_move(status.containerStatuses.clone() ?? Vec.new())
+    let found = false
+    for c in all {
+        if (waiting_reason(c) ?? "") != "CrashLoopBackOff" { continue }
+        let last = c.lastState ?? ApiContainerState {}
+        let terminated = last.terminated ?? ApiStateDetail {}
+        if (terminated.reason ?? "") == "OOMKilled" { found = true }
+    }
+    found
+}
+
+/// Por qué un pod que no se está borrando no está sano; vacío si lo está.
+fn pod_problem(status: ApiPodStatus) -> str {
+    let phase = status.phase ?? "Unknown"
+    if phase == "Succeeded" { return "" }
+    let inits: Vec<ApiContainerStatus> = status.initContainerStatuses ?? Vec.new()
+    let mains: Vec<ApiContainerStatus> = status.containerStatuses ?? Vec.new()
+    if phase == "Running" {
+        if mains.len() == 0 { return "NotReady" }
+        let all_ready = true
+        for c in mains {
+            if !(c.ready ?? false) { all_ready = false }
+        }
+        // Un sidecar es un contenedor de arranque que sigue vivo; uno que ya acabó bien no cuenta.
+        for c in inits {
+            if !(c.ready ?? false) && !completed(c) { all_ready = false }
+        }
+        if all_ready { return "" }
+    }
+
+    // Una espera genérica solo se cuenta si ningún contenedor dice nada más concreto.
+    let generic: Option<str> = .None
+    for c in inits {
+        if waiting_reason(c) is .Some(reason) {
+            if !is_generic_wait(reason) { return reason }
+            generic = first_of(generic, .Some(reason.clone()))
+        }
+    }
+    for c in mains {
+        if waiting_reason(c) is .Some(reason) {
+            if !is_generic_wait(reason) { return reason }
+            generic = first_of(generic, .Some(reason.clone()))
+        }
+    }
+    // Sin nadie esperando: primero quien salió con error, incluidos los de arranque.
+    for c in inits {
+        if failure_reason(c) is .Some(reason) { return reason }
+    }
+    for c in mains {
+        if failure_reason(c) is .Some(reason) { return reason }
+    }
+    if generic is .Some(reason) { return reason.clone() }
+    for c in mains {
+        if !(c.ready ?? false) {
+            if terminated_reason(c) is .Some(reason) { return reason }
+        }
+    }
+    if phase == "Running" { return "NotReady" }
+    status.reason.clone() ?? phase.clone()
+}
+
+fn is_generic_wait(reason: str) -> bool {
+    reason == "PodInitializing" || reason == "ContainerCreating"
+}
+
+/// Terminó con código 0.
+fn completed(c: ApiContainerStatus) -> bool {
+    let state = c.state ?? ApiContainerState {}
+    if state.terminated is .Some(terminated) { (terminated.exitCode ?? 0) == 0 } else { false }
+}
+
+fn waiting_reason(c: ApiContainerStatus) -> Option<str> {
+    let state = c.state ?? ApiContainerState {}
+    let waiting = state.waiting ?? ApiStateDetail {}
+    waiting.reason.clone()
+}
+
+fn terminated_reason(c: ApiContainerStatus) -> Option<str> {
+    let state = c.state ?? ApiContainerState {}
+    let terminated = state.terminated ?? ApiStateDetail {}
+    terminated.reason.clone()
+}
+
+/// El motivo de un contenedor que terminó con un código distinto de 0.
+fn failure_reason(c: ApiContainerStatus) -> Option<str> {
+    let state = c.state ?? ApiContainerState {}
+    let terminated = state.terminated ?? ApiStateDetail {}
+    if (terminated.exitCode ?? 0) == 0 { return .None }
+    terminated.reason.clone()
+}
+
+@derive(std.Json)
+struct ApiPod {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiPodSpec> = .None,
+    status: Option<ApiPodStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiPodStatus {
+    phase: Option<str> = .None,
+    reason: Option<str> = .None,
+    message: Option<str> = .None,
+    conditions: Option<Vec<ApiCondition>> = .None,
+    containerStatuses: Option<Vec<ApiContainerStatus>> = .None,
+    initContainerStatuses: Option<Vec<ApiContainerStatus>> = .None,
+}
+
+@derive(std.Json)
+struct ApiContainerStatus {
+    name: Option<str> = .None,
+    ready: Option<bool> = .None,
+    restartCount: Option<u32> = .None,
+    state: Option<ApiContainerState> = .None,
+    lastState: Option<ApiContainerState> = .None,
+}
+
+@derive(std.Json)
+struct ApiContainerState {
+    running: Option<ApiStateDetail> = .None,
+    waiting: Option<ApiStateDetail> = .None,
+    terminated: Option<ApiStateDetail> = .None,
+}
+
+@derive(std.Json)
+struct ApiStateDetail {
+    reason: Option<str> = .None,
+    message: Option<str> = .None,
+    exitCode: Option<i64> = .None,
+    startedAt: Option<str> = .None,
+    finishedAt: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiEvent {
+    metadata: Option<ApiMeta> = .None,
+    involvedObject: Option<ApiObject> = .None,
+    reason: Option<str> = .None,
+    message: Option<str> = .None,
+    r#type: Option<str> = .None,
+    count: Option<i64> = .None,
+    series: Option<ApiSeries> = .None,
+    firstTimestamp: Option<str> = .None,
+    lastTimestamp: Option<str> = .None,
+    eventTime: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiSeries {
+    count: Option<i64> = .None,
+    lastObservedTime: Option<str> = .None,
+}

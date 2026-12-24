@@ -1,0 +1,463 @@
+/// Tests de las relaciones y de la colocación del mapa.
+namespace venule
+
+fn labels(pairs: [(str, str)]) -> Vec<Label> {
+    let out: Vec<Label> = Vec.new()
+    for p in pairs { out.push(Label { key: p.0.clone(), value: p.1.clone() }) }
+    out
+}
+
+fn deploy() -> Workload {
+    Workload {
+        kind: .Deployment,
+        r#namespace: "tienda",
+        name: "pagos-api",
+        image: "pagos:2.4.1",
+        ready: 1,
+        desired: 3,
+        updated: 3,
+        changed_at: 0,
+        health: .Broken,
+        selector: "app=pagos-api",
+        pod_labels: labels([("app", "pagos-api"), ("tier", "backend")]),
+    }
+}
+
+fn service(name: str, selector: [(str, str)]) -> Service {
+    Service { name: name.clone(), selector: labels(selector) }
+}
+
+fn ingress(name: str, host: str, backends: [str]) -> Ingress {
+    hosted(name, [(host.clone(), b.clone()) for b in backends])
+}
+
+/// Un Ingress con estas parejas de host y Service.
+fn hosted(name: str, pairs: Vec<(str, str)>) -> Ingress {
+    Ingress { name: name.clone(), backends: [Backend { host: p.0.clone(), service: p.1.clone() } for p in pairs] }
+}
+
+/// Un pod de `d`, con las etiquetas de su plantilla y en `nodo-1`; sin `reason`, listo.
+fn own_pod(d: Workload, name: str, reason: str) -> PodDetail {
+    PodDetail {
+        row: PodRow { name: name.clone(), node: "nodo-1", healthy: reason == "", reason: reason.clone(), owner_kind: kind_word(d.kind), owner: d.name.clone() },
+        labels: d.pod_labels.clone(),
+        phase: "Running",
+    }
+}
+
+fn some_pods(d: Workload, prefix: str, count: u64, reason: str) -> Vec<PodDetail> { [own_pod(d, "$prefix-$i", reason) for i in 0..count] }
+
+/// No hay permiso para ver esa lista.
+fn denied(list: ListKind) -> Warning { unread(list, .Forbidden { list }) }
+
+fn unread(list: ListKind, error: KubeError) -> Warning { Warning.Unread { list, error: error.clone(), at: 0 } }
+
+/// `deploy()` con estos pods de más de cada clase, y nada alrededor.
+fn crowd(broken: u64, waiting: u64, healthy: u64) -> Graph {
+    let d = Workload { desired: 0, ..deploy() }
+    let all = some_pods(d, "ok", healthy, "")
+    all.append_move(some_pods(d, "sube", waiting, "ContainerCreating"))
+    all.append_move(some_pods(d, "mal", broken, "Error"))
+    build_graph(d, Around { pods: all })
+}
+
+fn health_name(h: Health) -> str {
+    match h {
+        .Broken => "broken",
+        .Rolling => "rolling",
+        .Healthy => "healthy",
+    }
+}
+
+fn flow_name(f: Flow) -> str {
+    match f {
+        .Ready => "listo",
+        .Starting => "arranca",
+        .Broken => "roto",
+        .Unknown => "?",
+    }
+}
+
+/// Un nodo por línea: `clave|título|detalle|salud`.
+fn nodes_text(d: Workload, g: Graph) -> str {
+    std.text.join(["${n.key}|${node_title(.Es, n)}|${node_detail(.Es, d, g, n)}|${health_name(n.health)}" for n in g.nodes], "\n")
+}
+
+/// Una vena por línea: de qué clave a cuál, cómo va y su grueso.
+fn veins_text(g: Graph) -> str {
+    std.text.join(["${g.nodes[x.from].key} ${g.nodes[x.to].key} ${flow_name(x.flow)} ${x.width}" for x in g.veins], "\n")
+}
+
+fn Around.graph(a: Around, d: Workload) -> Graph { build_graph(d, a) }
+
+/// Cómo va lo que llega a la carga por su primer Service.
+fn trunk(d: Workload, around: Around) -> str {
+    let g = build_graph(d, around)
+    for x in g.veins { if g.nodes[x.from].kind == .Service { return "${flow_name(x.flow)} ${x.width}" } }
+    "ninguna"
+}
+
+fn lines(want: Vec<str>) -> str { std.text.join(want, "\n") }
+
+test "what surrounds a workload, in reading order" {
+    let d = deploy()
+    let around = Around {
+        pods: [own_pod(d, "pagos-api-7f9c-aaaaa", ""), own_pod(d, "pagos-api-7f9c-bbbbb", "CrashLoopBackOff")],
+        services: [
+            service("pagos", [("app", "pagos-api")]),
+            service("otro", [("app", "web")]),
+            Service { headless: true, ..service("interno", [("tier", "backend"), ("app", "pagos-api")]) },
+        ],
+        ingresses: [ingress("ajeno", "otro.example.com", ["otro"]), ingress("tienda", "tienda.example.com", ["otro", "interno", "pagos"])],
+        hpas: [HpaRow { target: "pagos-api", ..hpa("pagos", 3, 3) }, HpaRow { target: "web", ..hpa("web", 3, 3) }, HpaRow { target_kind: "StatefulSet", target: "pagos-api", ..hpa("otro", 3, 3) }],
+    }
+    let g = build_graph(d, around)
+    let want: Vec<str> = [
+        "ingress/tienda|tienda.example.com|Ingress|healthy",
+        "service/pagos|pagos|Service|healthy",
+        "service/interno|interno|headless|healthy",
+        "hpa/pagos|HPA|3 / 3–8|healthy",
+        "carga|pagos-api|1/3 listos|broken",
+        "pod/pagos-api-7f9c-bbbbb|pagos-api-7f9c-bbbbb|CrashLoopBackOff|broken",
+        "pod/pagos-api-7f9c-aaaaa|pagos-api-7f9c-aaaaa|nodo-1|healthy",
+        "faltan|falta 1 por crear||rolling",
+    ]
+    assert nodes_text(d, g) == lines(want)
+    let veins: Vec<str> = [
+        "ingress/tienda service/pagos listo 6.0",
+        "service/pagos carga listo 6.0",
+        "ingress/tienda service/interno listo 6.0",
+        "service/interno carga listo 6.0",
+        "hpa/pagos carga ? 2.5",
+        "carga pod/pagos-api-7f9c-bbbbb roto 2.5",
+        "carga pod/pagos-api-7f9c-aaaaa listo 6.0",
+    ]
+    assert veins_text(g) == lines(veins)
+}
+
+// Los Ingress.
+
+fn ingress_text(pairs: Vec<Backend>) -> str {
+    let d = deploy()
+    let g = build_graph(d, Around { services: [service("pagos", [("app", "pagos-api")]), service("otro", [("app", "web")])], ingresses: [Ingress { name: "i", backends: pairs.clone() }] })
+    std.text.join(["${node_title(.Es, n)}|${node_detail(.Es, d, g, n)}" for n in g.nodes if n.kind == .Ingress], " ")
+}
+
+fn backend(host: str, path: str, to: str) -> Backend { Backend { host: host.clone(), path: path.clone(), service: to.clone() } }
+
+test "an ingress shows the host and the path that reach the workload, and counts the rest" {
+    assert ingress_text([backend("a.com", "/", "otro"), backend("b.com", "/pagos", "pagos")]) == "b.com|/pagos"
+    assert ingress_text([backend("*", "", "pagos")]) == "*|Ingress"
+    assert ingress_text([backend("a.com", "/a", "pagos"), backend("a.com", "/b", "pagos"), backend("a.com", "/c", "pagos")]) == "a.com|/a y 2 más"
+    assert ingress_text([backend("a.com", "/a", "pagos"), backend("b.com", "/b", "pagos"), backend("c.com", "/c", "otro")]) == "a.com y 1 más|/a"
+    assert ingress_text([backend("a.com", "/a", "otro")]) == ""
+}
+
+// Los Services.
+
+test "a service needs all its labels, and one without selector chooses nothing" {
+    let services: Vec<Service> = [service("canary", [("app", "pagos-api"), ("track", "canary")]), service("valor", [("app", "pagos")]), service("externo", [])]
+    let g = build_graph(deploy(), Around { services, ingresses: [ingress("c", "c.example.com", ["canary", "valor", "externo"])] })
+    assert g.nodes.count { n => n.kind == .Service || n.kind == .Ingress } == 0
+}
+
+test "a service that still chooses the running pods is shown after the template has changed" {
+    let d = deploy()
+    let old = own_pod(d, "a", "")
+    old.labels = labels([("app", "viejo")])
+    assert trunk(d, Around { pods: [old], services: [service("pagos", [("app", "viejo")])] }) == "listo 6.0"
+}
+
+test "only a service of the same name that chooses others is shown, and only if no other one chooses the workload" {
+    let d = deploy()
+    let wrong = service("pagos-api", [("app", "pago-api")])
+    let alone = Around { services: [wrong.clone(), service("otro", [("app", "web")])] }
+    assert doubtful(d, alone).len() == 1 && doubtful(d, alone)[0].name == "pagos-api"
+    let g = build_graph(d, alone)
+    assert g.nodes[0].key == "service/pagos-api" && node_detail(.Es, d, g, g.nodes[0]) == "no se sabe"
+    // Sin saber a quién elige, o si es a otros, ni está roto ni lleva vena.
+    assert trunk(d, alone) == "ninguna"
+    let others = Around { answers: [("pagos-api", .Others)], ..alone.clone() }
+    assert trunk(d, others) == "ninguna" && node_detail(.Es, d, others.graph(d), others.graph(d).nodes[0]) == "otros pods"
+    let checked = Around { answers: [("pagos-api", .Nothing)], services: [wrong.clone()], ingresses: [ingress("i", "a.com", ["pagos-api"])] }
+    let h = build_graph(d, checked)
+    assert node_detail(.Es, d, h, h.nodes[1]) == "0 pods"
+    assert veins_text(h) == "ingress/i service/pagos-api ? 2.5\nservice/pagos-api carga roto 2.5"
+    let both = Around { services: [wrong, service("pagos", [("app", "pagos-api")])] }
+    assert doubtful(d, both).len() == 0
+}
+
+fn redis_set() -> Workload { Workload { kind: .StatefulSet, name: "redis", desired: 3, service: "redis-red", selector: "app=redis", pod_labels: labels([("app", "redis")]), ..deploy() } }
+
+test "the service that names the pods of a statefulset is always shown" {
+    let d = redis_set()
+    let services: Vec<Service> = [service("redis", [("app", "redis")]), service("redis-red", [("app", "rediss")])]
+    let g = build_graph(d, Around { services, answers: [("redis-red", .Nothing)] })
+    assert g.nodes[0].key == "service/redis" && g.nodes[1].key == "service/redis-red" && g.nodes[1].reach == .Nothing
+    let blind = build_graph(d, Around { services: [service("redis-red", [])] })
+    assert blind.nodes[0].reach == .Blind && blind.veins[0].flow == .Unknown
+}
+
+test "the trunk is as thick as the ready pods behind the service, and it is cut only if the pods prove it" {
+    let d = deploy()
+    let to_it: Vec<Service> = [service("pagos", [("app", "pagos-api")])]
+    assert trunk(d, Around { pods: some_pods(d, "a", 3, ""), services: to_it.clone() }) == "listo 10.0"
+    assert trunk(d, Around { pods: some_pods(d, "a", 40, ""), services: to_it.clone() }) == "listo 18.0"
+    // Uno roto y otro que arranca, y ninguno listo.
+    let mix = some_pods(d, "a", 1, "ImagePullBackOff")
+    mix.append_move(some_pods(d, "b", 1, "ContainerCreating"))
+    assert trunk(d, Around { pods: mix, services: to_it.clone() }) == "roto 2.5"
+    assert trunk(d, Around { pods: some_pods(d, "a", 2, "ContainerCreating"), services: to_it.clone() }) == "arranca 2.5"
+    // Aún no hay pods: arranca, y si no se pueden crear, está roto.
+    assert trunk(d, Around { services: to_it.clone() }) == "arranca 2.5"
+    assert trunk(Workload { failure: "sin cuota", ..d.clone() }, Around { services: to_it.clone() }) == "roto 2.5"
+    // A cero réplicas a propósito, o si también lleva a los que no están listos, no hay nada que decir.
+    assert trunk(Workload { desired: 0, ready: 0, ..d.clone() }, Around { services: to_it.clone() }) == "? 2.5"
+    let eager: Vec<Service> = [Service { unready_too: true, ..to_it[0].clone() }]
+    assert trunk(d, Around { pods: some_pods(d, "a", 2, "Error"), services: eager }) == "? 2.5"
+    // Sin permiso para ver los pods vale lo que dice la carga.
+    let blind: Vec<Warning> = [denied(.Pods)]
+    assert trunk(d, Around { services: to_it.clone(), warnings: blind.clone() }) == "listo 6.0"
+    assert trunk(Workload { ready: 0, ..d.clone() }, Around { services: to_it.clone(), warnings: blind.clone() }) == "roto 2.5"
+    assert trunk(Workload { ready: 0, health: .Rolling, ..d.clone() }, Around { services: to_it.clone(), warnings: blind.clone() }) == "arranca 2.5"
+}
+
+// Los pods.
+
+test "pods on their way up or down are rolling" {
+    for reason in ["ContainerCreating", "PodInitializing", "NotReady", "Terminating", "Pending"] {
+        assert pod_health(PodRow { name: "a", healthy: false, reason: reason.clone() }) == .Rolling
+    }
+    assert pod_health(PodRow { name: "a", healthy: false, reason: "OOMKilled" }) == .Broken
+}
+
+fn keys(g: Graph) -> str { std.text.join([n.key.clone() for n in g.nodes if column(n.kind) == 3], " ") }
+
+test "a deployment shows first what is broken, and up to 60 pods one by one" {
+    assert keys(crowd(1, 1, 1)) == "pod/mal-0 pod/sube-0 pod/ok-0"
+    assert crowd(2, 3, 55).nodes.len() == 61
+    let many = crowd(2, 3, 56)
+    assert keys(many) == "pod/mal-0 pod/mal-1 pod/sube-0 pod/sube-1 pod/sube-2 grupo/listos"
+    assert node_title(.Es, many.nodes[6]) == "56 listos" && many.pods.len() == 61
+}
+
+test "broken pods are never grouped" {
+    let g = crowd(70, 8, 1)
+    assert g.nodes.count { n => n.kind == .Pod && n.health == .Broken } == 70
+    assert g.nodes.count { n => n.kind == .Pod } == 70
+    assert node_title(.Es, g.nodes[71]) == "8 arrancando" && node_title(.Es, g.nodes[72]) == "1 listo"
+    assert g.veins.len() == 72
+}
+
+fn set_order(kind: Kind, all: Vec<(str, str, str)>) -> str {
+    let d = Workload { kind, desired: 0, ..deploy() }
+    let ps: Vec<PodDetail> = Vec.new()
+    for x in all {
+        let p = own_pod(d, x.0, x.2)
+        p.row.node = x.1.clone()
+        ps.push(p)
+    }
+    keys(build_graph(d, Around { pods: ps }))
+}
+
+test "the pods of a statefulset go by number and those of a daemonset, by node" {
+    let sets: Vec<(str, str, str)> = [("redis-10", "a", ""), ("redis-2", "b", "Error"), ("redis-0", "c", "")]
+    assert set_order(.StatefulSet, sets) == "pod/redis-0 pod/redis-2 pod/redis-10"
+    let agents: Vec<(str, str, str)> = [("x-a", "nodo-10", ""), ("x-b", "nodo-2", ""), ("x-c", "nodo-1", "Error"), ("x-d", "", "Pending")]
+    assert set_order(.DaemonSet, agents) == "pod/x-d pod/x-c pod/x-b pod/x-a"
+}
+
+test "the box of a daemonset pod is its node" {
+    let d = Workload { kind: .DaemonSet, ..deploy() }
+    let p = own_pod(d, "agente-x7k2p", "")
+    let g = build_graph(d, Around { pods: [p.clone()] })
+    assert pod_title(d, p.row) == "nodo-1" && node_detail(.Es, d, g, g.nodes[1]) == "x7k2p"
+    assert pod_title(redis_set(), PodRow { name: "redis-0", healthy: true, reason: "" }) == "redis-0"
+    assert pod_title(deploy(), PodRow { name: "pagos-api-7f9c-x7k2p", healthy: true, reason: "" }) == "x7k2p"
+}
+
+test "a pod that belongs to another workload with the same selector is not drawn" {
+    let d = deploy()
+    let other = own_pod(d, "ajeno", "Error")
+    other.row.owner = "pagos-api-2"
+    let orphan = own_pod(d, "suelto", "")
+    orphan.row.owner = ""
+    orphan.row.owner_kind = ""
+    let vague = own_pod(d, "vago", "")
+    vague.row.owner = "pagos-api-7f9c"
+    vague.row.owner_kind = "ReplicaSet"
+    assert keys(build_graph(Workload { desired: 0, ..d.clone() }, Around { pods: [other, orphan, vague] })) == "pod/suelto pod/vago"
+}
+
+test "pods that nobody has created yet are said, and leftovers do not count as pods" {
+    let d = Workload { desired: 4, ..deploy() }
+    let gone = own_pod(d, "a", "Terminating")
+    let evicted = own_pod(d, "b", "Evicted")
+    evicted.phase = "Failed"
+    let g = build_graph(d, Around { pods: [gone, evicted, own_pod(d, "c", "")] })
+    let last = g.nodes[g.nodes.len() - 1]
+    assert last.kind == .Missing && node_title(.Es, last) == "faltan 3 por crear" && last.health == .Rolling
+    // Sin ver los pods no se sabe si faltan.
+    let blind = build_graph(d, Around { warnings: [denied(.Pods)] })
+    assert blind.nodes.len() == 1
+    // Ni con los de una lectura anterior.
+    let old = Around { pods: [own_pod(d, "c", "")], warnings: [Warning.Unread { list: .Pods, error: .Unreachable, at: AT }] }
+    assert !(build_graph(d, old).nodes.any { n => n.kind == .Missing })
+    assert lone_graph(d).nodes.len() == 1
+}
+
+test "the reasons of a workload that is not stable are those of its broken pods, once each" {
+    let d = Workload { health: .Rolling, ..deploy() }
+    let ps = some_pods(d, "a", 2, "CrashLoopBackOff")
+    ps.append_move(some_pods(d, "b", 1, "ImagePullBackOff"))
+    ps.append_move(some_pods(d, "c", 1, "ContainerCreating"))
+    let g = build_graph(d, Around { pods: ps })
+    assert std.text.join(broken_words(d, g), " ") == "CrashLoopBackOff ImagePullBackOff"
+    // Uno expulsado hace días no dice nada de una carga que está bien.
+    assert broken_words(Workload { health: .Healthy, ..d.clone() }, g).len() == 0
+}
+
+test "shorten cuts the middle and counts characters" {
+    assert shorten("pagos-api", 9) == "pagos-api"
+    assert shorten("pagos-api", 20) == "pagos-api"
+    assert shorten("pagos-api-7f9c", 9) == "pago…7f9c"
+    assert shorten("pagos-api-7f9c", 8) == "pago…f9c"
+    assert shorten("añoñañoña", 9) == "añoñañoña"
+    assert shorten("añoñañoña", 5) == "añ…ña"
+    assert shorten("abc", 2) == "a…"
+    assert shorten("abc", 1) == "…"
+    assert shorten("abc", 0) == ""
+    assert shorten("", 0) == ""
+}
+
+// Dónde va cada caja.
+
+fn boxes_text(l: Layout) -> str { std.text.join(["${b.x} ${b.y} ${b.w}" for b in l.boxes], "\n") }
+
+/// Un Ingress, un Service, la carga y `n` pods.
+fn plain_graph(n: u64) -> Graph {
+    let d = Workload { desired: 0, ..deploy() }
+    build_graph(d, Around { pods: some_pods(d, "p", n, ""), services: [service("pagos", [("app", "pagos-api")])], ingresses: [ingress("i", "a.com", ["pagos"])] })
+}
+
+test "the boxes are where the prototype has them" {
+    // Los números son los del prototipo en una ventana de 1280.
+    let want: Vec<str> = [
+        "1.0 146.0 112.666664", "157.66666 146.0 112.666664", "314.3333 146.0 112.666664", "471.0 76.0 192.0", "471.0 146.0 192.0", "471.0 216.0 192.0",
+    ]
+    assert boxes_text(layout(plain_graph(3), 664.0, 600.0, 0.0)) == lines(want)
+    // Desde 900 los pods son más anchos, y con más de siete van más juntos.
+    let wide = layout(plain_graph(8), 1100.0, 600.0, 0.0)
+    assert wide.boxes[3].w == 230.0 && wide.boxes[0].w == 170.0
+    assert wide.boxes[4].y - wide.boxes[3].y == 56.0
+}
+
+test "nothing overlaps or leaves the map, at any width" {
+    let d = Workload { desired: 9, ..deploy() }
+    let services: Vec<Service> = [service("s$i", [("app", "pagos-api")]) for i in 0..3u64]
+    let ingresses: Vec<Ingress> = [ingress("i$i", "a.com", ["s0"]) for i in 0..5u64]
+    let g = build_graph(d, Around { pods: some_pods(d, "p", 9, ""), services, ingresses, hpas: [HpaRow { target: "pagos-api", ..hpa("h", 3, 3) }] })
+    for w in [592.0f32, 664.0, 901.0, 1100.0] {
+        let l = layout(g, w, 700.0, 0.0)
+        for i in 0..l.boxes.len() {
+            let a = l.boxes[i]
+            assert a.x >= 1.0 && a.x + a.w <= w - 0.9 && a.y >= 0.0 && a.y + BOX_H <= l.height && a.w > 80.0
+            for j in 0..i {
+                let b = l.boxes[j]
+                assert a.x >= b.x + b.w || b.x >= a.x + a.w || a.y >= b.y + BOX_H || b.y >= a.y + BOX_H
+            }
+        }
+    }
+}
+
+test "while many pods scroll, the rest stays in the middle of what is seen" {
+    let g = plain_graph(40)
+    let from: f32 = 0.0
+    for scroll in [0.0f32, 700.0, 100000.0] {
+        let l = layout(g, 664.0, 400.0, scroll)
+        assert l.height == 40.0 * 56.0 + 16.0 && l.scroll >= from
+        from = l.scroll
+        for i in 0..3u64 { assert l.boxes[i].y - l.scroll == 176.0 }
+    }
+    let end = layout(g, 664.0, 400.0, 100000.0)
+    assert end.scroll == end.height - 400.0
+    assert end.boxes[42].y + BOX_H <= end.height
+}
+
+test "two columns that do not fit both reach their end" {
+    let d = Workload { desired: 0, ..deploy() }
+    let g = build_graph(d, Around { pods: some_pods(d, "p", 40, ""), services: [service("pagos", [("app", "pagos-api")])], ingresses: [ingress("i$i", "a.com", ["pagos"]) for i in 0..20u64] })
+    let top = layout(g, 664.0, 400.0, 0.0)
+    assert top.boxes[0].y == 12.0 && top.boxes[22].y == 12.0
+    let end = layout(g, 664.0, 400.0, 100000.0)
+    assert std.f32.abs(end.boxes[19].y + BOX_H + 12.0 - end.height) < 0.1
+    // Cualquier caja se puede traer a la vista.
+    for i in 0..g.nodes.len() {
+        let seen = layout(g, 664.0, 400.0, top.reveal(g, i))
+        let y = seen.boxes[i].y - seen.scroll
+        assert y >= 0.0 && y + BOX_H <= 400.0
+    }
+}
+
+/// Un pod que ha terminado bien y se ha quedado ahí, como los que deja un nodo al apagarse.
+fn finished_pod(d: Workload, name: str) -> PodDetail {
+    let p = own_pod(d, name, "")
+    p.row.finished = true
+    p.phase = "Succeeded"
+    p
+}
+
+test "a finished pod is not a replica: it does not count as ready, nor hides that nobody answers" {
+    let d = Workload { ready: 0, desired: 3, ..deploy() }
+    let to_it: Vec<Service> = [service("pagos", [("app", "pagos-api")])]
+    let ps = some_pods(d, "a", 3, "CrashLoopBackOff")
+    ps.push(finished_pod(d, "viejo"))
+    let g = build_graph(d, Around { pods: ps.clone(), services: to_it.clone() })
+    assert trunk(d, Around { pods: ps, services: to_it.clone() }) == "roto 2.5"
+    assert veins_text(g).ends_with("carga pod/viejo ? 2.5")
+    let last = g.nodes[g.nodes.len() - 1]
+    assert last.key == "pod/viejo" && node_detail(.Es, d, g, last) == "Completed"
+    // Tampoco suma al lado de uno que sí está listo.
+    assert trunk(d, Around { pods: [own_pod(d, "b", ""), finished_pod(d, "viejo")], services: to_it.clone() }) == "listo 6.0"
+    // A cero réplicas a propósito, uno que terminó no quiere decir que arranque nada.
+    assert trunk(Workload { desired: 0, ..d.clone() }, Around { pods: [finished_pod(d, "viejo")], services: to_it.clone() }) == "? 2.5"
+    // Solo quedan los que terminaron: los que pide están por crear.
+    let left = build_graph(d, Around { pods: [finished_pod(d, "viejo")], services: to_it })
+    assert left.veins[0].flow == .Starting && node_title(.Es, left.nodes[left.nodes.len() - 1]) == "faltan 3 por crear"
+}
+
+test "finished pods have a group of their own" {
+    let d = Workload { desired: 0, ..deploy() }
+    let ps = some_pods(d, "ok", 60, "")
+    ps.push(finished_pod(d, "v1"))
+    ps.push(finished_pod(d, "v2"))
+    let g = build_graph(d, Around { pods: ps })
+    assert node_title(.Es, g.nodes[1]) == "60 listos" && node_title(.Es, g.nodes[2]) == "2 terminados"
+    assert g.veins[1].flow == .Unknown && g.veins[1].width == THIN
+}
+
+test "a pod whose containers are ready but is not ready itself does not count" {
+    let d = Workload { ready: 0, ..deploy() }
+    let p = own_pod(d, "a", "")
+    p.conditions = [Condition { name: "Ready", status: "False", reason: "ReadinessGatesNotReady", message: "", since: .None }]
+    assert p.class() == .Waiting && p.standing().1 == "ReadinessGatesNotReady"
+    assert trunk(d, Around { pods: [p], services: [service("pagos", [("app", "pagos-api")])] }) == "arranca 2.5"
+}
+
+test "without the pods, a pod is not said to be missing nor an ingress to be absent" {
+    let g = build_graph(deploy(), Around { warnings: [unread(.Pods, .Unreachable), unread(.Services, .Unreachable)] })
+    assert g.nodes.len() == 1 && g.blind(.Pods) == .Some(.Unreachable) && g.blind(.Ingresses) is .None
+}
+
+test "a column of boxes is as wide as its longest text when there is room, and as always if not" {
+    let g = plain_graph(3)
+    let asked: [f32; 4] = [0.0, 60.0, 60.0, 60.0]
+    assert boxes_text(layout_wide(g, 664.0, 600.0, 0.0, asked)) == boxes_text(layout(g, 664.0, 600.0, 0.0))
+    let long: [f32; 4] = [70.0, 400.0, 400.0, 150.0]
+    let l = layout_wide(g, 664.0, 600.0, 0.0, long)
+    assert l.widths[1] > 150.0 && l.widths[2] == l.widths[1] && l.widths[3] >= 150.0 && l.widths[0] >= 90.0
+    for c in 0..3u64 { assert l.x[c] + l.widths[c] + 31.0 <= l.x[c + 1] }
+    assert l.x[3] + l.widths[3] <= 664.0
+    let roomy = layout_wide(g, 1100.0, 600.0, 0.0, long)
+    assert roomy.widths[1] == BOX_MAX_W && roomy.widths[2] == BOX_MAX_W
+}

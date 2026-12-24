@@ -1,0 +1,126 @@
+/// Tests de cómo se piden los pods: solo con su pantalla abierta, por páginas y sin que la lista encoja.
+namespace venule
+
+const ALL_PODS_URL: str = "http://localhost/api/v1/pods?limit=500"
+const HOME_PODS_URL: str = "http://localhost/api/v1/namespaces/tienda/pods?limit=500"
+
+/// Lo primero que cuenta `run_pods`, `count` respuestas. Luego se sale de la pantalla y pasan `away` ms.
+fn pods_told(count: u64, away: i64) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let out = std.sync.Channel.new<Reply>(64)
+    let wanted = no_lists()
+    wanted.with { mut w => w.push(.Pods) }
+    let got: Vec<str> = Vec.new()
+    scope {
+        let worker = fork { run_pods(wanted, "tienda", out) }
+        for _ in 0..count { got.push(next_reply(out)) }
+        wanted.with { mut w => w.clear() }
+        std.time.sleep(std.time.millis(away))
+        for _ in 0..out.len() { got.push("y ${next_reply(out)}") }
+        worker.cancel()
+    }
+    std.sync.Channel.release(move out)
+    let _ = std.sync.Mutex.into_inner(move wanted)
+    std.text.join(got, "|")
+}
+
+test "pods are not asked for once their screen is closed" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(ALL_PODS_URL, 200, page("uno", ""))
+        assert pods_told(1, 5_600) == "Pods 1"
+        assert requested().len() == 1
+    }
+}
+
+test "the first time each page is shown as it comes, and then the whole list changes at once" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(ALL_PODS_URL, 200, page("uno", "a"))
+        serve("$ALL_PODS_URL&continue=a", 200, page("dos", "b"))
+        serve("$ALL_PODS_URL&continue=b", 200, page("tres", ""))
+        let start = std.perf.now_ns()
+        assert pods_told(4, 0) == "Pods 1, hay más|Pods 2, hay más|Pods 3|Pods 3"
+        assert std.perf.now_ns() - start >= 5_000 * MS
+        assert requested().len() == 6
+    }
+}
+
+test "pods of the only namespace that can be seen" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(ALL_PODS_URL, 403, DENIED_JSON)
+        serve(HOME_PODS_URL, 200, page("mio", ""))
+        assert pods_told(1, 0) == "Pods 1 tienda"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 403, DENIED_JSON)
+        assert pods_told(1, 0) == "No tienes permiso para ver Pods."
+    }
+}
+
+test "a page that expires starts the list again, and one that fails says so" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(ALL_PODS_URL, 200, page("uno", "viejo"))
+        serve("$ALL_PODS_URL&continue=viejo", 410, "{}")
+        // Otra vez desde el principio, y no dos veces el mismo pod.
+        assert pods_told(2, 0) == "Pods 1, hay más|${message(.Es, .Expired)}"
+    }
+}
+
+test "a cluster with too many pods is read up to a limit, and it is said" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let many = std.text.join(["{}" for _ in 0..500u64], ",")
+        for i in 0..21u64 {
+            let url = if i == 0 { ALL_PODS_URL } else { "$ALL_PODS_URL&continue=t$i" }
+            serve(url, 200, r#"{"metadata":{"continue":"NEXT"},"items":[ITEMS]}"#.replace("NEXT", "t${i + 1}").replace("ITEMS", many))
+        }
+        let told = std.text.split(pods_told(21, 0), "|")
+        assert told[0] == "Pods 500, hay más" && told[18] == "Pods 9500, hay más" && told[20] == "Pods 10000, hay más"
+        assert requested().len() == 20
+    }
+}
+
+test "leaving the screen halfway stops asking for pages" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), SlowClient } {
+        for i in 0..10u64 {
+            serve(if i == 0 { ALL_PODS_URL } else { "$ALL_PODS_URL&continue=t$i" }, 200, page("p$i", "t${i + 1}"))
+        }
+        // Cada página tarda 0,2 s: en este rato llegarían ocho.
+        let told = std.text.split(pods_told(2, 1_600), "|")
+        assert told.len() <= 3 && requested().len() <= 3
+    }
+}
+
+test "a read that ends halfway never makes the list shorter" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(ALL_PODS_URL, 200, page("uno", "a"))
+        serve("$ALL_PODS_URL&continue=a", 200, page("dos", "b"))
+        serve("$ALL_PODS_URL&continue=b", 500, "{}")
+        // La segunda lectura también falla en la tercera página, y lo que se ve no cambia.
+        let down = message(.Es, .Unreachable)
+        assert pods_told(4, 0) == "Pods 1, hay más|Pods 2, hay más|$down|$down"
+    }
+}
+
+test "coming back halfway through a read asks again at once" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), SlowClient } {
+        for i in 0..4u64 {
+            serve(if i == 0 { ALL_PODS_URL } else { "$ALL_PODS_URL&continue=t$i" }, 200, page("p$i", if i == 3 { "" } else { "t${i + 1}" }))
+        }
+        let out = std.sync.Channel.new<Reply>(64)
+        let wanted = no_lists()
+        wanted.with { mut w => w.push(.Pods) }
+        let got = ""
+        scope {
+            let worker = fork { run_pods(wanted, "tienda", out) }
+            let _ = next_reply(out)
+            wanted.with { mut w => w.clear() }
+            std.time.sleep(std.time.millis(600))
+            for _ in 0..out.len() { let _ = next_reply(out) }
+            wanted.with { mut w => w.push(.Pods) }
+            let start = std.perf.now_ns()
+            got = next_reply(out)
+            if std.perf.now_ns() - start > 3_000 * MS { got = "tarde" }
+            worker.cancel()
+        }
+        assert got == "Pods 4"
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}

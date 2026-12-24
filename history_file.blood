@@ -1,0 +1,355 @@
+/// El archivo del historial de Latido y quien lo escribe. La ventana nunca espera al disco: los apuntes le
+/// llegan a ella por un lado y al archivo por otro.
+///
+/// Hay un archivo por clúster y solo lo escribe una Venule, la que tiene cogido el cerrojo de al lado. Las
+/// demás lo leen al abrir, trabajan de memoria y, cuando la primera se cierra, una sigue escribiendo.
+namespace venule
+
+/// Permiso 0600.
+const PRIVATE_FILE: u32 = 384
+/// De un archivo más grande solo se lee el final.
+const MAX_HISTORY: u64 = 32 * 1024 * 1024
+/// Cada cuánto se escribe lo nuevo, si lo hay.
+const WRITE_MS: i64 = 500
+
+/// Los plazos de quien escribe.
+struct Pace {
+    /// Cada cuánto se escribe que se sigue leyendo.
+    beat_ms: u64 = 60_000,
+    /// Cada cuánto se mira si la otra Venule se ha cerrado, y si ya se puede escribir.
+    turn_ms: i64 = 5_000,
+    broken_ms: i64 = 60_000,
+    /// Con Venule siempre abierta, cada cuánto se mira si al archivo le sobra algo.
+    tidy_ms: u64 = 86_400_000,
+    /// Los bytes que se guardan en memoria mientras no se puede escribir.
+    backlog: u64 = 4_194_304,
+}
+
+/// Lo que hay que escribir.
+enum Ink {
+    Note(Entry),
+    /// Cómo ha dejado el usuario la pantalla, para la próxima vez.
+    Look(str),
+}
+
+/// Quien apunta y lo que falta por recoger: para la ventana (`trail`) y para el archivo (`ink`). Lo comparten
+/// las tareas y la ventana con un cerrojo que se suelta enseguida: con él puesto no se espera a nada.
+struct Scribe {
+    recorder: Recorder = Recorder {},
+    trail: Vec<Entry> = Vec.new(),
+    ink: Vec<Ink> = Vec.new(),
+    /// Y lo que la ventana les encarga a las tareas de los operadores.
+    errands: Errands = Errands {},
+    /// Los logs, que no se apuntan en ningún sitio: solo comparten el cerrojo.
+    logs: LogDesk = LogDesk {},
+}
+
+fn new_scribe() -> std.sync.Mutex<Scribe> { std.sync.Mutex.new<Scribe>(Scribe {}) }
+
+/// Apunta lo que traiga una respuesta.
+fn Scribe.note(mut s: Scribe, r: Reply) {
+    let .Listed { rows, at, .. } = r else { return }
+    for e in s.recorder.note(rows, at) {
+        s.trail.push(e.clone())
+        s.ink.push(Ink.Note(e.clone()))
+    }
+}
+
+fn take_ink(scribe: std.sync.Mutex<Scribe>) -> Vec<Ink> { scribe.with { mut s => std.mem.take(mut s.ink) } }
+
+/// El archivo de un clúster. El nombre no dice cuál es: es un resumen de su dirección y su contexto.
+fn history_path(dir: str, server: str, context: str) -> str {
+    if dir == "" { return "" }
+    let sum = std.crypto.sha256("$server\n$context")
+    "$dir/latido-${std.enc.hex_str(sum[0..16])}"
+}
+
+/// Dónde se guarda cómo ha dejado el usuario la pantalla de Latido.
+fn look_path(dir: str) -> str { if dir == "" { "" } else { "$dir/latido-vista" } }
+
+struct Loaded {
+    reading: Reading = Reading {},
+    /// Le sobran líneas, es de otra versión o lo puede leer otro usuario: conviene escribirlo de nuevo.
+    untidy: bool = false,
+    /// No es de esta versión.
+    foreign: bool = false,
+    /// Casi todo es de hace más de siete días. O Venule llevaba mucho cerrada, o el reloj va adelantado.
+    fading: bool = false,
+}
+
+/// Lee el archivo. Si no existe, está vacío.
+fn load_history(path: str, now: i64) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Loaded {},
+        _ => ?,
+    }
+    let skipped = if info.len > MAX_HISTORY { info.len - MAX_HISTORY } else { 0 }
+    let text = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, skipped, info.len - skipped, mut text)?
+    let reading = read_history(text.view_of())
+    // Lo que falta de uno enorme es lo más viejo, y no hace falta guardarlo.
+    if skipped > 0 { reading.known = true }
+    let open_to_others = info.mode.to_u32() % 64 != 0
+    let foreign = info.len > 0 && !reading.known
+    let untidy = info.len > 0 && (foreign || skipped > 0 || open_to_others || reading.oldest < now - KEPT_SECS - 86_400
+        || reading.lines > 2 * reading.history.size() + 5_000)
+    let before = reading.history.read_secs()
+    reading.history.forget(now - KEPT_SECS)
+    Loaded { fading: reading.history.read_secs() * 2 < before, reading, untidy, foreign }
+}
+
+/// Escribe de nuevo el archivo, si le hace falta, sin nada que sobre. Lo hace en otro y luego lo cambia: si
+/// algo falla, el que había sigue entero. El de otra versión se guarda aparte, y también uno del que se va a olvidar casi
+/// todo: con el reloj adelantado por error, ahí queda el historial de verdad.
+fn tidy_history(path: str, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let loaded = load_history(path, now)?
+    if !loaded.untidy { return }
+    let fresh = "$path.nuevo"
+    let old = "$path.antes"
+    let aside = loaded.foreign || loaded.fading
+    try {
+        replace_file(fresh, loaded.reading.history.write().view_of())?
+        if aside { std.sys.Fs.rename(path, old)? }
+        std.sys.Fs.rename(fresh, path)?
+    } catch { e => {
+        std.sys.Fs.remove(fresh) ?? ()
+        if aside && !(std.sys.Fs.exists(path) ?? true) { std.sys.Fs.rename(old, path) ?? () }
+        fail e
+    } }
+}
+
+fn replace_file(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, PRIVATE_FILE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+/// Añade al final lo que hay en `draft`, o nada. `first`: es lo primero desde que se tiene el cerrojo. Si el archivo está
+/// vacío y `draft` no dice cómo estaba todo, alguien lo ha borrado: falla con `NotFound`.
+fn append_history(path: str, draft: Draft, first: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, PRIVATE_FILE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let size = std.sys.Fs.size(fd)?
+    if size == 0 {
+        if !draft.whole { fail std.sys.io(.NotFound, path) }
+        out.push_str(HISTORY_HEAD)
+        out.push_byte('\n')
+    } else if first {
+        // Lo último que haya puede ser una línea cortada: lo nuevo no se junta con ella.
+        out.push_byte('\n')
+    }
+    out.push_bytes(draft.text.view_of())
+    try { std.sys.Fs.write_all(fd, out.view_of())? } catch { e => {
+        // Con el disco lleno puede entrar un trozo. Se volverá a escribir entero.
+        std.sys.Fs.truncate(fd, size) ?? ()
+        fail e
+    } }
+}
+
+/// Lo que está por escribir. Las lecturas seguidas de una lista se juntan en una línea por minuto. Si no se puede
+/// escribir, espera aquí: nada se da por leído en el archivo sin lo que se vio entonces.
+struct Draft {
+    text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    reads: Vec<Option<Cover>> = [.None, .None, .None, .None, .None, .None],
+    /// Se entiende sin lo que ya hubiera escrito: dice cómo estaba todo. Lo primero que se apunta al abrir lo dice.
+    whole: bool = true,
+    /// Cada lectura en su línea, sin juntar: mientras escribe otra Venule hace falta saber cuándo fue cada una.
+    exact: bool = false,
+}
+
+/// Recoge lo apuntado. Si ya ocupa más de `limit`, lo tira y empieza con lo que se sabe ahora; lo tirado será un hueco.
+fn Draft.collect(mut p: Draft, dir: str, limit: u64, scribe: std.sync.Mutex<Scribe>) needs { std.sys.Fs } {
+    for e in save_looks(dir, take_ink(scribe)) { p.add(e) }
+    if p.text.len() <= limit { return }
+    let (missed, known) = scribe.with { mut s => (std.mem.take(mut s.ink), s.recorder.snapshot()) }
+    let _ = save_looks(dir, move missed)
+    p = Draft { exact: p.exact }
+    for e in known { p.add(e) }
+}
+
+/// Añade cómo está todo ahora: el archivo donde estaba lo de antes ya no existe.
+fn Draft.add_known(mut p: Draft, dir: str, scribe: std.sync.Mutex<Scribe>) needs { std.sys.Fs } {
+    let (missed, known) = scribe.with { mut s => (std.mem.take(mut s.ink), s.recorder.snapshot()) }
+    for e in save_looks(dir, move missed) { p.add(e) }
+    for e in known { p.add(e) }
+    p.whole = true
+}
+
+fn Draft.add(mut p: Draft, e: Entry) {
+    match e {
+        .Read { track, since, at } => {
+            if p.exact {
+                p.close_read(track)
+                e.write(mut p.text)
+                return
+            }
+            if p.reads[track] is .Some(c) && since <= c.to && since >= c.since {
+                p.reads[track] = .Some(Cover { since: c.since, to: std.num.max(c.to, at) })
+                return
+            }
+            p.close_read(track)
+            p.reads[track] = .Some(Cover { since, to: at })
+        },
+        .Start { track, .. } => {
+            p.close_read(track)
+            e.write(mut p.text)
+        },
+        _ => e.write(mut p.text),
+    }
+}
+
+fn Draft.close_read(mut p: Draft, track: u64) {
+    let .Some(c) = p.reads[track] else { return }
+    let read = Entry.Read { track, since: c.since, at: c.to }
+    p.reads[track] = .None
+    read.write(mut p.text)
+}
+
+/// Lo que se sabe del archivo al coger el cerrojo.
+@derive(Copy)
+struct Desk {
+    /// Puede que le sobre algo.
+    untidy: bool,
+    foreign: bool,
+    /// La ventana dice que no se está guardando.
+    unsaved: bool = false,
+}
+
+/// Lee el historial, se lo da a la ventana y escribe lo que se vaya apuntando. Acaba al cancelar su tarea o
+/// cerrar `out`, y entonces escribe lo que falte.
+fn run_history(dir: str, path: str, scribe: std.sync.Mutex<Scribe>, out: std.sync.Channel<Reply>)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    write_history(dir, path, Pace {}, scribe, out)
+}
+
+/// Lo mismo, con los plazos que se digan.
+fn write_history(dir: str, path: str, pace: Pace, scribe: std.sync.Mutex<Scribe>, out: std.sync.Channel<Reply>)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let loaded = if path == "" { Loaded {} } else { try { load_history(path, wall_seconds())? } catch { std.sys.IoError { .. } => Loaded {} } }
+    let Loaded { reading, untidy, foreign, .. } = move loaded
+    if !deliver(out, Reply.HistoryReady { history: move reading.history, at: wall_seconds() }) { return }
+    let desk = Desk { untidy, foreign }
+    let draft = Draft {}
+    let closing = false
+    loop {
+        let why = try {
+            if path == "" { fail std.sys.io(.Invalid, path) }
+            make_state_dir(dir)?
+            private_file("$path.cerrojo")?
+            std.sys.Fs.with_lock("$path.cerrojo", .ExclusiveNonBlocking) { keep_writing(dir, path, pace, mut desk, mut draft, scribe, out)? }?
+            return
+        } catch { std.sys.IoError { kind, .. } => kind }
+        if closing { return }
+        if why == .NotFound { draft.add_known(dir, scribe) }
+        // Escribe otra Venule.
+        if why == .WouldBlock { draft.exact = true }
+        // Si la escribe otra Venule o la han borrado, no se pierde nada.
+        let waiting = why == .WouldBlock || why == .NotFound
+        if !waiting && !desk.unsaved {
+            desk.unsaved = true
+            if !deliver(out, Reply.Keeping { saved: false }) { return }
+        }
+        for _ in 0..std.num.max((if waiting { pace.turn_ms } else { pace.broken_ms }) / WRITE_MS, 1) {
+            let more = rest(out)
+            draft.collect(dir, pace.backlog, scribe)
+            if more { continue }
+            // Un último intento con lo que quede.
+            closing = true
+            break
+        }
+    }
+}
+
+/// Escribe mientras tenga el cerrojo, hasta que haya que acabar. Lo que no se pueda escribir se queda en `draft`.
+fn keep_writing(dir: str, path: str, pace: Pace, mut desk: Desk, mut draft: Draft, scribe: std.sync.Mutex<Scribe>, out: std.sync.Channel<Reply>)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    // En el de otra versión no se escribe: antes se aparta. Todo lo demás se repasa después de escribir, y si repasar
+    // falla, se sigue apuntando igual.
+    if desk.foreign {
+        desk.foreign = false
+        try { tidy_history(path, wall_seconds())? } catch { std.sys.IoError { .. } => {} }
+    }
+    if draft.exact {
+        // Lo escribía otra hasta ahora: lo suyo se queda, y de lo de aquí se añade lo que leyó después.
+        let missed = scribe.with { mut s =>
+            s.recorder.restate()
+            std.mem.take(mut s.ink)
+        }
+        for e in save_looks(dir, move missed) { draft.add(e) }
+        for track in 0..TRACKED.len { draft.close_read(track) }
+        draft.text = take_over(draft.text.view_of(), load_history(path, wall_seconds())?.reading.history)
+        draft.exact = false
+    }
+    let first = true
+    let beat: u64 = 0
+    let tidied = std.perf.now_ns()
+    loop {
+        let more = rest(out)
+        draft.collect(dir, pace.backlog, scribe)
+        let now = std.perf.now_ns()
+        if !more || first || now - beat >= pace.beat_ms * 1_000_000 {
+            for track in 0..TRACKED.len { draft.close_read(track) }
+            beat = now
+        }
+        if draft.text.len() > 0 {
+            append_history(path, draft, first)?
+            draft.text.clear()
+            draft.whole = false
+            first = false
+            if desk.unsaved {
+                desk.unsaved = false
+                if !deliver(out, Reply.Keeping { saved: true }) { more = false }
+            }
+        }
+        if !more { return }
+        if desk.untidy || now - tidied >= pace.tidy_ms * 1_000_000 {
+            desk.untidy = false
+            tidied = now
+            try { tidy_history(path, wall_seconds())? } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+}
+
+/// Guarda cómo ha quedado la pantalla, si ha cambiado, y devuelve los apuntes. Si no se puede, la próxima vez se
+/// abrirá como la anterior.
+fn save_looks(dir: str, move all: Vec<Ink>) -> Vec<Entry> needs { std.sys.Fs } {
+    let notes: Vec<Entry> = Vec.new()
+    let look: Option<str> = .None
+    for ink in move all {
+        match move ink {
+            .Note(e) => notes.push(e),
+            .Look(text) => look = .Some(text),
+        }
+    }
+    if look is .Some(text) && dir != "" { std.sys.Fs.write_atomic(look_path(dir), text) ?? () }
+    notes
+}
+
+/// `false` si hay que acabar.
+fn rest(out: std.sync.Channel<Reply>) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..WRITE_MS / POLL_MS {
+        if !pause(out) { return false }
+    }
+    true
+}
+
+/// La carpeta de Venule, 0700 si la crea ella.
+fn make_state_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+    try { std.sys.Fs.create_dir_mode(dir, PRIVATE_MODE)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => (),
+        _ => ?,
+    }
+}
+
+/// Crea un archivo vacío que solo puede abrir este usuario, si no está.
+fn private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, PRIVATE_FILE)?)
+}

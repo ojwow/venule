@@ -1,0 +1,257 @@
+/// Tipos de Venule y reglas de salud. Funciones puras, sin red ni ventana.
+namespace venule
+
+@derive(Copy, Eq)
+enum Health { Broken, Rolling, Healthy }
+
+struct Label {
+    key: str,
+    value: str,
+}
+
+/// Las cargas que mantienen pods en marcha.
+@derive(Copy, Eq)
+enum Kind { Deployment, StatefulSet, DaemonSet }
+
+struct Workload {
+    kind: Kind,
+    r#namespace: str,
+    name: str,
+    image: str,
+    ready: u32,
+    desired: u32,
+    updated: u32,
+    /// Cuándo cambió por última vez lo que se pide de ella.
+    changed_at: i64,
+    health: Health,
+    selector: str,
+    pod_labels: Vec<Label>,
+    /// En un StatefulSet, el Service que da nombre a sus pods.
+    service: str = "",
+    /// Por qué Kubernetes no puede crear los pods; vacío si puede.
+    failure: str = "",
+}
+
+struct PodRow {
+    r#namespace: str = "",
+    name: str,
+    /// De quién es: tipo y nombre. El de un Deployment, y no el ReplicaSet que hay en medio. Vacíos si
+    /// no es de nadie.
+    owner_kind: str = "",
+    owner: str = "",
+    /// La del primer contenedor.
+    image: str = "",
+    /// Vacío si aún no tiene.
+    node: str = "",
+    created_at: i64 = 0,
+    /// Cuántos contenedores tiene listos y cuántos lleva.
+    ready: u32 = 0,
+    containers: u32 = 0,
+    restarts: u32 = 0,
+    /// Cuándo fue el último reinicio, si el clúster aún lo guarda.
+    restarted_at: Option<i64> = .None,
+    /// Ha acabado bien y no tiene que volver a arrancar.
+    finished: bool = false,
+    healthy: bool,
+    reason: str,
+    /// Se cierra una y otra vez, y la última fue por quedarse sin memoria.
+    out_of_memory: bool = false,
+}
+
+@derive(Copy, Eq)
+enum JobState { Running, Complete, Failed, Suspended }
+
+struct JobRow {
+    r#namespace: str,
+    name: str,
+    /// El CronJob que lo creó; vacío si no fue ninguno.
+    cron: str,
+    state: JobState,
+    health: Health,
+    /// Cuántos pods han acabado bien, cuántos tienen que hacerlo y cuántos han fallado.
+    succeeded: u32,
+    completions: u32,
+    failed: u32,
+    /// Por qué se dio por fallido, como lo dice Kubernetes; vacío si no lo está.
+    reason: str,
+    started_at: Option<i64>,
+    ended_at: Option<i64>,
+    /// La del primer contenedor.
+    image: str = "",
+}
+
+struct CronRow {
+    r#namespace: str,
+    name: str,
+    schedule: str,
+    /// Vacía: la del clúster.
+    time_zone: str,
+    suspended: bool,
+    /// Los Jobs suyos en marcha.
+    active: u32,
+    /// Cuándo le tocó por última vez y cuándo acabó bien la última que lo hizo.
+    last_at: Option<i64>,
+    last_ok_at: Option<i64>,
+    /// Cuándo le toca, si se puede saber: ver `next_run`.
+    next_at: Option<i64> = .None,
+    health: Health,
+    /// La del primer contenedor de sus Jobs.
+    image: str = "",
+}
+
+/// Una medida de Kubernetes.
+@derive(Eq)
+enum Amount {
+    /// De lo que piden los pods.
+    Percent(u32),
+    /// Con sus unidades, como `412Mi` o `1500`.
+    Quantity(str),
+    Unknown,
+}
+
+/// Lo que mira un autoescalado: cómo está ahora y cómo tendría que estar.
+struct HpaMetric {
+    name: str,
+    /// Si solo mira uno de los del pod.
+    container: str = "",
+    now: Amount,
+    goal: Amount,
+}
+
+/// Un HorizontalPodAutoscaler.
+struct HpaRow {
+    r#namespace: str,
+    name: str,
+    /// Lo que escala: tipo y nombre.
+    target_kind: str,
+    target: str,
+    min: u32,
+    max: u32,
+    current: u32,
+    desired: u32,
+    metrics: Vec<HpaMetric>,
+    /// Por qué no puede escalar; vacío si puede.
+    failure: str,
+    health: Health,
+}
+
+/// Cuánto se usa de algo y cuánto hay, que nunca es 0.
+@derive(Copy)
+struct Usage {
+    used: u64,
+    total: u64,
+}
+
+fn Usage.percent(u: Usage) -> u32 { (u.used.to_f64() * 100.0 / u.total.to_f64() + 0.5).to_u32() }
+
+struct NodeRow {
+    name: str,
+    roles: Vec<str>,
+    /// No admite pods nuevos porque alguien lo ha apartado.
+    cordoned: bool,
+    /// `NotReady`, `Unknown` si no contesta, o la presión que sufre; vacío si está bien.
+    problem: str,
+    health: Health,
+    /// Lo que pueden usar los pods, en milésimas de núcleo y en bytes.
+    cpu_total: u64,
+    memory_total: u64,
+    /// `.None` si no se sabe: lo dice metrics-server, que puede faltar.
+    cpu: Option<Usage> = .None,
+    memory: Option<Usage> = .None,
+}
+
+/// Lo que usa un nodo, en milésimas de núcleo y en bytes.
+struct NodeUsage {
+    name: str,
+    cpu: Option<u64>,
+    memory: Option<u64>,
+}
+
+/// Pone a cada nodo su uso. El que no salga en `usage` se queda sin él.
+fn add_usage(mut nodes: Vec<NodeRow>, usage: [NodeUsage]) {
+    for i in 0..nodes.len() {
+        nodes[i].cpu = .None
+        nodes[i].memory = .None
+        for u in usage {
+            if u.name != nodes[i].name { continue }
+            nodes[i].cpu = usage_of(u.cpu, nodes[i].cpu_total)
+            nodes[i].memory = usage_of(u.memory, nodes[i].memory_total)
+        }
+    }
+}
+
+fn usage_of(used: Option<u64>, total: u64) -> Option<Usage> {
+    let .Some(n) = used else { return .None }
+    if total == 0 { .None } else { .Some(Usage { used: n, total }) }
+}
+
+/// La de su última ejecución: con alguna en marcha aún no se sabe, y si nunca le ha tocado no hay
+/// nada mal.
+fn cron_health(active: u32, last_at: Option<i64>, last_ok_at: Option<i64>) -> Health {
+    if active > 0 { return .Rolling }
+    let .Some(last) = last_at else { return .Healthy }
+    if (last_ok_at ?? 0) >= last { .Healthy } else { .Broken }
+}
+
+fn job_health(state: JobState) -> Health {
+    match state {
+        .Failed => .Broken,
+        .Running => .Rolling,
+        // En pausa es a propósito.
+        .Complete | .Suspended => .Healthy,
+    }
+}
+
+/// Lo que hace falta del estado de una carga para decidir su salud.
+@derive(Copy)
+struct Rollout {
+    ready: u32,
+    desired: u32,
+    updated: u32,
+    observed_current: bool,
+    deadline_exceeded: bool,
+    replica_failure: bool,
+    rollout_done: bool,
+    paused: bool,
+    changed_at: i64,
+}
+
+/// Las reglas se aplican en orden: gana la primera que se cumple.
+fn health(r: Rollout, now: i64) -> Health {
+    if r.replica_failure || r.deadline_exceeded { return .Broken }
+    // En pausa no se actualizan los pods, y es a propósito.
+    if r.paused && r.ready >= r.desired { return .Healthy }
+    // El spec aún no se ha observado: las fechas y motivos son del rollout anterior.
+    if !r.observed_current { return .Rolling }
+    if r.ready >= r.desired && r.updated >= r.desired { return .Healthy }
+    if r.rollout_done && r.ready < r.desired { return .Broken }
+    if now - r.changed_at > 120 { return .Broken }
+    .Rolling
+}
+
+/// Primero lo roto, luego lo que está subiendo; dentro de cada grupo, por namespace y nombre.
+fn sort_workloads(mut ws: Vec<Workload>) {
+    ws.sort_by { (a: Workload, b: Workload) -> std.Ordering =>
+        health_rank(a.health).cmp(health_rank(b.health))
+            .then(a.r#namespace.cmp(b.r#namespace))
+            .then(a.name.cmp(b.name))
+    }
+}
+
+fn health_rank(h: Health) -> u8 {
+    match h {
+        .Broken => 0,
+        .Rolling => 1,
+        .Healthy => 2,
+    }
+}
+
+/// El tipo de carga con ese nombre, si es una de las de Venule.
+fn kind_named(word: str) -> Option<Kind> {
+    match word {
+        "Deployment" => .Some(.Deployment),
+        "StatefulSet" => .Some(.StatefulSet),
+        "DaemonSet" => .Some(.DaemonSet),
+        _ => .None,
+    }
+}

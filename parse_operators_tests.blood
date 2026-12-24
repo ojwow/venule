@@ -1,0 +1,289 @@
+/// Tests de lo que se lee de los operadores: OLM, OLM v1, Helm, los CRD y sus objetos.
+namespace venule
+
+const CSV_ARGO: str = r#"{"metadata":{"name":"argocd-operator.v2.14.3","namespace":"argocd"},
+ "spec":{"displayName":"Argo CD","version":"2.14.3","provider":{"name":"Argo CD Community"},
+  "icon":[{"base64data":"PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+","mediatype":"image/svg+xml"}],
+  "links":[{"name":"Documentation","url":"https://argo-cd.readthedocs.io/"},{"name":"Web","url":"https://argoproj.github.io/cd"},{"name":"Otra vez","url":"https://argoproj.github.io/cd"}],
+  "install":{"spec":{"deployments":[{"name":"argocd-server","spec":{"template":{"metadata":{"labels":{"app":"argocd-server"}}}}}]}},
+  "customresourcedefinitions":{"owned":[{"name":"applications.argoproj.io","kind":"Application","version":"v1alpha1"},{"name":"appprojects.argoproj.io","kind":"AppProject","version":"v1alpha1"}]}},
+ "status":{"phase":"Succeeded","reason":"InstallSucceeded","message":"install strategy completed with no errors"}}"#
+
+/// Un CSV con lo justo.
+fn csv(ns: str, name: str, title: str, version: str, replaces: str, phase: str, copied: str) -> str {
+    let labels = if copied == "" { "{}" } else { r#"{"olm.copiedFrom":"NS"}"#.replace("NS", copied) }
+    r#"{"metadata":{"name":"NAME","namespace":"PLACE","labels":LABELS},"spec":{"displayName":"TITLE","version":"VERSION","replaces":"OLD"},"status":{"phase":"PHASE","reason":"Motivo"}}"#
+        .replace("NAME", name).replace("PLACE", ns).replace("LABELS", labels).replace("TITLE", title).replace("VERSION", version)
+        .replace("OLD", replaces).replace("PHASE", phase)
+}
+
+fn list_json(items: [str]) -> str { "{\"items\":[${std.text.join([i.clone() for i in items], ",")}]}" }
+
+fn operators_of(csvs: [str]) -> Vec<OperatorRow> fails { ParseError } {
+    installed_rows(parse_csvs(list_json(csvs))?, Vec.new(), Vec.new(), Vec.new())
+}
+
+/// Cada uno en una línea: dónde, nombre, versión, a cuál va y cómo está.
+fn told(rows: Vec<OperatorRow>) -> str {
+    std.text.join(["${o.r#namespace}/${o.name} ${o.version}>${o.next} ${o.phase} ${health_rank(o.health)}" for o in rows], "|")
+}
+
+test "an operator of OLM says its version, what it owns, its pods and its web first" {
+    let rows = operators_of([CSV_ARGO])?
+    assert told(rows) == "argocd/Argo CD 2.14.3> Succeeded 2"
+    let o = rows[0]
+    assert o.source == .Olm && o.id == "argocd-operator.v2.14.3" && o.provider == "Argo CD Community"
+    assert o.owned.len() == 2 && o.owned[0].crd.plural == "applications" && o.owned[0].crd.group == "argoproj.io" && o.owned[0].crd.version == "v1alpha1"
+    assert std.text.join(["${l.name}=${l.url}" for l in o.web], "|") == "Web=https://argoproj.github.io/cd|Documentation=https://argo-cd.readthedocs.io/"
+    assert o.pods.len() == 1 && o.pods[0][0].key == "app" && o.pods[0][0].value == "argocd-server"
+}
+
+test "an operator copied to every namespace is only one" {
+    let all: Vec<str> = [csv("operators", "cnpg.v1.25.1", "CloudNativePG", "1.25.1", "", "Succeeded", "")]
+    for ns in ["a", "b", "c"] { all.push(csv(ns, "cnpg.v1.25.1", "CloudNativePG", "1.25.1", "", "Succeeded", "operators")) }
+    assert told(operators_of(all.view_of())?) == "operators/CloudNativePG 1.25.1> Succeeded 2"
+    // Con permiso solo para un namespace se ve la copia, y no dónde está el de verdad salvo por su etiqueta.
+    assert told(operators_of([all[2].clone()])?) == "operators/CloudNativePG 1.25.1> Succeeded 2"
+    // Y si se ven varias copias y no el de verdad, sigue siendo uno.
+    assert told(operators_of([all[1].clone(), all[2].clone(), all[3].clone()])?) == "operators/CloudNativePG 1.25.1> Succeeded 2"
+}
+
+test "an update is one operator, with the version it has and the one it goes to" {
+    let old = csv("es", "eso.v0.14.2", "External Secrets", "0.14.2", "", "Replacing", "")
+    assert told(operators_of([old.clone(), csv("es", "eso.v0.15.0", "External Secrets", "0.15.0", "eso.v0.14.2", "Installing", "")])?) == "es/External Secrets 0.14.2>0.15.0 Installing 1"
+    assert told(operators_of([old.clone(), csv("es", "eso.v0.15.0", "External Secrets", "0.15.0", "eso.v0.14.2", "Failed", "")])?) == "es/External Secrets 0.14.2>0.15.0 Failed 0"
+    // La nueva ya está puesta, y la vieja se está borrando.
+    assert told(operators_of([old.clone(), csv("es", "eso.v0.15.0", "External Secrets", "0.15.0", "eso.v0.14.2", "Succeeded", "")])?) == "es/External Secrets 0.15.0> Succeeded 2"
+    // Dos que se sustituyen uno a otro no dejan esto dando vueltas.
+    let ring = operators_of([csv("x", "a.v1", "A", "1", "a.v2", "Installing", ""), csv("x", "a.v2", "A", "2", "a.v1", "Installing", "")])?
+    assert ring.len() == 2
+}
+
+test "the same operator in two namespaces is two, and two with the same name are told apart" {
+    let rows = operators_of([csv("a", "x.v1", "X", "1", "", "Succeeded", ""), csv("b", "x.v1", "X", "1", "", "Succeeded", "")])?
+    assert rows.len() == 2
+    let twins = operators_of([csv("a", "x.v1", "X", "1", "", "Succeeded", ""), csv("a", "y.v1", "X", "1", "", "Succeeded", "")])?
+    assert twins.len() == 2 && twins[0].name != twins[1].name
+}
+
+test "the state of OLM is the phase it says" {
+    let phases: [(str, u64); 8] = [("Succeeded", 2), ("Failed", 0), ("Installing", 1), ("Pending", 1), ("InstallReady", 1), ("Deleting", 1), ("Unknown", 1), ("", 1)]
+    for (phase, rank) in phases {
+        assert health_rank(operators_of([csv("a", "x.v1", "X", "1", "", phase, "")])?[0].health).to_u64() == rank
+    }
+}
+
+test "what others write is cleaned, and nothing is needed" {
+    let rows = operators_of([r#"{"metadata":{"name":"raro.v1","namespace":"a"},"spec":{"displayName":"Ra\u001b[31mro\u202e\nX","links":null},"status":null}"#, "{}"])?
+    assert rows.len() == 2 && !rows[0].name.contains("\n") && !rows[0].name.contains("\u{1b}") && !rows[0].name.contains("\u{202e}")
+    assert operators_of([r#"{"metadata":{"name":"solo.v1","namespace":"a"},"spec":{}}"#])?[0].name == "solo.v1"
+}
+
+fn extension(conditions: str, bundle: str) -> OperatorRow fails { ParseError } {
+    let json = r#"{"metadata":{"name":"kube-green"},"spec":{"namespace":"verde","source":{"catalog":{"packageName":"kube-green"}}},"status":{"conditions":[COND],"install":BUNDLE}}"#
+        .replace("COND", conditions).replace("BUNDLE", bundle)
+    installed_rows(Vec.new(), parse_extensions(list_json([json]))?, Vec.new(), Vec.new())[0].clone()
+}
+
+test "an operator of OLM v1 says its bundle and how it is" {
+    let bundle = r#"{"bundle":{"name":"kube-green.v0.7.0","version":"0.7.0"}}"#
+    let good = extension(r#"{"type":"Installed","status":"True","reason":"Succeeded"},{"type":"Progressing","status":"True","reason":"Succeeded"}"#, bundle)?
+    assert good.source == .OlmV1 && good.r#namespace == "verde" && good.name == "kube-green" && good.version == "0.7.0" && good.health == .Healthy
+    let first = extension(r#"{"type":"Installed","status":"False","reason":"Absent"},{"type":"Progressing","status":"True","reason":"RollingOut"}"#, "null")?
+    assert first.version == "" && first.health == .Rolling
+    // Reintenta porque algo falla, esté o no ya instalada otra versión.
+    let stuck = extension(r#"{"type":"Installed","status":"False","reason":"Failed","message":"x"},{"type":"Progressing","status":"True","reason":"Retrying","message":"no bundle"}"#, "null")?
+    assert stuck.health == .Broken && stuck.reason == "Retrying" && stuck.message == "no bundle"
+    let blocked = extension(r#"{"type":"Installed","status":"True","reason":"Succeeded"},{"type":"Progressing","status":"False","reason":"Blocked"}"#, bundle)?
+    assert blocked.health == .Broken && blocked.version == "0.7.0"
+}
+
+fn release(ns: str, name: str, revision: u64, status: str) -> ReleaseRow {
+    ReleaseRow { r#namespace: ns.clone(), name: name.clone(), revision, status: status.clone(), at: 5, health: release_health(status) }
+}
+
+test "of each release only the last revision is shown" {
+    let last = last_revisions([release("tienda", "pagos", 9, "superseded"), release("tienda", "pagos", 14, "deployed"), release("tienda", "pagos", 13, "superseded"),
+        release("datos", "kafka", 3, "failed"), release("datos", "pagos", 1, "pending-install"), release("x", "sin", 1, "")])
+    assert std.text.join(["${r.r#namespace}/${r.name} ${r.revision} ${r.status} ${health_rank(r.health)}" for r in last], "|") == "datos/kafka 3 failed 0|datos/pagos 1 pending-install 1|tienda/pagos 14 deployed 2|x/sin 1  2"
+}
+
+fn crd_json(plural: str, group: str, kind: str, extra: str) -> str {
+    r#"{"metadata":{"name":"PLURAL.GROUP","resourceVersion":"7"EXTRA},"spec":{"group":"GROUP","scope":"Namespaced","names":{"plural":"PLURAL","kind":"KIND"},"versions":[{"name":"v1beta1","served":true,"storage":false},{"name":"v1","served":true,"storage":true,"additionalPrinterColumns":[{"name":"Ready","type":"string","jsonPath":".status.conditions[?(@.type==\"Ready\")].status"},{"name":"Raro","type":"string","jsonPath":".spec..x"},{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"},{"name":"Ancho","type":"integer","priority":1,"jsonPath":".spec.n"}]},{"name":"v2","served":false,"storage":false}]}}"#
+        .replace("PLURAL", plural).replace("GROUP", group).replace("KIND", kind).replace("EXTRA", extra)
+}
+
+const BY_HELM: str = r#","labels":{"app.kubernetes.io/managed-by":"Helm","app.kubernetes.io/version":"v1.17.0","helm.sh/chart":"cert-manager-v1.17.0"},"annotations":{"meta.helm.sh/release-name":"cert-manager","meta.helm.sh/release-namespace":"cert-manager"}"#
+
+test "a resource of its own says its group, scope, versions and columns" {
+    let rows = parse_crds(list_json([crd_json("kafkas", "kafka.strimzi.io", "Kafka", "")]))?
+    let c = rows[0]
+    assert c.plural == "kafkas" && c.group == "kafka.strimzi.io" && c.kind == "Kafka" && c.namespaced && c.version == "v1"
+    // La que no se sirve no se puede pedir, así que no sale.
+    assert std.text.join(c.versions, " ") == "v1beta1 v1"
+    // La antigüedad ya tiene su columna.
+    assert std.text.join([x.name.clone() for x in c.columns], " ") == "Ready Raro Ancho"
+    assert c.columns[0].path.is_some() && c.columns[1].path is .None && c.columns[2].wide
+}
+
+test "a release of helm is an operator only if a resource of its own carries its marks" {
+    let releases: Vec<ReleaseRow> = [release("cert-manager", "cert-manager", 3, "deployed"), release("tienda", "pagos", 1, "deployed")]
+    let marks = parse_marks(list_json([crd_json("certificates", "cert-manager.io", "Certificate", BY_HELM), crd_json("kafkas", "kafka.strimzi.io", "Kafka", "")]))?
+    let rows = installed_rows(Vec.new(), Vec.new(), releases, marks)
+    assert told(rows) == "cert-manager/cert-manager v1.17.0> deployed 2"
+    assert rows[0].source == .Helm && rows[0].chart == "cert-manager-v1.17.0" && rows[0].revision == 3
+    assert rows[0].owned.len() == 1 && rows[0].owned[0].crd.name == "certificates.cert-manager.io"
+}
+
+test "who owns a resource is said only when the data says so" {
+    let marks = parse_marks(list_json([crd_json("certificates", "cert-manager.io", "Certificate", BY_HELM), crd_json("applications", "argoproj.io", "Application", ""),
+        crd_json("sleepinfos", "kube-green.com", "SleepInfo", r#","labels":{"olm.operatorframework.io/owner-kind":"ClusterExtension","olm.operatorframework.io/owner-name":"kube-green"}"#),
+        crd_json("nodepools", "karpenter.sh", "NodePool", r#","labels":{"app.kubernetes.io/managed-by":"terraform"}"#)]))?
+    let csvs = parse_csvs(list_json([CSV_ARGO]))?
+    let said: Vec<str> = [owner_of(m, csvs) for m in marks]
+    assert std.text.join(said, "|") == "cert-manager (Helm)|Argo CD (OLM)|kube-green (OLM v1)|"
+    assert marks[3].managed_by == "terraform"
+}
+
+fn steps_text(path: str, json: str) -> str {
+    let .Some(steps) = parse_path(path) else { return "no se lee" }
+    let .Ok(value) = try std.json.Value.parse(json) else { return "json" }
+    value_at(value, steps) ?? "-"
+}
+
+test "the simple paths of a column are read, and the others are not guessed" {
+    let json = r#"{"spec":{"n":3,"on":true,"host":"a.b","list":["x","y"],"obj":{"a":1}},"metadata":{"labels":{"app.io/name":"web"}},"status":{"conditions":[{"type":"Synced","status":"False"},{"type":"Ready","status":"True","n":1.50}]}}"#
+    for (path, want) in [
+        (".spec.n", "3"), (".spec.on", "true"), (".spec.host", "a.b"), (".spec.list[0]", "x"), (".spec.list[-1]", "y"), (".spec.list[5]", "-"), (".spec.list[*]", "x"),
+        (r#".status.conditions[?(@.type=="Ready")].status"#, "True"), (".status.conditions[?(@.type=='Ready')].status", "True"),
+        (r#".status.conditions[?( @.type == "Ready" )].n"#, "1.50"), (r#".status.conditions[?(@.type=="Otra")].status"#, "-"),
+        (r#".metadata.labels.app\.io/name"#, "web"), (".metadata.labels['app.io/name']", "web"), (r#"['spec']["host"]"#, "a.b"), ("spec.n", "3"),
+        (".spec.nada", "-"), (".spec.host.x", "-"), (".spec.obj", r#"{"a":1}"#), (".spec.list", r#"["x","y"]"#),
+        ("..n", "no se lee"), (".spec..n", "no se lee"), (".spec.*", "no se lee"), (".spec.list[0:1]", "no se lee"), (".spec.list[", "no se lee"), ("", "no se lee"),
+        (r#".a[?(@.n>3)].b"#, "no se lee"), (".a['x", "no se lee"), (".spec.", "no se lee"),
+        // Una letra que ocupa más de un byte donde se esperaba una comilla.
+        (r#".a[?(@.type=="Añadié)].b"#, "no se lee"), (".a[?(@.type==é)].b", "no se lee"), (r#".a[?(@.type==é")].b"#, "no se lee"), (r#".a[?(@.type==")].b"#, "no se lee"),
+    ] { assert steps_text(path, json) == want }
+}
+
+test "the objects of a resource bring the columns of its definition" {
+    let crd = parse_crds(list_json([crd_json("kafkas", "kafka.strimzi.io", "Kafka", "")]))?[0].clone()
+    let rows = parse_objects(list_json([r#"{"metadata":{"name":"pedidos","namespace":"datos","creationTimestamp":"2026-01-01T00:00:00Z"},"spec":{"n":3},"status":{"conditions":[{"type":"Ready","status":"False\n"}]}}"#, r#"{"metadata":{"name":"solo"}}"#]), crd.columns)?
+    assert rows[0].r#namespace == "datos" && rows[0].name == "pedidos" && rows[0].created_at == 1_767_225_600
+    assert rows[0].cells[0] == Cell.Words("False") && rows[0].cells[1] == .Empty && rows[0].cells[2] == Cell.Amount("3", 3000)
+    assert rows[1].cells[0] == .Empty && rows[1].name == "solo"
+}
+
+test "kinds are written in plural as their definition does" {
+    for (kind, plural, want) in [("Application", "applications", "Applications"), ("NetworkPolicy", "networkpolicies", "NetworkPolicies"), ("Prometheus", "prometheuses", "Prometheuses"),
+                                 ("Kafka", "", "Kafka"), ("Gateway", "otros", "Gateway")] {
+        assert plural_kind(CrdRef { name: "", group: "", version: "", plural: plural.clone(), kind: kind.clone() }) == want
+    }
+}
+
+// El panel.
+
+const FRONT: str = r#"{"metadata":{"name":"argocd"},"spec":{"tls":[{"hosts":["argocd.tienda.com"]}],"rules":[{"host":"argocd.tienda.com","http":{"paths":[{"path":"/","backend":{"service":{"name":"argocd-server"}}}]}},{"host":"otra.tienda.com","http":{"paths":[{"path":"/x","backend":{"service":{"name":"otro"}}}]}}]}}"#
+
+fn panel_said(p: Panel) -> str {
+    match p {
+        .Found(links) => std.text.join(["${l.name} ${l.url}" for l in links], "|"),
+        .Nothing(places) => "nada en ${std.text.join(places, " ")}",
+        .NotAll(all, some) => "$some de $all",
+        .NoPods => "sin pods suyos",
+        .NoAddress(name) => "$name, sin dirección",
+        .Unread => "sin leer",
+        .Unsure(e) => message(.Es, e),
+    }
+}
+
+fn pods_in(ns: str, app: str) -> OwnPods { OwnPods { r#namespace: ns.clone(), labels: [Label { key: "app", value: app.clone() }, Label { key: "hash", value: "1" }] } }
+
+fn argocd_place() -> Doors fails { ParseError } {
+    let services = parse_services(list_json([r#"{"metadata":{"name":"argocd-server"},"spec":{"selector":{"app":"argocd-server"}}}"#, r#"{"metadata":{"name":"otro"},"spec":{"selector":{"app":"otro"}}}"#, r#"{"metadata":{"name":"externo"},"spec":{}}"#]))?
+    Doors { r#namespace: "argocd", services, fronts: parse_fronts(list_json([FRONT]))? }
+}
+
+test "the panel is the address that reaches the operator's own pods" {
+    let place = argocd_place()?
+    assert panel_said(panel_in([pods_in("argocd", "argocd-server")], [place.clone()], .None)) == "Ingress argocd https://argocd.tienda.com/"
+    assert panel_said(panel_in([pods_in("argocd", "x")], [place.clone()], .None)) == "nada en argocd"
+    // Unos pods iguales en otro namespace no son aquellos a los que lleva este Ingress.
+    assert panel_said(panel_in([pods_in("otro", "argocd-server")], [place.clone(), Doors { r#namespace: "otro" }], .None)) == "nada en otro"
+    // Sin saber cuáles son sus pods, o sin haber mirado en todas partes, no se puede decir que no tenga.
+    assert panel_said(panel_in(Vec.new(), [place.clone()], .None)) == "sin pods suyos"
+    assert panel_said(panel_in([pods_in("argocd", "x"), pods_in("b", "x")], [place.clone()], .None)) == "1 de 2"
+    assert panel_said(panel_in([pods_in("argocd", "x")], [place.clone()], .Some(.BadData))) == message(.Es, .BadData)
+    assert panel_said(panel_in([pods_in("argocd", "x")], [Doors { trouble: .Some(.BadData), ..place }], .None)) == message(.Es, .BadData)
+}
+
+test "an ingress gives http without tls, a plain path, and no address without a host" {
+    let json = r#"{"metadata":{"name":"i"},"spec":{"rules":[{"host":"a.com","http":{"paths":[{"path":"/ui(/|$)(.*)","backend":{"service":{"name":"s"}}},{"path":"/ui/","backend":{"service":{"name":"s"}}}]}},{"http":{"paths":[{"backend":{"service":{"name":"s"}}}]}},{"host":"*.b.com","http":{"paths":[{"backend":{"service":{"name":"s"}}}]}}]}}"#
+    assert std.text.join(["${f.url} ${f.service}" for f in parse_fronts(list_json([json.clone()]))?], "|") == "http://a.com/ s|http://a.com/ui/ s| s"
+    let any = json.replace(r#""rules""#, r#""tls":[{"hosts":["*.com"]}],"rules""#)
+    assert parse_fronts(list_json([any]))?[0].url == "https://a.com/"
+}
+
+test "an ingress that reaches the operator without saying an address is not the same as none" {
+    let place = argocd_place()?
+    for spec in [r#"{"defaultBackend":{"service":{"name":"argocd-server"}}}"#, r#"{"rules":[{"http":{"paths":[{"backend":{"service":{"name":"argocd-server"}}}]}}]}"#, r#"{"rules":[{"host":"*.b.com","http":{"paths":[{"backend":{"service":{"name":"argocd-server"}}}]}}]}"#] {
+        let fronts = parse_fronts(list_json([r#"{"metadata":{"name":"libre"},"spec":SPEC}"#.replace("SPEC", spec)]))?
+        assert panel_said(panel_in([pods_in("argocd", "argocd-server")], [Doors { fronts: fronts.clone(), ..place.clone() }], .None)) == "Ingress libre, sin dirección"
+        assert panel_said(panel_in([pods_in("argocd", "x")], [Doors { fronts, ..place.clone() }], .None)) == "nada en argocd"
+    }
+}
+
+test "a route of openshift gives its host" {
+    let json = r#"{"metadata":{"name":"r"},"spec":{"host":"consola.apps.example.com","path":"/ui","to":{"kind":"Service","name":"s"},"tls":{"termination":"edge"}}}"#
+    let plain = r#"{"metadata":{"name":"p"},"spec":{"host":"p.example.com","to":{"name":"s"}}}"#
+    assert std.text.join(["${f.kind} ${f.name} ${f.url} ${f.service}" for f in parse_routes(list_json([json, plain]))?], "|") == "Route r https://consola.apps.example.com/ui s|Route p http://p.example.com/ s"
+}
+
+fn marked_json(ns: str, name: str, meta: str, app: str) -> str {
+    r#"{"metadata":{"name":"NAME","namespace":"PLACE"META},"spec":{"template":{"metadata":{"labels":{"app":"APP"}}}}}"#.replace("NAME", name).replace("PLACE", ns).replace("META", meta).replace("APP", app)
+}
+
+fn owner_json(version: str, kind: str, name: str) -> str { r#","ownerReferences":[{"apiVersion":"VERSION","kind":"KIND","name":"WHO"}]"#.replace("VERSION", version).replace("KIND", kind).replace("WHO", name) }
+
+/// De quién son esos pods: su namespace, su etiqueta y, si hace falta, la prueba.
+fn pods_said(all: Vec<OwnPods>) -> str {
+    std.text.join(["${p.r#namespace}/${p.labels[0].value}${if p.proof is .Some(x) { " ${x.workload} < ${x.owner}" } else { "" }}" for p in all], "|")
+}
+
+test "the pods of a release or of an extension are those of the workloads with its marks" {
+    let json = list_json([marked_json("cert-manager", "w", r#","annotations":{"meta.helm.sh/release-name":"cert-manager","meta.helm.sh/release-namespace":"cert-manager"}"#, "webhook"),
+        marked_json("verde", "g", r#","labels":{"olm.operatorframework.io/owner-kind":"ClusterExtension","olm.operatorframework.io/owner-name":"kube-green"}"#, "green"), marked_json("verde", "nadie", "", "x")])
+    let all = parse_marked(.Deployment, json)?
+    // La que no dice de quién es no se guarda.
+    assert all.len() == 2
+    assert pods_said(pods_of(OperatorRow { source: .Helm, r#namespace: "cert-manager", id: "cert-manager" }, all, Vec.new())) == "cert-manager/webhook"
+    assert pods_said(pods_of(OperatorRow { source: .OlmV1, r#namespace: "verde", id: "kube-green" }, all, Vec.new())) == "verde/green"
+}
+
+test "a workload created for an object of its resources is of the operator, wherever it is" {
+    let crd = CrdRef { name: "argocds.argoproj.io", group: "argoproj.io", version: "v1beta1", plural: "argocds", kind: "ArgoCD" }
+    let argo = OperatorRow { source: .Olm, r#namespace: "operadores", id: "argocd-operator.v2", owned: [Owned { crd }], pods: [[Label { key: "app", value: "controlador" }]] }
+    let all = parse_marked(.Deployment, list_json([marked_json("gitops", "argocd-server", owner_json("argoproj.io/v1beta1", "ArgoCD", "argocd"), "argocd-server"),
+        // El mismo tipo en otro grupo, otro tipo del mismo grupo, y uno del grupo principal: no prueban nada.
+        marked_json("gitops", "a", owner_json("otro.io/v1", "ArgoCD", "x"), "a"), marked_json("gitops", "b", owner_json("argoproj.io/v1", "Rollout", "x"), "b"), marked_json("gitops", "c", owner_json("v1", "ArgoCD", "x"), "c")]))?
+    assert pods_said(pods_of(argo, all, Vec.new())) == "operadores/controlador|gitops/argocd-server Deployment argocd-server < ArgoCD argocd"
+    // Si otro operador también declara suyo ese recurso, no se sabe cuál de los dos la creó.
+    assert shared_crds([argo.clone(), argo.clone()]) == ["argocds.argoproj.io"]
+    assert pods_said(pods_of(argo, all, shared_crds([argo.clone(), argo.clone()]))) == "operadores/controlador"
+    let place = Doors { r#namespace: "gitops", ..argocd_place()? }
+    let panel = panel_in(pods_of(argo, all, Vec.new()), [place, Doors { r#namespace: "operadores" }], .None)
+    assert panel is .Found(links) && links.len() == 1 && links[0].proof == .Some(Proof { workload: "Deployment argocd-server", owner: "ArgoCD argocd" })
+}
+
+const CHART_ONLY: str = r#","labels":{"app.kubernetes.io/managed-by":"Helm","app.kubernetes.io/instance":"eck-operator","app.kubernetes.io/version":"3.6.0","helm.sh/chart":"eck-operator-crds-3.6.0"}"#
+
+test "resources that only carry the labels of a chart make one operator for each instance and chart" {
+    let marks = parse_marks(list_json([crd_json("kibanas", "kibana.k8s.elastic.co", "Kibana", CHART_ONLY), crd_json("agents", "agent.k8s.elastic.co", "Agent", CHART_ONLY),
+        crd_json("certificates", "cert-manager.io", "Certificate", BY_HELM), crd_json("kafkas", "kafka.strimzi.io", "Kafka", "")]))?
+    let rows = installed_rows(Vec.new(), Vec.new(), Vec.new(), marks)
+    assert rows.len() == 1
+    let r = rows[0]
+    assert r.source == .Labels && r.name == "eck-operator" && r.version == "3.6.0" && r.chart == "eck-operator-crds-3.6.0"
+    assert r.r#namespace == "" && r.phase == "" && r.owned.len() == 2
+    assert owner_of(marks[0], Vec.new()) == "eck-operator (Helm)"
+}

@@ -1,0 +1,277 @@
+/// El detalle de la carga abierta: qué se sabe de ella, qué se pide y qué cambia cada mensaje. Cómo se dibuja está en
+/// `view_detail.blood`.
+namespace venule
+
+struct Detail {
+    /// Con los últimos números que se conocen.
+    selected: Option<Workload> = .None,
+    /// `selected` ya no está en la lista.
+    gone: bool = false,
+    /// Cambia con cada carga abierta: una respuesta con otro número llega tarde.
+    request: u64 = 0,
+    /// Sin mapa y sin `graph_error`, está cargando.
+    graph: Option<Graph> = .None,
+    /// Cuándo llegó `graph`, en segundos Unix.
+    graph_at: i64 = 0,
+    /// Con lo que se hizo `graph`: de aquí sale lo que falte en el siguiente. Y los reinicios que se recuerdan.
+    around: Around = Around {},
+    watched: Vec<Watched> = Vec.new(),
+    graph_error: Option<KubeError> = .None,
+    graph_pending: bool = false,
+    /// Cuánto ha subido el mapa y la caja que no puede perderse de vista, si hay alguna.
+    map_scroll: f32 = 0.0,
+    follow: str = "",
+    /// La caja que tiene el teclado y la que tiene el ratón encima, por su clave.
+    at: str = "",
+    lit: str = "",
+
+    /// La caja del panel abierto, por su clave.
+    open: Option<str> = .None,
+    panel_scroll: f32 = 0.0,
+    /// El grupo desde el que se ha abierto un pod, por su clave, y cuánto había subido su lista: ahí se vuelve.
+    group: Option<(str, f32)> = .None,
+    /// Lo último que se supo del pod abierto, cuando ya no existe.
+    lost: Option<PodDetail> = .None,
+    /// Como `request`, pero cambia con cada pod abierto.
+    events_request: u64 = 0,
+    /// Sin eventos y sin `events_error`, están cargando.
+    events: Option<Vec<Event>> = .None,
+    events_error: Option<KubeError> = .None,
+    events_pending: bool = false,
+
+    versions: VersionsTab = VersionsTab {},
+
+    /// Cuánto ha subido la lista de baches.
+    dips_scroll: f32 = 0.0,
+    /// Las cargas desde las que se ha ido a otra con el buscador: se vuelve a ellas una a una.
+    trail: Vec<Route> = Vec.new(),
+}
+
+@derive(Eq)
+enum DetailMsg {
+    /// Cambia de pestaña. Con el teclado, el foco pasa a ella.
+    Show(Tab, Hand),
+    /// Abre el panel de una caja.
+    Open(str),
+    /// El teclado pasa a una caja y el mapa sube lo indicado.
+    Focus(str, f32),
+    /// El teclado ha llegado a una caja o, si va vacía, ha salido del mapa.
+    KeysAt(str),
+    /// El ratón está sobre un pod o, si va vacía, sobre ninguno.
+    Light(str),
+    ScrollMap(f32),
+    ScrollPanel(f32),
+    FocusPanel,
+    /// El teclado pasa a la fila de un pod en el panel de su grupo, que sube lo indicado.
+    FocusRow(str, f32),
+    /// Abre el panel de un pod desde el de su grupo, que está subido lo indicado.
+    OpenRow(str, f32),
+    ScrollDips(f32),
+    ScrollVersions(f32),
+}
+
+fn update_detail(mut s: State, move msg: DetailMsg, jobs: std.sync.Channel<Job>) {
+    match move msg {
+        .Show(tab, _) => show_tab(mut s, tab, jobs),
+        .Open(key) => open_box(mut s, move key, jobs),
+        .Focus(key, y) => {
+            s.detail.at = key
+            s.detail.map_scroll = y
+            s.detail.follow = ""
+        },
+        .KeysAt(key) => s.detail.at = key,
+        .Light(key) => s.detail.lit = key,
+        .ScrollMap(y) => {
+            s.detail.map_scroll = y
+            s.detail.follow = ""
+        },
+        .ScrollPanel(y) | .FocusRow(_, y) => s.detail.panel_scroll = y,
+        .OpenRow(key, y) => {
+            let group = s.detail.open.clone() ?? ""
+            open_box(mut s, move key, jobs)
+            s.detail.follow = group.clone()
+            s.detail.group = .Some((group, y))
+        },
+        .FocusPanel => (),
+        .ScrollDips(y) => s.detail.dips_scroll = y,
+        .ScrollVersions(y) => s.detail.versions.scroll = y,
+    }
+}
+
+fn show_tab(mut s: State, tab: Tab, jobs: std.sync.Channel<Job>) {
+    let .Detail { kind, r#namespace, name, .. } = s.route.clone() else { return }
+    s.route = Route.Detail { kind, r#namespace, name, tab }
+    s.latido.cursor = .None
+    s.detail.at = ""
+    s.detail.lit = ""
+    // Fuera del mapa no se piden los eventos del pod abierto: al volver, se piden ya.
+    if s.panel_open() && s.open_pod() is .Some(_) {
+        s.detail.events_request += 1
+        s.detail.events_pending = false
+        ask_events(mut s, jobs)
+    }
+    ask_versions(mut s, jobs)
+}
+
+/// Cierra el panel. El de un pod abierto desde su grupo deja ver otra vez el del grupo, como estaba.
+fn step_back(mut s: State) {
+    let group = s.detail.group.clone()
+    close_panel(mut s)
+    if group is .Some(g) {
+        s.detail.open = .Some(g.0.clone())
+        s.detail.panel_scroll = g.1
+    }
+}
+
+/// La caja a la que pertenece el panel abierto: la suya o la de su grupo.
+fn State.panel_box(s: State) -> str {
+    let key = s.detail.open.clone() ?? WORKLOAD_KEY
+    if !s.has_box(key) && s.detail.group is .Some(g) { g.0.clone() } else { key }
+}
+
+/// El panel está abierto y a la vista: es lo primero que se cierra.
+fn State.panel_open(s: State) -> bool { s.detail.open.is_some() && s.route is .Detail { tab: .Map, .. } }
+
+/// Vuelve a donde estaba el usuario antes de abrir la carga: a la carga anterior, si vino de ella con el buscador, o a la
+/// pantalla desde la que abrió la primera.
+fn leave(mut s: State, jobs: std.sync.Channel<Job>) {
+    let trail = std.mem.take(mut s.detail.trail)
+    let n = trail.len()
+    if n == 0 || !(s.route is .Detail { .. }) { return go(mut s, s.behind(), jobs) }
+    let back = trail[n - 1].clone()
+    trail.truncate(n - 1)
+    let from = s.came_from.clone()
+    close_workload(mut s)
+    if back is .Detail { kind, r#namespace, name, .. } { open_workload(mut s, kind, r#namespace, name, jobs) }
+    enter(mut s, move back, move from)
+    s.detail.trail = trail
+}
+
+// Las respuestas a lo que se ha pedido para ella.
+
+fn graph_ready(mut s: State, request: u64, move graph: Graph) {
+    if s.detail.selected is .None || request != s.detail.request { return }
+    s.detail.graph_pending = false
+    if keeps_map(s) { return }
+    let around = std.mem.replace(mut graph.around, Around {})
+    let kept = keep_unread(mut around, s.detail.around, s.detail.graph_at)
+    s.detail.watched = watch_restarts(mut around.pods, s.detail.watched)
+    // Lo que solo sabe la ventana puede cambiar el mapa: lo de antes y los reinicios que ha visto.
+    let counted = around.pods.any { p => p.crash() is .Some(_) || p.class() == .Broken }
+    if (kept || counted) && s.detail.selected is .Some(d) {
+        graph = build_graph(d, around)
+        graph.around = Around {}
+    }
+    s.detail.around = around
+    keep_lost(mut s, graph)
+    s.detail.graph = .Some(graph)
+    s.detail.graph_at = s.now()
+    s.detail.graph_error = .None
+}
+
+fn graph_failed(mut s: State, request: u64, error: KubeError) {
+    if s.detail.selected is .None || request != s.detail.request { return }
+    s.detail.graph_pending = false
+    if keeps_map(s) { return }
+    s.detail.graph_error = .Some(s.cause(error))
+}
+
+fn events_ready(mut s: State, request: u64, move items: Vec<Event>) {
+    if s.open_pod() is .None || request != s.detail.events_request { return }
+    s.detail.events = .Some(items)
+    s.detail.events_error = .None
+    s.detail.events_pending = false
+}
+
+fn events_failed(mut s: State, request: u64, error: KubeError) {
+    if s.open_pod() is .None || request != s.detail.events_request { return }
+    s.detail.events_pending = false
+    // Con la carga borrada ya no se piden más: quedan los últimos que llegaron.
+    if s.detail.gone && s.detail.events.is_some() { return }
+    s.detail.events_error = .Some(s.cause(error))
+}
+
+/// La carga ya no existe y su último mapa está en pantalla: un refresco que estaba en
+/// marcha ya no lo cambia.
+fn keeps_map(s: State) -> bool { s.detail.gone && s.detail.graph.is_some() }
+
+/// Pone en `selected` los números de la lista nueva de su tipo, o apunta que ya no está.
+fn update_selected(mut s: State, kind: Kind) {
+    let .Some(old) = s.detail.selected.clone() else { return }
+    if old.kind != kind { return }
+    let fresh = find_workload(s, kind, old.r#namespace, old.name)
+    s.detail.gone = fresh is .None
+    if fresh.is_some() { s.detail.selected = fresh }
+}
+
+fn find_workload(s: State, kind: Kind, ns: str, name: str) -> Option<Workload> {
+    for d in s.workloads(kind) {
+        if d.r#namespace == ns && d.name == name { return .Some(d.clone()) }
+    }
+    .None
+}
+
+/// El pod del panel abierto, si es el de un pod.
+fn State.open_pod(s: State) -> Option<str> {
+    let .Some(key) = s.detail.open else { return .None }
+    pod_of_key(key)
+}
+
+/// Guarda lo que se sabía del pod abierto si en el mapa que acaba de llegar ya no está.
+fn keep_lost(mut s: State, fresh: Graph) {
+    let .Some(name) = s.open_pod() else { return }
+    if fresh.pod(name).is_some() || fresh.blind(.Pods) is .Some(_) { s.detail.lost = .None; return }
+    let .Some(old) = s.detail.graph else { return }
+    if old.pod(name) is .Some(p) { s.detail.lost = .Some(p) }
+}
+
+fn open_workload(mut s: State, kind: Kind, ns: str, name: str, jobs: std.sync.Channel<Job>) {
+    s.detail.selected = find_workload(s, kind, ns, name)
+    if s.detail.selected is .None { return }
+    s.detail.request += 1
+    ask_graph(mut s, jobs)
+}
+
+fn open_box(mut s: State, move key: str, jobs: std.sync.Channel<Job>) {
+    if s.detail.selected is .None { return }
+    close_panel(mut s)
+    s.detail.follow = key.clone()
+    s.detail.open = .Some(key)
+    if s.open_pod() is .None { return }
+    s.detail.events_request += 1
+    ask_events(mut s, jobs)
+}
+
+/// Olvida la carga abierta. Los números de las peticiones siguen: lo que venga de camino llega tarde.
+fn close_workload(mut s: State) {
+    s.detail = Detail { request: s.detail.request, events_request: s.detail.events_request }
+}
+
+fn close_panel(mut s: State) {
+    s.detail.open = .None
+    s.detail.group = .None
+    s.detail.panel_scroll = 0.0
+    s.detail.lost = .None
+    s.detail.events = .None
+    s.detail.events_error = .None
+    s.detail.events_pending = false
+}
+
+/// Pide el mapa abierto, si no está ya pedido. Si la cola está llena, se vuelve a
+/// intentar con la lista siguiente.
+fn ask_graph(mut s: State, jobs: std.sync.Channel<Job>) {
+    if s.detail.graph_pending { return }
+    let .Some(d) = s.detail.selected else { return }
+    let job = Job.LoadGraph { request: s.detail.request, workload: d.clone() }
+    s.detail.graph_pending = jobs.try_send(move job) is .Ok(_)
+}
+
+/// Como `ask_graph`, para los eventos del pod abierto.
+fn ask_events(mut s: State, jobs: std.sync.Channel<Job>) {
+    // El panel solo se ve en el mapa.
+    if s.detail.events_pending || !s.panel_open() { return }
+    let .Some(d) = s.detail.selected else { return }
+    let .Some(pod) = s.open_pod() else { return }
+    let job = Job.LoadEvents { request: s.detail.events_request, r#namespace: d.r#namespace.clone(), pod }
+    s.detail.events_pending = jobs.try_send(move job) is .Ok(_)
+}

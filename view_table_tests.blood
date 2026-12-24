@@ -1,0 +1,582 @@
+/// Tests de las listas en pantalla, sin ventana: se dibuja en una escena y se leen sus textos.
+namespace venule
+
+/// 18:45 UTC de un día cualquiera; 19:45 con una hora de adelanto.
+const AT: i64 = 1_798_051_500
+
+/// El estado y los mensajes que ha enviado la pantalla.
+struct Log {
+    s: State,
+    sent: Vec<Msg>,
+}
+
+struct Screen {
+    log: Log,
+    w: ui.Scene<Msg>,
+    sh: ui.FakeShell,
+}
+
+fn screen(move s: State, w: f32, h: f32) -> Screen {
+    s.utc_offset = 3600
+    s.theme.icons = fake_icons()
+    let x = Screen { log: Log { s, sent: Vec.new() }, w: ui.Scene.open<Msg>(256, w, h), sh: ui.FakeShell {} }
+    x.show()
+    x
+}
+
+fn draw_log(log: Log, mut v: ui.View<Msg>) { draw(log.s, mut v) }
+
+fn Screen.show(mut x: Screen) {
+    x.w.invalidate()
+    let _ = x.w.step_with(x.log, mut x.sh, ui.OutlineText {}, draw_log)
+}
+
+/// Pasa una entrada; lo que envíe se aplica al estado y se vuelve a dibujar.
+fn Screen.input(mut x: Screen, ev: ui.Input) {
+    x.w.input_with(mut x.log, ev, draw_log) { mut log, move msg, move cmds =>
+        log.sent.push(msg.clone())
+        let replies = std.sync.Channel.new<Reply>(1)
+        let jobs = std.sync.Channel.new<Job>(1)
+        let wanted = std.sync.Mutex.new<Vec<ListKind>>(Vec.new())
+        let scribe = new_scribe()
+        let out = on(mut log.s, move msg, replies, jobs, wanted, scribe, move cmds)
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.release(move jobs)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+        move out
+    }
+    x.show()
+}
+
+/// Los iconos sin ventana: el número de cada imagen es su puesto en la lista, desde 1.
+fn fake_icons() -> Vec<Icon> {
+    let set = icon_set()
+    [Icon { key: set[i], image: ui.ImageId { raw: i.to_u32() + 1 } } for i in 0..set.len()]
+}
+
+/// Lo que se lee de un icono: los de estado con su símbolo y los demás, nada.
+fn icon_symbol(image: ui.ImageId) -> str {
+    if image.raw == 0 { return "FALTA EN icon_set" }
+    match icon_set()[image.raw.to_u64() - 1].kind {
+        .Cross => "✗",
+        .Turning => "↻",
+        .Check => "✓",
+        _ => "",
+    }
+}
+
+/// Todos los textos y los iconos de estado, uno por línea.
+fn Screen.texts(x: Screen) -> str {
+    let d = x.w.slab.v.decl
+    let out: Vec<str> = Vec.new()
+    for i in 0..d.len() {
+        for at in d.images {
+            if at.node.to_u64() == i && icon_symbol(at.image) != "" { out.push(icon_symbol(at.image)) }
+        }
+        let at = d.text_at[i].to_u64()
+        let len = d.text_len[i].to_u64()
+        if len > 0 { out.push(std.text.from_utf8_lossy(d.bytes[at..at + len])) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// El estado tras recibir `items`, ya ordenados.
+fn with_deploys(move items: Vec<Workload>) -> State {
+    let s = in_deployments()
+    apply_reply(mut s, deploys_listed(items, AT, ""))
+    s
+}
+
+fn in_deployments() -> State { on_screen(State.new(), Route.Workloads { kind: .Deployment }) }
+
+/// `route` abierta, sin pedir nada.
+fn on_screen(move s: State, move route: Route) -> State {
+    enter(mut s, move route, .None)
+    s
+}
+
+fn many(n: u64) -> Vec<Workload> {
+    [sample_deploy("tienda", "servicio-${1000 + i}", .Healthy) for i in 0..n]
+}
+
+test "activating a row opens its deploy" {
+    let x = screen(with_deploys(sample_list()), 1100.0, 720.0)
+    x.input(.Activate { id: row_id("tienda/pagos-api") })
+    assert x.log.sent.len() == 1
+    assert x.log.sent[0] is .OpenRow("tienda/pagos-api", _, .Mouse)
+    assert x.log.s.route == deploy_route("tienda", "pagos-api")
+}
+
+test "a row shows every column and its status by symbol" {
+    let d = sample_deploy("tienda", "pagos-api", .Broken)
+    d.image = "registry/pagos:2.4.1"
+    d.desired = 3
+    d.changed_at = AT - 7200
+    let web = sample_deploy("tienda", "web", .Rolling)
+    let shop = sample_deploy("tienda", "carrito", .Healthy)
+    let x = screen(with_deploys([d, web, shop]), 1440.0, 720.0)
+    let text = x.texts()
+    assert text.contains("pagos-api\ntienda\n✗\nCon fallos\n1/3\nregistry/pagos:2.4.1\nhace 2 h")
+    assert text.contains("web\ntienda\n↻\nDesplegando")
+    assert text.contains("carrito\ntienda\n✓\nEstable")
+    assert text.contains("Deployments\n3\n")
+    assert text.contains("Datos de las 19:45")
+}
+
+test "an error keeps the list and says how old it is" {
+    let s = with_deploys(sample_list())
+    apply_reply(mut s, Reply.ListFailed { list: .Deployments, error: .Unreachable, at: AT })
+    let x = screen(move s, 1100.0, 720.0)
+    let text = x.texts()
+    assert text.contains("El clúster no responde.")
+    assert text.contains("Datos de las 19:45")
+    assert text.contains("pagos-api")
+}
+
+test "when only one namespace can be seen, that is always said" {
+    let s = in_deployments()
+    apply_reply(mut s, deploys_listed(sample_list(), AT, "tienda"))
+    let x = screen(s.clone(), 1100.0, 720.0)
+    assert x.texts().contains("Solo tienes permiso para ver el namespace tienda.")
+    apply_reply(mut s, Reply.ListFailed { list: .Deployments, error: .Unreachable, at: AT })
+    let y = screen(s.clone(), 1100.0, 720.0)
+    assert y.texts().contains("El clúster no responde.")
+    assert y.texts().contains("Solo tienes permiso para ver el namespace tienda.")
+    apply_reply(mut s, deploys_listed(Vec.new(), AT, "tienda"))
+    let z = screen(s.clone(), 1100.0, 720.0)
+    assert z.texts().contains("Solo tienes permiso para ver el namespace tienda.")
+    assert z.texts().contains("No hay Deployments en este namespace.")
+    apply_reply(mut s, deploys_listed(sample_list(), AT, ""))
+    assert !screen(move s, 1100.0, 720.0).texts().contains("Solo tienes permiso")
+}
+
+test "empty states say why there is nothing" {
+    let loading = screen(in_deployments(), 1100.0, 720.0)
+    assert loading.texts().contains("Cargando Deployments…")
+    assert !loading.texts().contains("Datos de las")
+
+    let failed = screen(on_screen(State.failed(.NoKubectl), Route.Workloads { kind: .Deployment }), 1100.0, 720.0)
+    assert failed.texts().contains("No encuentro kubectl. Instálalo y vuelve a abrir Venule.")
+    assert !failed.texts().contains("Cargando")
+    assert !failed.texts().contains("Datos de las")
+
+    let empty = screen(with_deploys(Vec.new()), 1100.0, 720.0)
+    assert empty.texts().contains("No hay Deployments en este clúster.")
+
+    let s = with_deploys(sample_list())
+    set_filter(mut s, "zzz")
+    let filtered = screen(move s, 1100.0, 720.0)
+    assert filtered.texts().contains("Nada coincide con el filtro.")
+}
+
+test "only the visible rows are built" {
+    let x = screen(with_deploys(many(300)), 1100.0, 720.0)
+    assert x.w.slab.v.decl.len() < 470
+    assert x.texts().contains("servicio-1000")
+    assert !x.texts().contains("servicio-1100")
+}
+
+test "the wheel scrolls to the end and no further" {
+    let x = screen(with_deploys(many(300)), 1100.0, 720.0)
+    x.input(.Wheel { x: 300.0, y: 300.0, dy: 320.0 })
+    assert x.log.s.table.spot.scroll == 320.0
+    assert x.w.rect_of(row_id("tienda/servicio-1010")) is .Some(_)
+    x.input(.Wheel { x: 300.0, y: 300.0, dy: 100000.0 })
+    let .Some(last) = x.w.rect_of(row_id("tienda/servicio-1299")) else { assert false; return }
+    assert last.y + last.h == 720.0
+    x.input(.Wheel { x: 300.0, y: 300.0, dy: -200000.0 })
+    assert x.log.s.table.spot.scroll == 0.0
+}
+
+test "arrow keys move through the rows and the list follows" {
+    let x = screen(with_deploys(many(300)), 1100.0, 720.0)
+    x.input(.Key { key: .Down })
+    assert x.focused("servicio-1000")
+    x.input(.Key { key: .Down })
+    assert x.focused("servicio-1001")
+    assert x.log.s.table.spot.scroll == 0.0
+    x.input(.Key { key: .PageDown })
+    x.input(.Key { key: .PageDown })
+    let .Some(r) = x.w.rect_of(x.w.eph.focus) else { assert false; return }
+    assert r.y >= HEADER_H + TITLE_H + COLUMNS_H && r.y + r.h <= 720.0
+    assert x.log.s.table.spot.scroll > 0.0
+    x.input(.Key { key: .End })
+    assert x.focused("servicio-1299")
+    x.input(.Key { key: .Down })
+    assert x.focused("servicio-1299")
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == deploy_route("tienda", "servicio-1299")
+    assert x.w.eph.focus == page_id(x.log.s.route)
+}
+
+fn Screen.focused(x: Screen, name: str) -> bool { x.w.eph.focus == row_id("tienda/$name") }
+
+test "a new filter goes back to the top" {
+    let s = with_deploys(many(300))
+    s.table.spot = Spot { scroll: 900.0, height: 500.0 }
+    let x = screen(move s, 1100.0, 720.0)
+    x.input(.Focus { id: body_id().child("head").child("filter") })
+    x.input(.Commit { text: "servicio" })
+    assert x.log.s.table.filter == "servicio"
+    assert x.log.s.table.spot.scroll == 0.0
+}
+
+test "the namespace picker offers todos first" {
+    let x = screen(with_deploys(sample_list()), 1100.0, 720.0)
+    x.input(.Activate { id: picker_id() })
+    assert x.log.s.picker_open
+    assert x.texts().contains("todos\nblog\ntienda")
+    x.input(.Activate { id: option_id("blog") })
+    assert x.log.s.namespace_filter == "blog"
+    assert !x.log.s.picker_open
+    assert x.texts().contains("1 de 3")
+}
+
+/// Sesenta namespaces, de `equipo-10` a `equipo-69`, con un deploy cada uno.
+fn sixty_namespaces() -> State {
+    with_deploys([sample_deploy("equipo-${10 + i}", "web", .Healthy) for i in 0..60u64])
+}
+
+/// La opción que tiene el foco es `name` y se ve entera dentro del desplegable.
+fn Screen.on_option(x: Screen, name: str) -> bool {
+    if x.w.eph.focus != option_id(name) { return false }
+    let .Some(r) = x.w.rect_of(option_id(name)) else { return false }
+    let .Some(list) = x.w.rect_of(menu_id()) else { return false }
+    r.y >= list.y && r.y + r.h <= list.y + list.h && list.y + list.h <= 720.0
+}
+
+test "the last of 60 namespaces is reached and picked by keyboard" {
+    let x = screen(sixty_namespaces(), 1100.0, 720.0)
+    x.input(.Activate { id: picker_id() })
+    assert x.on_option("")
+    x.input(.Key { key: .Up })
+    assert x.on_option("")
+    for i in 0..60u64 {
+        x.input(.Key { key: .Down })
+        assert x.on_option("equipo-${10 + i}")
+    }
+    x.input(.Key { key: .Down })
+    assert x.on_option("equipo-69")
+    x.input(.Key { key: .Enter })
+    assert x.log.s.namespace_filter == "equipo-69"
+    assert !x.log.s.picker_open
+    assert x.w.eph.focus == picker_id()
+}
+
+test "the picker opens on the current option and moves by pages" {
+    let s = sixty_namespaces()
+    s.namespace_filter = "equipo-60"
+    let x = screen(move s, 1100.0, 720.0)
+    x.input(.Activate { id: picker_id() })
+    assert x.on_option("equipo-60")
+    x.input(.Key { key: .Home })
+    assert x.on_option("")
+    x.input(.Key { key: .PageDown })
+    x.input(.Key { key: .PageDown })
+    x.input(.Key { key: .PageUp })
+    assert x.w.eph.focus != option_id("")
+    x.input(.Key { key: .End })
+    assert x.on_option("equipo-69")
+    x.input(.Key { key: .Escape })
+    assert x.log.s.namespace_filter == "equipo-60"
+    assert !x.log.s.picker_open
+    assert x.w.eph.focus == picker_id()
+}
+
+test "the wheel scrolls the picker and the keyboard still gets back in" {
+    let x = screen(sixty_namespaces(), 1100.0, 720.0)
+    x.input(.Activate { id: picker_id() })
+    let .Some(r) = x.w.rect_of(option_id("equipo-12")) else { assert false; return }
+    x.input(.Wheel { x: r.x + 5.0, y: r.y + 5.0, dy: 100000.0 })
+    assert x.w.rect_of(option_id("equipo-69")) is .Some(_)
+    assert x.log.s.table.spot.scroll == 0.0
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .End })
+    assert x.on_option("equipo-69")
+}
+
+/// Un tipo de letra en el que la W mide veinte veces más que la i.
+fn uneven_width(text: str) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..text.len { w += if text.byte(i) == 87u8 { 20.0 } else { 1.0 } }
+    w
+}
+
+test "a shortened text always fits, however uneven its letters" {
+    let text = "WWWWWWWWiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiWWWWWWWW"
+    for w in 0..400u64 {
+        let short = fit_by(text, w.to_f32()) { s => uneven_width(s) }
+        assert uneven_width(short) <= w.to_f32()
+    }
+    assert fit_by(text, 1000.0) { s => uneven_width(s) } == text
+}
+
+test "long texts are shortened and nothing overlaps at the minimum width" {
+    let d = sample_deploy("un-namespace-larguisimo-de-verdad", "un-deploy-con-un-nombre-larguisimo-que-no-cabe", .Broken)
+    d.image = "registry.example.com/equipo/proyecto/imagen-con-nombre-largo:2024.12.23-abcdef"
+    let s = with_deploys([d])
+    s.cluster = "arn:aws:eks:eu-west-1:123456789012:cluster/produccion-principal"
+    let x = screen(move s, MIN_W, 480.0)
+    let row = row_id("un-namespace-larguisimo-de-verdad/un-deploy-con-un-nombre-larguisimo-que-no-cabe")
+    let right: f32 = 0.0
+    for cell in ["cell-0", "cell-1", "cell-2", "cell-3", "cell-5"] {
+        let .Some(r) = x.w.rect_of(row.child("body").child("cells").child(cell)) else { assert false; return }
+        assert r.x >= right
+        assert r.h < ROW_H
+        right = r.x + r.w
+    }
+    assert right <= MIN_W - page_pad(MIN_W)
+    assert x.texts().contains("…")
+}
+
+test "clock time uses the given offset" {
+    assert data_age(.Es, AT, AT, 0) == "Datos de las 18:45"
+    assert data_age(.Es, AT, AT, 3600) == "Datos de las 19:45"
+    assert data_age(.Es, AT, AT, 6 * 3600) == "Datos de las 00:45"
+    assert data_age(.Es, AT, AT, -19 * 3600) == "Datos de las 23:45"
+}
+
+test "data from another day says which" {
+    // El 23 a las 19:45, visto cuatro horas y cuarto después: ya es 24.
+    assert data_age(.Es, AT, AT + 4 * 3600 + 14 * 60, 3600) == "Datos de las 19:45"
+    assert data_age(.Es, AT, AT + 4 * 3600 + 15 * 60, 3600) == "Datos del 23/12 a las 19:45"
+    // La medianoche es la de aquí, no la de UTC.
+    assert data_age(.Es, AT, AT + 4 * 3600 + 15 * 60, 0) == "Datos de las 18:45"
+    assert data_age(.Es, AT, AT + 365 * 86400, 3600) == "Datos del 23/12 a las 19:45"
+    assert data_age(.Es, 1_798_050_000 + 12 * 86400, AT + 30 * 86400, 0) == "Datos del 04/01 a las 18:20"
+
+    let s = with_deploys(sample_list())
+    apply_reply(mut s, Reply.ListFailed { list: .Deployments, error: .Unreachable, at: AT + 86400 })
+    assert screen(move s, 1100.0, 720.0).texts().contains("Datos del 23/12 a las 19:45, sin actualizar")
+}
+
+/// `wrap` con letras de 10.
+fn wrap10(text: str, w: f32) -> str {
+    std.text.join(wrap(text, w) { s => char_start(s, s.len).1.to_f32() * 10.0 }, "|")
+}
+
+test "a note is split by words and nothing is lost" {
+    assert wrap10("uno dos tres", 120.0) == "uno dos tres"
+    assert wrap10("uno dos tres", 119.0) == "uno dos|tres"
+    assert wrap10("uno  dos tres", 40.0) == "uno|dos|tres"
+    assert wrap10("a larguisima b", 50.0) == "a|la…a|b"
+    assert wrap10("", 50.0) == ""
+}
+
+test "a note that does not fit in one line is shown whole" {
+    let s = with_deploys(many(100))
+    apply_reply(mut s, .ProxyGone)
+    let x = screen(move s, MIN_W, 480.0)
+        let .Some(note) = x.w.rect_of(main_id().child("note-0")) else { assert false; return }
+    let .Some(rows) = x.w.rect_of(body_id().child("rows")) else { assert false; return }
+    let text = x.texts().replace("\n", " ")
+    assert text.contains("${message(.Es, .ProxyGone)} Datos de las 19:45, sin actualizar")
+    assert note.h > BANNER_H && note.y + note.h <= rows.y
+    assert rows.y + rows.h == 480.0
+}
+
+/// Una lista de 300, abierta en su pantalla.
+fn long_list() -> Screen { screen(with_deploys(many(300)), 1100.0, 720.0) }
+
+/// La altura en la pantalla de una fila.
+fn Screen.y_of(x: Screen, name: str) -> f32 {
+    let .Some(r) = x.w.rect_of(row_id("tienda/$name")) else { return 0.0 - 1.0 }
+    r.y
+}
+
+/// La clave de la fila que tiene el teclado, si la tiene alguna.
+fn Screen.on_row(x: Screen) -> str {
+    for r in x.log.s.table.rows { if x.w.eph.focus == row_id(r.key) { return r.key.clone() } }
+    ""
+}
+
+test "the title of a column sorts, with the mouse or the keyboard, and again reverses it" {
+    let list = sample_list()
+    list[1].ready = 0
+    let x = screen(with_deploys(list), 1100.0, 720.0)
+    assert x.log.s.table.names() == "pagos-api pagos-web catalogo"
+    x.input(.Activate { id: title_id(.Name) })
+    assert x.log.s.table.names() == "catalogo pagos-api pagos-web"
+    assert x.log.s.table.sort == .Some(Sort { column: .Name, down: false })
+    x.input(.Focus { id: title_id(.Name) })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.table.names() == "pagos-web pagos-api catalogo" && x.w.eph.focus == title_id(.Name)
+    x.input(.Activate { id: title_id(.Ready) })
+    assert x.log.s.table.names() == "pagos-web pagos-api catalogo" && x.log.s.table.sort == .Some(Sort { column: .Ready, down: false })
+}
+
+/// Cuántas flechas hay, y dentro del título de qué columna.
+fn Screen.arrows(x: Screen, column: Text) -> (u64, bool) {
+    let d = x.w.slab.v.decl
+    let count: u64 = 0
+    for at in d.images {
+        if at.image.raw == 0 { continue }
+        let kind = icon_set()[at.image.raw.to_u64() - 1].kind
+        if kind == .ArrowUp || kind == .ArrowDown { count += 1 }
+    }
+    (count, x.has(title_id(column).child("arrow")))
+}
+
+test "only the sorted column has an arrow" {
+    let x = screen(with_deploys(sample_list()), 1100.0, 720.0)
+    assert x.arrows(.Name) == (0, false)
+    x.input(.Activate { id: title_id(.Ready) })
+    assert x.arrows(.Ready) == (1, true)
+    x.input(.Activate { id: title_id(.Changed) })
+    assert x.arrows(.Changed) == (1, true)
+}
+
+test "j and k move like the arrows, and slash goes to the filter" {
+    let x = long_list()
+    x.input(.Key { key: .Char { ch: 'j' } })
+    assert x.on_row() == "tienda/servicio-1000"
+    x.input(.Key { key: .Char { ch: 'j' } })
+    x.input(.Key { key: .Char { ch: 'j' } })
+    x.input(.Key { key: .Char { ch: 'k' } })
+    assert x.on_row() == "tienda/servicio-1001"
+    // En un teclado español la barra va con mayúsculas.
+    x.input(.Key { key: .Char { ch: '/' }, mods: ui.Mods { shift: true } })
+    assert x.w.eph.focus == filter_id() && x.log.s.typing
+    // Y ahí las letras son letras.
+    let letters: Vec<u32> = ['j', 'k', '/']
+    for ch in letters { x.input(.Key { key: .Char { ch } }) }
+    assert x.log.s.table.filter == "jk/" && x.w.eph.focus == filter_id()
+}
+
+test "escape clears the filter and then leaves it" {
+    let x = long_list()
+    x.input(.Key { key: .Char { ch: '/' } })
+    x.input(.Commit { text: "servicio-12" })
+    assert x.log.s.table.rows.len() == 100
+    x.input(.Key { key: .Escape })
+    assert x.log.s.table.filter == "" && x.log.s.table.rows.len() == 300 && x.w.eph.focus == filter_id()
+    x.input(.Key { key: .Escape })
+    assert x.on_row() == "tienda/servicio-1000" && !x.log.s.typing
+    // Sin filas, sale al nombre de la pantalla.
+    x.input(.Key { key: .Char { ch: '/' } })
+    let y = screen(with_deploys(Vec.new()), 1100.0, 720.0)
+    y.input(.Key { key: .Char { ch: '/' } })
+    y.input(.Key { key: .Escape })
+    assert y.w.eph.focus == page_id(y.log.s.route)
+}
+
+test "after ctrl k over the filter, letters are still letters" {
+    let x = long_list()
+    x.input(.Key { key: .Char { ch: '/' } })
+    x.input(.Key { key: .Char { ch: 'k' }, mods: ctrl() })
+    x.input(.Key { key: .Escape })
+    assert x.w.eph.focus == filter_id() && x.log.s.typing
+    x.input(.Key { key: .Char { ch: 'j' } })
+    assert x.log.s.table.filter == "j"
+    // En otra lista el filtro es el mismo control y el teclado sigue en él. Con un clic, se va al menú.
+    x.input(.Activate { id: nav_id(false, .Pods) })
+    x.input(.Key { key: .Char { ch: 'k' } })
+    assert x.log.s.table.filter == "k" && x.w.eph.focus == filter_id()
+    let .Some(r) = x.w.rect_of(nav_id(false, .Deployments)) else { assert false; return }
+    x.input(.Down { x: r.x + 60.0, y: r.y + 10.0 })
+    x.input(.Up { x: r.x + 60.0, y: r.y + 10.0 })
+    assert !x.log.s.typing && x.log.s.table.filter == "j"
+}
+
+test "each section keeps its order, its filter, its row and its place" {
+    let s = with_deploys(many(300))
+    arrives(mut s, .StatefulSet, [sample(.StatefulSet, "datos", "redis", .Broken), sample(.StatefulSet, "datos", "postgres", .Healthy)])
+    let x = screen(move s, 1100.0, 720.0)
+    x.input(.Activate { id: title_id(.Name) })
+    x.input(.Key { key: .Char { ch: '/' } })
+    x.input(.Commit { text: "servicio-1" })
+    x.input(.Key { key: .Down })
+    for _ in 0..3u64 { x.input(.Key { key: .PageDown }) }
+    let row = x.on_row()
+    let scroll = x.log.s.table.spot.scroll
+    assert row != "" && scroll > 0.0
+    x.input(.Activate { id: nav_id(false, .StatefulSets) })
+    assert x.log.s.table.filter == "" && x.log.s.table.sort is .None && x.log.s.table.names() == "redis postgres"
+    x.input(.Activate { id: title_id(.Status) })
+    x.input(.Activate { id: nav_id(false, .Deployments) })
+    assert x.log.s.table.filter == "servicio-1" && x.log.s.table.sort == .Some(Sort { column: .Name, down: false })
+    assert x.log.s.table.selected == row && x.log.s.table.spot.scroll == scroll
+    // La flecha entra por la fila en la que estaba.
+    x.input(.Key { key: .Down })
+    assert x.on_row() == row
+    x.input(.Activate { id: nav_id(false, .StatefulSets) })
+    assert x.log.s.table.sort == .Some(Sort { column: .Status, down: false })
+}
+
+test "a refresh does not move the row under the keyboard, even if the others change order" {
+    let x = long_list()
+    x.input(.Key { key: .Down })
+    for _ in 0..4u64 { x.input(.Key { key: .PageDown }) }
+    x.input(.Key { key: .Up })
+    let row = x.on_row()
+    let name = std.text.split(row, "/")[1].clone()
+    let y = x.y_of(name)
+    assert y > 0.0
+    let items = many(300)
+    for i in [250u64, 260, 270] { items[i].health = .Broken }
+    sort_workloads(mut items)
+    apply_reply(mut x.log.s, deploys_listed(items, AT + 5, ""))
+    x.show()
+    assert x.y_of(name) == y && x.on_row() == row
+}
+
+test "an unfolded row that does not fit is shown whole" {
+    let s = on_screen(State.new(), .CronJobs)
+    let items: Vec<CronRow> = [cronjob("c-${100 + i}", "0 * * * *") for i in 0..60u64]
+    apply_reply(mut s, Reply.Listed { rows: Rows.CronJobs { items }, at: AT, only: "" })
+    let x = screen(move s, 1100.0, 720.0)
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .PageDown })
+    let row = x.on_row()
+    x.input(.Key { key: .Enter })
+    assert x.log.s.table.unfolded == row && x.on_row() == row
+    let .Some(r) = x.w.rect_of(row_id(row)) else { assert false; return }
+    let .Some(list) = x.w.rect_of(body_id().child("rows")) else { assert false; return }
+    assert r.h > 200.0 && r.y >= list.y && r.y + r.h <= list.y + list.h
+    // Y se sigue bajando desde ella.
+    x.input(.Key { key: .Down })
+    assert x.log.s.table.index_of(x.on_row()) == .Some((x.log.s.table.index_of(row) ?? 0) + 1)
+    x.input(.Key { key: .End })
+    assert x.on_row() == "tienda/c-159"
+    x.input(.Key { key: .Home })
+    assert x.on_row() == "tienda/c-100"
+}
+
+test "loading, empty and emptied by a filter are said apart, and the last can be undone" {
+    for route in every_route() {
+        if route is .Detail { .. } || route == .Latido || route == .Logs { continue }
+        let s = on_screen(State.new(), route.clone())
+        let name = screen_title(s)
+        let list = route.lists()[0]
+        assert screen(s.clone(), 1100.0, 720.0).texts().contains("Cargando $name…")
+        fail_list(mut s, list, KubeError.Forbidden { list })
+        assert screen(move s, 1100.0, 720.0).texts().contains("No tienes permiso para ver ${list_name(.Es, list)}.")
+    }
+    let x = screen(with_deploys(sample_list()), 1100.0, 720.0)
+    x.input(.Key { key: .Char { ch: '/' } })
+    x.input(.Commit { text: "zzz" })
+    assert x.texts().contains("Nada coincide con el filtro.\nQuitar el filtro")
+    x.input(.Focus { id: undo_id() })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.table.filter == "" && x.w.eph.focus == filter_id() && x.texts().contains("pagos-api")
+    // Si es el namespace elegido, eso es lo que se quita.
+    x.log.s.namespace_filter = "vacio"
+    arrange(mut x.log.s, false)
+    x.show()
+    assert x.texts().contains("No hay Deployments en el namespace vacio.\nVer todos los namespaces")
+    x.input(.Activate { id: undo_id() })
+    assert x.log.s.namespace_filter == "" && x.texts().contains("pagos-api")
+}
+
+test "three thousand pods build only what is seen" {
+    let s = on_screen(State.new(), .Pods)
+    let items: Vec<PodRow> = [PodRow { r#namespace: "tienda", name: "pod-${10000 + i}", healthy: true, reason: "" } for i in 0..3000u64]
+    apply_reply(mut s, Reply.Listed { rows: Rows.Pods { items, more: false }, at: AT, only: "" })
+    let x = screen(move s, 1440.0, 900.0)
+    let few = x.w.slab.v.decl.len()
+    assert few < 700
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .End })
+    assert x.on_row() == "tienda/pod-12999" && x.w.slab.v.decl.len() <= few + 50
+}

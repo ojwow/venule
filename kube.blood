@@ -1,0 +1,377 @@
+/// Lo que se le pide al clúster: peticiones GET por el proxy de `proxy.blood`, y sus fallos.
+namespace venule
+
+@derive(std.Eq)
+enum KubeError {
+    NoKubectl,
+    NoSetpriv,
+    NoPrivateDir,
+    NoContext,
+    /// kubectl ha acabado sin abrir el proxy. `detail` es lo último que ha dicho.
+    NoProxy { detail: str },
+    /// kubectl ha acabado con Venule abierto.
+    ProxyGone,
+    Unreachable,
+    /// Las credenciales han caducado: no es de una lista sino de todo el clúster.
+    Login,
+    Forbidden { list: ListKind },
+    /// El clúster no conoce esa lista: le falta, por ejemplo, metrics-server.
+    Missing { list: ListKind },
+    /// El clúster la conoce, pero quien la da no contesta.
+    Unavailable { list: ListKind },
+    /// `kubectl`, preguntado por Helm, ha acabado mal. `detail` es lo último que ha dicho.
+    Kubectl { detail: str },
+    /// La lista ha cambiado y ya no se puede seguir por la página que tocaba: hay que empezarla.
+    Expired,
+    BadData,
+}
+
+const REQUEST_MS: u64 = 10_000
+const MAX_BODY: u64 = 64 * 1024 * 1024
+/// Los eventos distintos de un pod que se enseñan.
+const MAX_EVENTS: u64 = 20
+
+/// Delante de cada ruta. Adónde va la petición lo decide `UnixClient`; esto solo es la cabecera
+/// `Host`, y `kubectl proxy` rechaza las que no son de este PC.
+const API: str = "http://localhost"
+
+/// Cada lista que Venule pide. Para el proxy están en `accepted_paths`.
+@derive(Copy, Eq)
+enum ListKind {
+    Deployments, StatefulSets, DaemonSets, Jobs, CronJobs, Hpas,
+    Nodes,
+    /// Lo que usan los nodos, que lo da metrics-server.
+    NodeUsage,
+    Pods, Services, Ingresses, Events,
+    ReplicaSets, Revisions,
+    /// Lo último que ha cambiado en cada carga, que sale de varias listas: ver `fetch_latest`.
+    Versions,
+    /// Las de las pantallas de operadores: cada una sale de varias peticiones, que hace `Ask`.
+    Operators, Releases, Crds, Objects,
+}
+
+/// La dirección de una lista en un namespace o, si va vacío, en todo el clúster.
+fn list_url(list: ListKind, ns: str) -> str {
+    let (group, name) = match list {
+        .Deployments => ("apis/apps/v1", "deployments"),
+        .StatefulSets => ("apis/apps/v1", "statefulsets"),
+        .DaemonSets => ("apis/apps/v1", "daemonsets"),
+        .Jobs => ("apis/batch/v1", "jobs"),
+        .CronJobs => ("apis/batch/v1", "cronjobs"),
+        .Hpas => ("apis/autoscaling/v2", "horizontalpodautoscalers"),
+        .Nodes => ("api/v1", "nodes"),
+        .NodeUsage => ("apis/metrics.k8s.io/v1beta1", "nodes"),
+        .Pods => ("api/v1", "pods"),
+        .Services => ("api/v1", "services"),
+        .Ingresses => ("apis/networking.k8s.io/v1", "ingresses"),
+        .Events => ("api/v1", "events"),
+        .ReplicaSets => ("apis/apps/v1", "replicasets"),
+        .Revisions => ("apis/apps/v1", "controllerrevisions"),
+        // No son una ruta: esta no existe, y el proxy no la deja pasar.
+        .Versions | .Operators | .Releases | .Crds | .Objects => ("none", "none"),
+    }
+    let scope_path = if ns == "" { "" } else { "namespaces/${encoded(ns)}/" }
+    "$API/$group/$scope_path$name"
+}
+
+fn list_for(kind: Kind) -> ListKind {
+    match kind {
+        .Deployment => .Deployments,
+        .StatefulSet => .StatefulSets,
+        .DaemonSet => .DaemonSets,
+    }
+}
+
+// Las listas que se piden cada poco. Las de los namespaces llevan `home` y `only`: ver `fetch_permitted`.
+
+fn fetch_workloads(kind: Kind, home: str, mut only: str, now: i64) -> Vec<Workload>
+    needs { http.Client } fails { KubeError }
+{
+    rows_of(fetch_permitted(list_for(kind), home, mut only)?) { body => try parse_workloads(kind, body, now) }?
+}
+
+fn fetch_jobs(home: str, mut only: str) -> Vec<JobRow> needs { http.Client } fails { KubeError } {
+    rows_of(fetch_permitted(.Jobs, home, mut only)?) { body => try parse_jobs(body) }?
+}
+
+fn fetch_cronjobs(home: str, mut only: str) -> Vec<CronRow> needs { http.Client } fails { KubeError } {
+    rows_of(fetch_permitted(.CronJobs, home, mut only)?) { body => try parse_cronjobs(body) }?
+}
+
+fn fetch_hpas(home: str, mut only: str) -> Vec<HpaRow> needs { http.Client } fails { KubeError } {
+    rows_of(fetch_permitted(.Hpas, home, mut only)?) { body => try parse_hpas(body) }?
+}
+
+/// Los nodos, sin su uso: eso va aparte, en `fetch_node_usage`.
+fn fetch_nodes() -> Vec<NodeRow> needs { http.Client } fails { KubeError } {
+    rows_of(fetch_pages(.Nodes, "")?) { body => try parse_nodes(body) }?
+}
+
+/// Sin metrics-server falla con `Missing` y, si está pero no contesta, con `Unavailable`: que sea el
+/// clúster entero lo dirán las demás listas.
+fn fetch_node_usage() -> Vec<NodeUsage> needs { http.Client } fails { KubeError } {
+    let bodies = try { fetch_pages(.NodeUsage, "")? } catch {
+        KubeError.Unreachable => fail KubeError.Unavailable { list: .NodeUsage },
+        _ => ?,
+    }
+    rows_of(bodies) { body => try parse_node_usage(body) }?
+}
+
+/// Las filas de todas las páginas de una lista, según `parse`.
+fn rows_of<T>(bodies: Vec<str>, parse: str -> Result<Vec<T>, ParseError>) -> Vec<T> fails { KubeError } {
+    let out: Vec<T> = Vec.new()
+    for body in bodies {
+        let .Ok(rows) = parse(body) else { fail .BadData }
+        out.append_move(move rows)
+    }
+    out
+}
+
+/// Todas las páginas de una lista que se puede ver: ver `Pages.next_permitted`.
+fn fetch_permitted(list: ListKind, home: str, mut only: str) -> Vec<str>
+    needs { http.Client } fails { KubeError }
+{
+    let pages = Pages.of(list, only, "")
+    let bodies: Vec<str> = Vec.new()
+    while !pages.done { keep_page(mut bodies, pages.next_permitted(home, mut only)?) }
+    bodies
+}
+
+fn keep_page(mut bodies: Vec<str>, move page: Page) {
+    match move page {
+        .Body(body) => bodies.push(body),
+        .Restart => bodies.clear(),
+    }
+}
+
+/// Lo que se espera a lo que rodea a los pods en el mapa: si una de esas listas se cuelga, el resto no aguarda más.
+const SIDE_MS: u64 = 5_000
+
+/// El mapa de `d`. Las listas se piden a la vez, y la que no llega falta y queda en `warnings` con su motivo. Solo falla si
+/// no llega ninguna o si ha caducado la sesión, que no es de una lista.
+fn fetch_graph(d: Workload) -> Graph
+    needs { http.Client, std.tasks.Tasks } fails { KubeError }
+{
+    let ns = d.r#namespace
+    let (pods, services, ingresses, hpas) = all {
+        unless_login(try fetch_own_pods(ns, d.selector))?,
+        unless_login(try fetch_services(ns))?,
+        unless_login(try fetch_ingresses(ns))?,
+        unless_login(try fetch_own_hpas(d))?,
+    }
+    let around = Around {}
+    // Un selector vacío elegiría todos los pods del namespace, así que no se piden.
+    if d.selector == "" { around.warnings.push(.NoSelector) }
+    // Lo que no se ha pedido no cuenta como que ha llegado.
+    let arrived = (pods is .Ok(_) && d.selector != "") || services is .Ok(_) || ingresses is .Ok(_) || (hpas is .Ok(_) && d.kind != .DaemonSet)
+    around.pods = around.taken(.Pods, move pods)
+    around.services = around.taken(.Services, move services)
+    around.ingresses = around.taken(.Ingresses, move ingresses)
+    around.hpas = around.taken(.Hpas, move hpas)
+    if !arrived {
+        for w in around.warnings { if w is .Unread { error, .. } && !(error is .Forbidden { .. }) { fail error.clone() } }
+    }
+    for s in doubtful(d, around) {
+        // Si no contesta, no se sabe, y así se dice.
+        let said = try ask_reach(ns, s)
+        if said is .Ok(reach) { around.answers.push((s.name.clone(), reach)) }
+    }
+    build_graph(d, around)
+}
+
+/// Una sesión caducada lo es para todo: corta las demás listas.
+fn unless_login<T>(move got: Result<Vec<T>, KubeError>) -> Result<Vec<T>, KubeError> fails { KubeError } {
+    if got is .Err(.Login) { fail .Login }
+    got
+}
+
+/// Las filas de una lista; si no ha llegado, ninguna, y se apunta por qué.
+fn Around.taken<T>(mut a: Around, list: ListKind, move got: Result<Vec<T>, KubeError>) -> Vec<T> {
+    match move got {
+        .Ok(rows) => rows,
+        .Err(error) => {
+            a.warnings.push(Warning.Unread { list, error, at: 0 })
+            Vec.new()
+        },
+    }
+}
+
+fn fetch_own_pods(ns: str, selector: str) -> Vec<PodDetail> needs { http.Client } fails { KubeError } {
+    if selector == "" { return Vec.new() }
+    rows_of(fetch_pages_of(.Pods, ns, "&labelSelector=${encoded(selector)}", REQUEST_MS)?) { body => try parse_pod_details(body) }?
+}
+
+fn fetch_services(ns: str) -> Vec<Service> needs { http.Client } fails { KubeError } {
+    rows_of(fetch_beside(.Services, ns)?) { body => try parse_services(body) }?
+}
+
+fn fetch_ingresses(ns: str) -> Vec<Ingress> needs { http.Client } fails { KubeError } {
+    rows_of(fetch_beside(.Ingresses, ns)?) { body => try parse_ingresses(body) }?
+}
+
+/// Los autoescalados de su namespace. Un DaemonSet no puede tener.
+fn fetch_own_hpas(d: Workload) -> Vec<HpaRow> needs { http.Client } fails { KubeError } {
+    if d.kind == .DaemonSet { return Vec.new() }
+    rows_of(fetch_beside(.Hpas, d.r#namespace)?) { body => try parse_hpas(body) }?
+}
+
+/// Una lista de lo que rodea a los pods. Un clúster que no conoce los Ingress o el autoescalado no tiene ninguno.
+fn fetch_beside(list: ListKind, ns: str) -> Vec<str> needs { http.Client } fails { KubeError } {
+    try { fetch_pages_of(list, ns, "", SIDE_MS)? } catch {
+        KubeError.Missing { list: .Ingresses | .Hpas } => Vec.new(),
+        _ => ?,
+    }
+}
+
+/// Si un Service que no elige los pods de la carga elige alguno.
+fn ask_reach(ns: str, s: Service) -> Reach needs { http.Client } fails { KubeError } {
+    let selector = encoded(selector_of_labels(s.selector))
+    let body = body_of(get("${list_url(.Pods, ns)}?limit=1&labelSelector=$selector", SIDE_MS)?, .Pods)?
+    let .Ok(rows) = try parse_pods(body) else { fail .BadData }
+    if rows.len() > 0 { return .Others }
+    // Una página puede venir vacía y no ser la última.
+    if next_token(body)? == "" { .Nothing } else { fail .BadData }
+}
+
+fn selector_of_labels(all: Vec<Label>) -> str { std.text.join(["${l.key}=${l.value}" for l in all], ",") }
+
+/// Los últimos eventos de un pod, el más nuevo primero y los iguales, juntos.
+fn fetch_events(r#namespace: str, pod: str) -> Vec<Event> needs { http.Client } fails { KubeError } {
+    let selector = encoded("involvedObject.kind=Pod,involvedObject.name=$pod")
+    let body = body_of(get("${list_url(.Events, r#namespace)}?fieldSelector=$selector", REQUEST_MS)?, .Events)?
+    let events = group_events(try { parse_events(body)? } catch { ParseError { .. } => fail .BadData })
+    events.truncate(std.num.min(events.len(), MAX_EVENTS))
+    events
+}
+
+/// Los cuerpos de todas las páginas de una lista.
+fn fetch_pages(list: ListKind, ns: str) -> Vec<str> needs { http.Client } fails { KubeError } {
+    fetch_pages_of(list, ns, "", REQUEST_MS)?
+}
+
+/// Lo mismo con `filter` detrás de la dirección, sin esperar a cada página más de `ms`.
+fn fetch_pages_of(list: ListKind, ns: str, filter: str, ms: u64) -> Vec<str> needs { http.Client } fails { KubeError } {
+    let pages = Pages { ms, ..Pages.of(list, ns, filter) }
+    let bodies: Vec<str> = Vec.new()
+    while !pages.done { keep_page(mut bodies, pages.next()?) }
+    bodies
+}
+
+/// Una lista que se lee de página en página.
+struct Pages {
+    list: ListKind,
+    /// Vacío: todo el clúster.
+    r#namespace: str,
+    filter: str,
+    /// Quién hace la petición, si no es la de `list`.
+    ask: Option<Ask> = .None,
+    /// Los que ha dado el clúster para seguir; el último es el de la página que toca.
+    tokens: Vec<str> = Vec.new(),
+    restarted: bool = false,
+    /// Ya no quedan más.
+    done: bool = false,
+    /// Lo que se espera a cada página.
+    ms: u64 = REQUEST_MS,
+}
+
+enum Page {
+    Body(str),
+    /// La lista empieza otra vez: lo leído hasta ahora no vale.
+    Restart,
+}
+
+fn Pages.of(list: ListKind, ns: str, filter: str) -> Pages {
+    Pages { list, r#namespace: ns.clone(), filter: filter.clone() }
+}
+
+fn Pages.next(mut p: Pages) -> Page needs { http.Client } fails { KubeError } {
+    let more = if p.tokens.len() == 0 { "" } else { "&continue=${encoded(p.tokens[p.tokens.len() - 1])}" }
+    let response = if p.ask is .Some(ask) {
+        send(ask.request(p.r#namespace, more)?, p.ms)?
+    } else {
+        get("${list_url(p.list, p.r#namespace)}?limit=500${p.filter}$more", p.ms)?
+    }
+    if response.status == 410 && !p.restarted {
+        // El token caducó: la lista ya no se puede seguir, hay que empezarla otra vez.
+        p.restarted = true
+        p.tokens.clear()
+        return .Restart
+    }
+    let body = body_of(response, p.list)?
+    let next = next_token(body)?
+    if p.tokens.contains(next) { fail .BadData }
+    if next == "" { p.done = true } else { p.tokens.push(next) }
+    .Body(body)
+}
+
+/// Lo mismo con lo que se pueda ver: todo el clúster o, si no hay permiso, el namespace `home`. `only`
+/// es el único namespace que se ve, vacío si se ven todos; con él puesto se empieza por ese. Si también
+/// lo quitan, la próxima vez se vuelve a probar con todos.
+fn Pages.next_permitted(mut p: Pages, home: str, mut only: str) -> Page needs { http.Client } fails { KubeError } {
+    let page = try { p.next()? } catch {
+        KubeError.Forbidden { list } => {
+            if p.r#namespace != "" {
+                only = ""
+                fail KubeError.Forbidden { list }
+            }
+            p = Pages { ask: p.ask.clone(), ..Pages.of(p.list, home, p.filter) }
+            return .Restart
+        },
+        _ => ?,
+    }
+    only = p.r#namespace.clone()
+    page
+}
+
+fn get(url: str, ms: u64) -> http.ClientResponse needs { http.Client } fails { KubeError } { send(http.ClientRequest.get(url), ms)? }
+
+fn send(move asked: http.ClientRequest, ms: u64) -> http.ClientResponse needs { http.Client } fails { KubeError } {
+    let request = http.ClientRequest {
+        timeout: http.ClientTimeout {
+            connect_ms: ms,
+            headers_ms: ms,
+            idle_ms: ms,
+            total_ms: ms,
+        },
+        max_response_bytes: MAX_BODY,
+        ..asked
+    }
+    try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { .. } => fail .Unreachable,
+        http.ClientError.Response { .. } => fail .BadData,
+    }
+}
+
+fn body_of(response: http.ClientResponse, list: ListKind) -> str fails { KubeError } {
+    if response.status == 401 { fail .Login }
+    if response.status == 403 { fail KubeError.Forbidden { list } }
+    if response.status == 404 { fail KubeError.Missing { list } }
+    if response.status == 410 { fail .Expired }
+    if !response.is_ok() {
+        // Lo dice kubectl, con un 500, cuando el programa que da las credenciales falla.
+        let said = std.text.from_utf8_lossy(response.bytes())
+        if response.status >= 500 && said.contains("getting credentials") { fail .Login }
+        fail .Unreachable
+    }
+    try { std.text.from_utf8_slice(response.bytes())? } catch { std.Malformed { .. } => fail .BadData }
+}
+
+@derive(std.Json)
+struct ApiPage {
+    metadata: Option<ApiListMeta> = .None,
+}
+
+/// El token de la página siguiente; vacío en la última.
+fn next_token(body: str) -> str fails { KubeError } {
+    let page = try { std.json.decode<ApiPage>(body)? } catch { std.json.Bad { .. } => fail .BadData }
+    let meta = page.metadata ?? ApiListMeta {}
+    meta.r#continue ?? ""
+}
+
+fn encoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}

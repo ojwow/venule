@@ -1,0 +1,136 @@
+/// Del JSON de la API de Kubernetes al modelo. Funciones puras, sin red.
+namespace venule
+
+/// El cuerpo no es JSON válido o no es una lista con `items`.
+struct ParseError {
+    message: str,
+}
+
+fn to_labels(labels: Option<std.Map<str, str>>) -> Vec<Label> {
+    let out: Vec<Label> = Vec.new()
+    if labels is .Some(map) {
+        map.for_each { key, value => out.push(Label { key: key.clone(), value: value.clone() }) }
+    }
+    out
+}
+
+/// La primera hora que venga en el JSON.
+fn first_of(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a is .Some(time) { .Some(time.clone()) } else { b.clone() }
+}
+
+/// Segundos desde 1970; `.None` si falta o no se entiende.
+fn instant(time: Option<str>) -> Option<i64> {
+    let .Some(text) = time else { return .None }
+    try { .Some(std.time.parse_rfc3339(text)?.ns / 1_000_000_000) } catch { std.Malformed { .. } => .None }
+}
+
+/// Como `instant`, con 0 si no hay hora.
+fn seconds(time: Option<str>) -> i64 { instant(time) ?? 0 }
+
+const SUFFIXES: [(str, f64); 15] = [
+    ("Ki", 1024.0), ("Mi", 1_048_576.0), ("Gi", 1_073_741_824.0), ("Ti", 1_099_511_627_776.0),
+    ("Pi", 1_125_899_906_842_624.0), ("Ei", 1_152_921_504_606_846_976.0),
+    ("n", 0.000000001), ("u", 0.000001), ("m", 0.001),
+    ("k", 1e3), ("M", 1e6), ("G", 1e9), ("T", 1e12), ("P", 1e15), ("E", 1e18),
+]
+
+/// Una cantidad de Kubernetes, como `250m`, `16Gi` o `129e6`; `.None` si no se entiende.
+fn quantity(text: str) -> Option<f64> {
+    let digits = text
+    let unit: f64 = 1.0
+    for s in SUFFIXES {
+        if text.ends_with(s.0) {
+            digits = text[0..text.len - s.0.len]
+            unit = s.1
+            break
+        }
+    }
+    // Solo cifras: `parse_f64` también acepta `NaN` o `inf`.
+    if digits.len == 0 || digits.byte(0) < '0' || digits.byte(0) > '9' { return .None }
+    try { .Some(std.num.parse_f64(digits)? * unit) } catch { std.Malformed { .. } => .None }
+}
+
+// Lo que se lee de la API. Todo es opcional: la API omite campos y manda `null`
+// en listas vacías, y lo que no aparece aquí se ignora.
+
+fn decode_list<T: std.Json>(json: str) -> ApiList<T> fails { ParseError } {
+    try {
+        std.json.decode<ApiList<T>>(json)?
+    } catch {
+        e => fail ParseError { message: e.format() },
+    }
+}
+
+@derive(std.Json)
+struct ApiList<T> {
+    metadata: Option<ApiListMeta> = .None,
+    items: ApiItems<T>,
+}
+
+/// `items` es obligatorio, pero `null` vale como lista vacía.
+struct ApiItems<T> {
+    all: Vec<T>,
+}
+
+impl<T: std.Json> std.Json for ApiItems<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.all, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ApiItems<T> fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ApiItems<T> fails { std.json.Bad } {
+        let all: Option<Vec<T>> = std.Json.from_json_at(bytes, mut at, depth)?
+        ApiItems { all: all ?? Vec.new() }
+    }
+    fn absent() -> ApiItems<T> fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("items"), expected: "a list", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+struct ApiListMeta {
+    @std.Json(rename: "continue") r#continue: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiMeta {
+    name: Option<str> = .None,
+    @std.Json(rename: "namespace") r#namespace: Option<str> = .None,
+    uid: Option<str> = .None,
+    generation: Option<i64> = .None,
+    creationTimestamp: Option<str> = .None,
+    deletionTimestamp: Option<str> = .None,
+    labels: Option<std.Map<str, str>> = .None,
+    ownerReferences: Option<Vec<ApiOwner>> = .None,
+    managedFields: Option<Vec<ApiManaged>> = .None,
+}
+
+@derive(std.Json)
+struct ApiOwner {
+    kind: Option<str> = .None,
+    name: Option<str> = .None,
+    /// El que lo mantiene en marcha, si hay varios.
+    controller: Option<bool> = .None,
+}
+
+/// Quién escribió por última vez una parte del objeto, y cuándo.
+@derive(std.Json)
+struct ApiManaged {
+    time: Option<str> = .None,
+    subresource: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiCondition {
+    @std.Json(rename: "type") kind: Option<str> = .None,
+    status: Option<str> = .None,
+    reason: Option<str> = .None,
+    message: Option<str> = .None,
+    lastUpdateTime: Option<str> = .None,
+    lastTransitionTime: Option<str> = .None,
+}
+
+/// Esta condición se cumple ahora mismo.
+fn is_true(c: ApiCondition) -> bool { (c.status ?? "") == "True" }

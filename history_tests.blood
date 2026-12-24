@@ -1,0 +1,505 @@
+/// Tests del historial, sin disco: qué se apunta, qué se ve después y qué se entiende de un archivo.
+namespace venule
+
+/// Una hora cualquiera, en punto de minuto.
+const T0: i64 = 1_798_050_000
+
+fn load_of(name: str, ready: u32, desired: u32) -> Workload {
+    let health = if ready >= desired { Health.Healthy } else { Health.Broken }
+    Workload { ready, desired, health, ..sample_deploy("tienda", name, .Healthy) }
+}
+
+fn deploys(move items: Vec<Workload>) -> Rows { Rows.Workloads { kind: .Deployment, items } }
+
+/// Apunta `rows` y se lo pasa a `h`.
+fn noted(mut h: History, mut r: Recorder, rows: Rows, at: i64) {
+    for e in r.note(rows, at) { h.apply(e.clone()) }
+}
+
+/// `pagos` cada 5 s de `from` a `to`, con las réplicas que diga `ready` a cada hora.
+fn watch(mut h: History, mut r: Recorder, from: i64, to: i64, ready: |i64| -> u32) {
+    let at = from
+    while at <= to {
+        noted(mut h, mut r, deploys([load_of("pagos", ready(at), 3)]), at)
+        at += 5
+    }
+}
+
+const PAGOS: str = "D tienda pagos"
+
+fn seen_text(s: Option<Seen>) -> str {
+    let .Some(seen) = s else { return "-" }
+    match seen {
+        .Replicas { ready, desired, .. } => "$ready/$desired",
+        .Node { memory, cpu, health } => {
+            let m = if memory is .Some(n) { "$n" } else { "?" }
+            let c = if cpu is .Some(n) { "$n" } else { "?" }
+            "$m:$c${if health == .Healthy { "" } else { "!" }}"
+        },
+        .Gone => "!",
+    }
+}
+
+/// Las columnas, con las repeticiones seguidas juntas: `- 3/3x4 1/3`.
+fn columns_text(cols: Vec<Option<Seen>>) -> str {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < cols.len() {
+        let n: u64 = 1
+        while i + n < cols.len() && cols[i + n] == cols[i] { n += 1 }
+        out.push(if n == 1 { seen_text(cols[i]) } else { "${seen_text(cols[i])}x$n" })
+        i += n
+    }
+    std.text.join(out, " ")
+}
+
+/// `pagos` entre `from` y `now` en `count` columnas.
+fn seen_between(h: History, from: i64, now: i64, count: u64) -> str {
+    let step = (now - from).to_f64() / count.to_f64()
+    columns_text(h.ready_between(PAGOS, from.to_f64(), step, count, h.live_until(0, now)))
+}
+
+test "a column tells the worst that was seen in it" {
+    let h = History {}
+    let r = Recorder {}
+    // Cae a 1 durante un minuto, a las tres horas.
+    let fall = T0 + 3 * 3600 + 20
+    watch(mut h, mut r, T0, T0 + 6 * 3600) { at => if at >= fall && at < fall + 60 { 1 } else { 3 } }
+    assert seen_between(h, T0, T0 + 6 * 3600, 60) == "3/3x30 1/3 3/3x29"
+    // A 24 h, con unos tres minutos por columna, se sigue viendo.
+    assert std.text.count(seen_between(h, T0 - 18 * 3600, T0 + 6 * 3600, 534), "1/3") == 1
+    // De cerca, dura lo que duró.
+    assert seen_between(h, fall - 60, fall + 120, 180) == "3/3x60 1/3x60 3/3x60"
+}
+
+test "only changes are noted, and that the list has been read" {
+    let r = Recorder {}
+    let first = r.note(deploys([load_of("pagos", 3, 3), load_of("web", 1, 2)]), T0)
+    assert first.len() == 4
+    assert first[0] == Entry.Start { track: 0, at: T0 }
+    assert first[1] == Entry.Read { track: 0, since: T0, at: T0 }
+    let same = r.note(deploys([load_of("pagos", 3, 3), load_of("web", 1, 2)]), T0 + 5)
+    assert same.len() == 1 && same[0] == Entry.Read { track: 0, since: T0, at: T0 + 5 }
+    let changed = r.note(deploys([load_of("pagos", 2, 3)]), T0 + 10)
+    assert changed.len() == 3
+    assert changed[1] == Entry.Marked { key: PAGOS, mark: Mark { at: T0 + 10, seen: Seen.Replicas { ready: 2, desired: 3, health: .Broken } } }
+    assert changed[2] == Entry.Marked { key: "D tienda web", mark: Mark { at: T0 + 10, seen: .Gone } }
+}
+
+test "a rest without samples is a gap, never a zero nor a line" {
+    let h = History {}
+    let r = Recorder {}
+    watch(mut h, mut r, T0, T0 + 600) { _at => 3 }
+    // Tres lecturas que faltan: hueco. Dos, no.
+    watch(mut h, mut r, T0 + 620, T0 + 1200) { _at => 2 }
+    assert seen_between(h, T0, T0 + 1200, 240) == "3/3x121 -x3 2/3x116"
+    let near = History {}
+    let again = Recorder {}
+    watch(mut near, mut again, T0, T0 + 600) { _at => 3 }
+    watch(mut near, mut again, T0 + 615, T0 + 1200) { _at => 3 }
+    assert seen_between(near, T0, T0 + 1200, 240) == "3/3x240"
+}
+
+test "the last seconds count until too many samples are missing" {
+    let h = History {}
+    let r = Recorder {}
+    watch(mut h, mut r, T0, T0 + 60) { _at => 3 }
+    assert seen_between(h, T0, T0 + 75, 75) == "3/3x75"
+    // Lo que faltaba ya se sabe que faltaba: el trazo acaba en la última lectura.
+    assert seen_between(h, T0, T0 + 120, 120) == "3/3x61 -x59"
+}
+
+test "each list has its own gaps and its own pace" {
+    let h = History {}
+    let r = Recorder {}
+    noted(mut h, mut r, Rows.Nodes { items: [node_row("nodo-1", 0)] }, T0)
+    noted(mut h, mut r, Rows.Nodes { items: [node_row("nodo-1", 0)] }, T0 + 30)
+    watch(mut h, mut r, T0, T0 + 5) { _at => 3 }
+    assert h.live_until(4, T0 + 130) == T0 + 130
+    assert h.live_until(4, T0 + 140) == T0 + 30
+    assert h.live_until(0, T0 + 130) == T0 + 5
+    assert h.live_until(1, T0 + 130) == 0
+}
+
+test "a suspended computer is a gap" {
+    let h = History {}
+    let r = Recorder {}
+    watch(mut h, mut r, T0, T0 + 3600) { _at => 3 }
+    // Para quien pide las listas han pasado 5 s; en el reloj, dos horas.
+    watch(mut h, mut r, T0 + 3 * 3600, T0 + 4 * 3600) { _at => 3 }
+    assert seen_between(h, T0, T0 + 4 * 3600, 48) == "3/3x13 -x23 3/3x12"
+}
+
+test "a clock that goes back never folds the trace" {
+    let h = History {}
+    let r = Recorder {}
+    watch(mut h, mut r, T0, T0 + 5000) { _at => 3 }
+    watch(mut h, mut r, T0 + 5400, T0 + 7200) { _at => 1 }
+    // Se corrige una hora hacia atrás: la hora apuntada de más no existió.
+    watch(mut h, mut r, T0 + 3600, T0 + 3900) { _at => 2 }
+    assert seen_between(h, T0, T0 + 3900, 65) == "3/3x60 2/3x5"
+    // Ni se da por leído lo que aún no ha pasado: si ahora hay un hueco, se tiene que ver.
+    assert h.covers[0][h.covers[0].len() - 1].to == T0 + 3900
+    for covers in h.covers { for i in 1..covers.len() { assert covers[i - 1].to < covers[i].since } }
+    let marks = h.marks[0].values_view()[0].clone()
+    for i in 1..marks.len() { assert marks[i - 1].at < marks[i].at }
+    // Con el reloj sin poner en hora no se apunta nada ni se pierde nada.
+    let kept = h.size()
+    noted(mut h, mut r, deploys([load_of("pagos", 0, 3)]), 1000)
+    assert h.size() == kept
+}
+
+test "the worst is what had the fewest ready, whatever was wanted" {
+    let none = Seen.Replicas { ready: 0, desired: 1, health: .Broken }
+    let two = Seen.Replicas { ready: 2, desired: 10, health: .Broken }
+    assert worse(.Some(two), none) == .Some(none) && worse(.Some(none), two) == .Some(none)
+    // Con las mismas listas, lo que más pedía.
+    let three = Seen.Replicas { ready: 3, desired: 3, health: .Healthy }
+    let growing = Seen.Replicas { ready: 3, desired: 6, health: .Rolling }
+    assert worse(.Some(three), growing) == .Some(growing) && worse(.Some(growing), three) == .Some(growing)
+    assert worse(.Some(two), .Gone) == .Some(two)
+    assert worse(.None, .Gone) is .None
+}
+
+test "a gap as wide as a column is seen, also between two columns" {
+    // Se deja de leer de los 1090 a los 1200 s; las columnas, de 100 s, cambian a los 1100.
+    for (lost, back) in [(1090i64, 1200i64), (1060, 1180), (1100, 1200), (1040, 1140)] {
+        let h = History {}
+        h.apply(Entry.Read { track: 0, since: T0, at: T0 + lost })
+        h.apply(Entry.Read { track: 0, since: T0 + back, at: T0 + 2000 })
+        h.apply(Entry.Marked { key: PAGOS, mark: Mark { at: T0, seen: Seen.Replicas { ready: 3, desired: 3, health: .Healthy } } })
+        let cols = h.ready_between(PAGOS, T0.to_f64(), 100.0, 20, T0 + 2000)
+        assert cols.count { c => c is .None } == 1
+        assert h.read_between(0, T0.to_f64(), 100.0, 20, T0 + 2000).count { r => !r } == 1
+        // De una en una, como las pide el instante señalado, dicen lo mismo.
+        for i in 0..20u64 { assert h.ready_between(PAGOS, T0.to_f64() + i.to_f64() * 100.0, 100.0, 1, T0 + 2000)[0] == cols[i] }
+    }
+}
+
+test "who starts writing late does not say that it was all written" {
+    let file = History {}
+    let r = Recorder {}
+    watch(mut file, mut r, T0, T0 + 600) { _at => 3 }
+    // Durante una hora no se escribe nada, y nadie guarda lo que se apunta.
+    let lost = History {}
+    watch(mut lost, mut r, T0 + 605, T0 + 4200) { at => if at > T0 + 1200 && at < T0 + 2700 { 0 } else { 3 } }
+    for e in r.snapshot() { file.apply(e.clone()) }
+    watch(mut file, mut r, T0 + 4205, T0 + 4800) { _at => 3 }
+    assert seen_between(file, T0, T0 + 4800, 48) == "3/3x7 -x35 3/3x6"
+}
+
+test "what was deleted is not drawn, and neither is what did not exist yet" {
+    let h = History {}
+    let r = Recorder {}
+    noted(mut h, mut r, deploys(Vec.new()), T0)
+    watch(mut h, mut r, T0 + 5, T0 + 10) { _at => 3 }
+    noted(mut h, mut r, deploys(Vec.new()), T0 + 15)
+    noted(mut h, mut r, deploys(Vec.new()), T0 + 20)
+    assert seen_between(h, T0, T0 + 20, 4) == "- 3/3x2 -"
+}
+
+fn node_row(name: str, percent: u64) -> NodeRow {
+    let memory: Option<Usage> = if percent == 0 { .None } else { .Some(Usage { used: percent, total: 100 }) }
+    NodeRow { name: name.clone(), roles: Vec.new(), cordoned: false, problem: "", health: .Healthy, cpu_total: 1000, memory_total: 100, memory, cpu: .None }
+}
+
+fn usage_rows(memory: u64, cpu: u64) -> Rows {
+    Rows.NodeUsage { items: [NodeUsage { name: "nodo-1", cpu: .Some(cpu * 10), memory: .Some(memory) }] }
+}
+
+test "nodes note their usage when there is one, and only when it moves" {
+    let r = Recorder {}
+    let nodes = Rows.Nodes { items: [node_row("nodo-1", 0)] }
+    let first = r.note(nodes, T0)
+    assert first[2] == Entry.Marked { key: "N - nodo-1", mark: Mark { at: T0, seen: Seen.Node { memory: .None, cpu: .None, health: .Healthy } } }
+    // Llega el uso, y con él el primer porcentaje.
+    let known = r.note(usage_rows(48, 31), T0 + 1)
+    assert known.len() == 3 && known[1] == Entry.Read { track: 5, since: T0 + 1, at: T0 + 1 }
+    assert known[2] == Entry.Marked { key: "N - nodo-1", mark: Mark { at: T0 + 1, seen: Seen.Node { memory: .Some(48), cpu: .Some(31), health: .Healthy } } }
+    assert r.note(usage_rows(49, 34), T0 + 31).len() == 1
+    assert r.note(usage_rows(50, 34), T0 + 61).len() == 2
+    // Si deja de llegar, vuelve a no saberse.
+    assert r.note(nodes, T0 + 90).len() == 1
+    assert r.note(nodes, T0 + 120).len() == 1
+    let lost = r.note(nodes, T0 + 180)
+    assert lost.len() == 2 && lost[1] is .Marked { mark: Mark { seen: .Node { memory: .None, .. }, .. }, .. }
+}
+
+fn cron_job(name: str, cron: str, start: i64, end: i64, state: JobState) -> JobRow {
+    JobRow {
+        r#namespace: "tienda", name: name.clone(), cron: cron.clone(), state, health: job_health(state), succeeded: 0, completions: 1,
+        failed: 0, reason: "", started_at: .Some(start), ended_at: if state == .Running { .None } else { .Some(end) },
+    }
+}
+
+test "the runs of a cronjob are remembered after its jobs are deleted" {
+    let h = History {}
+    let r = Recorder {}
+    let one = cron_job("a-1", "a", T0 - 100, T0 - 60, .Complete)
+    let two = cron_job("a-2", "a", T0 + 10, T0 + 30, .Failed)
+    noted(mut h, mut r, Rows.Jobs { items: [one.clone(), cron_job("a-2", "a", T0 + 10, 0, .Running), cron_job("suelto", "", T0, T0, .Complete)] }, T0 + 15)
+    noted(mut h, mut r, Rows.Jobs { items: [one.clone(), two.clone()] }, T0 + 30)
+    noted(mut h, mut r, Rows.Jobs { items: [two] }, T0 + 45)
+    noted(mut h, mut r, Rows.Jobs { items: Vec.new() }, T0 + 60)
+    assert h.runs.len() == 1
+    let runs = h.runs.values_view()[0].clone()
+    assert runs.len() == 2
+    assert runs[0] == Run { start: T0 - 100, end: T0 - 60, ok: true }
+    assert runs[1] == Run { start: T0 + 10, end: T0 + 30, ok: false }
+}
+
+/// Un historial con un poco de todo: dos sesiones, huecos, algo borrado, nodos y ejecuciones.
+fn busy_history() -> (History, Vec<Entry>) {
+    let h = History {}
+    let all: Vec<Entry> = Vec.new()
+    for session in 0..2i64 {
+        let r = Recorder {}
+        let from = T0 + session * 7200
+        for i in 0..400i64 {
+            let at = from + i * 5 + if i > 200 { 300 } else { 0 }
+            let items: Vec<Workload> = [load_of("pagos", if i % 50 == 7 { 1 } else { 3 }, 3)]
+            if i < 300 { items.push(load_of("web", 2, 2)) }
+            for e in r.note(deploys(items), at) { all.push(e.clone()) }
+            if i % 6 == 0 {
+                for e in r.note(Rows.Nodes { items: [node_row("nodo-1", 0)] }, at) { all.push(e.clone()) }
+                for e in r.note(usage_rows((40 + i / 20).to_u64(), 30), at) { all.push(e.clone()) }
+            }
+        }
+        for e in r.note(Rows.Jobs { items: [cron_job("a-$session", "a", from, from + 20, .Failed)] }, from + 30) { all.push(e.clone()) }
+    }
+    for e in all { h.apply(e.clone()) }
+    (h, all)
+}
+
+fn as_text(entries: [Entry]) -> str {
+    let out = std.bytes.Bytes.new()
+    for e in entries { e.write(mut out) }
+    out.into_str_lossy()
+}
+
+fn file_text(h: History) -> str {
+    let text = h.write().into_str_lossy()
+    let lines = std.text.lines(text)
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+test "what is written is read back the same, line by line or compacted" {
+    let (h, all) = busy_history()
+    let long = as_text(all.view_of())
+    let read = read_history("$HISTORY_HEAD\n$long")
+    assert read.known && read.lines == all.len()
+    assert file_text(read.history) == file_text(h)
+    let short = h.write()
+    assert short.len() * 4 < long.len
+    let again = read_history(short.view_of())
+    assert again.known && again.lines == h.size()
+    assert file_text(again.history) == file_text(h)
+}
+
+test "a line cut anywhere loses only itself" {
+    let (h, _) = busy_history()
+    let text = h.write().into_str_lossy()
+    let lines = std.text.lines(text)
+    // Una de cada clase.
+    let run = "$T0 J tienda a ${T0 - 40} x"
+    for line in [lines[1].clone(), "$T0 * D", "$T0 D tienda pagos 10 12 x", "$T0 N - nodo-1 48 31 v", "$T0 N - nodo-1 - - v", "$T0 D tienda pagos !", run] {
+        assert read_entry(line) is .Some(_)
+        for n in 0..line.len {
+            assert read_entry(line[0..n]) is .None
+        }
+    }
+    let broken = "$HISTORY_HEAD\n$T0 + $T0 D\n$T0 D tienda pagos 3 3 v\n${T0 + 5} D tienda web 1\n${T0 + 5} D tienda otra 1 1 v\n${T0 + 9} + $T0"
+    let read = read_history(broken)
+    assert read.lines == 3
+    assert read.history.marks[0].len() == 2
+}
+
+test "a file that is empty, of another version or garbage keeps what can be read" {
+    let empty = read_history("")
+    assert !empty.known && empty.lines == 0
+    let newer = read_history("venule-latido 9\n$T0 + $T0 D\n$T0 D tienda pagos 3 3 v\n$T0 Z nuevo 1 2 3\n$T0 D tienda pagos 3 3 v extra\n")
+    assert !newer.known && newer.lines == 2
+    assert seen_between(newer.history, T0, T0 + 1, 1) == "3/3"
+    let junk: Vec<u8> = [0, 0, 255, 10, 32, 32, 32, 10, 10, 200, 32, 43, 32, 49]
+    assert read_history(junk.view_of()).lines == 0
+}
+
+test "after seven days only what was before is forgotten" {
+    let h = History {}
+    let r = Recorder {}
+    watch(mut h, mut r, T0, T0 + 3600) { at => if at < T0 + 1800 { 1 } else { 3 } }
+    noted(mut h, mut r, Rows.Jobs { items: [cron_job("a-1", "a", T0, T0 + 10, .Complete)] }, T0 + 20)
+    h.forget(T0 + 3000)
+    // De antes queda cómo estaba.
+    assert seen_between(h, T0, T0 + 3600, 60) == "-x50 3/3x10"
+    assert h.marks[0].values_view()[0].len() == 1
+    assert h.runs.len() == 0
+    assert h.started_at() == .Some(T0 + 3000)
+    noted(mut h, mut r, deploys(Vec.new()), T0 + 3605)
+    h.forget(T0 + 3700)
+    assert h.size() == 0
+}
+
+test "who starts writing late has everything that is known" {
+    let h = History {}
+    let r = Recorder {}
+    watch(mut h, mut r, T0, T0 + 600) { _at => 3 }
+    noted(mut h, mut r, Rows.Jobs { items: [cron_job("a-1", "a", T0, T0 + 10, .Complete)] }, T0 + 20)
+    // El archivo lo escribía otra Venule, que se cerró hace poco.
+    let late = History {}
+    let other = Recorder {}
+    watch(mut late, mut other, T0, T0 + 590) { _at => 3 }
+    for e in r.snapshot() { late.apply(e.clone()) }
+    assert seen_between(late, T0, T0 + 600, 60) == "3/3x60"
+    assert late.runs.len() == 1
+    assert late.covers[0].len() == 1
+}
+
+test "names that would break a line are not noted" {
+    let r = Recorder {}
+    assert r.note(deploys([load_of("dos palabras", 1, 1), load_of("salto\n1", 1, 1), load_of("", 1, 1)]), T0).len() == 2
+    assert track_key(4, "", "nodo-1") == "N - nodo-1"
+}
+
+/// Una Venule que lee una lista cada tanto, y todo lo que apunta.
+struct Watcher {
+    recorder: Recorder = Recorder {},
+    text: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Lee la lista `track` cada `pace` segundos de `from` a `to`. `ready` son las réplicas o, en los nodos, el número de su
+/// estado: 0 es que va mal.
+fn Watcher.reads(mut w: Watcher, track: u64, from: i64, to: i64, pace: i64, ready: |i64| -> u32) {
+    let at = from
+    while at <= to {
+        let rows = match TRACKED[track] {
+            .Nodes => Rows.Nodes { items: [NodeRow { health: if ready(at) == 0 { .Broken } else { .Healthy }, ..node_row("nodo-1", 0) }] },
+            .StatefulSets => Rows.Workloads { kind: .StatefulSet, items: [load_of("pagos", ready(at), 3)] },
+            _ => deploys([load_of("pagos", ready(at), 3)]),
+        }
+        for e in w.recorder.note(rows, at) { e.write(mut w.text) }
+        at += pace
+    }
+}
+
+/// Lo que queda en el archivo de `theirs` cuando `mine` toma el relevo.
+fn relayed(theirs: Watcher, mut mine: Watcher) -> History {
+    let file = read_history(theirs.text.view_of()).history
+    let added = take_over(mine.text.view_of(), file)
+    mine.recorder.restate()
+    mine.text = std.bytes.Bytes.new()
+    mine.text.push_bytes(theirs.text.view_of())
+    mine.text.push_bytes(added.view_of())
+    read_history(mine.text.view_of()).history
+}
+
+/// Si algo iba bien (3), mal (0) o no se sabe (-), en columnas de `step` segundos.
+fn state_text(h: History, key: str, from: i64, step: i64, count: u64) -> str {
+    let out: Vec<str> = Vec.new()
+    for c in h.ready_between(key, from.to_f64(), step.to_f64(), count, 0) {
+        out.push(match c {
+            .Some(.Replicas { ready, .. }) => "$ready",
+            .Some(.Node { health, .. }) => if health == .Broken { "0" } else { "3" },
+            _ => "-",
+        })
+    }
+    std.text.join(out, "")
+}
+
+/// Las listas que tienen algo que enseñar por sí solas, con lo que tarda cada una y el nombre de lo que se mira.
+fn paced() -> Vec<(u64, i64, str)> { [(0, 5, PAGOS), (1, 5, "S tienda pagos"), (4, 30, "N - nodo-1")] }
+
+test "a takeover keeps a fall that the other one read last" {
+    for (track, pace, key) in paced() {
+        let theirs = Watcher {}
+        let mine = Watcher {}
+        // La otra ve la caída en su última lectura; la de esta es de un poco antes.
+        theirs.reads(track, T0, T0 + 60 * pace, pace) { at => if at == T0 + 60 * pace { 0 } else { 3 } }
+        mine.reads(track, T0 + 2, T0 + 59 * pace + 2, pace) { _at => 3 }
+        let file = relayed(theirs, mut mine)
+        assert file.last_seen(track, key) != Seen.Gone
+        assert state_text(file, key, T0, pace, 61) == "${"3".repeat(60)}0"
+        // La siguiente lectura de esta dice que ya va bien, y no se queda la caída de la otra.
+        mine.reads(track, T0 + 60 * pace + 2, T0 + 80 * pace + 2, pace) { _at => 3 }
+        let after = read_history(mine.text.view_of()).history
+        assert state_text(after, key, T0, pace, 80) == "${"3".repeat(60)}0${"3".repeat(19)}"
+        assert after.covers[track].len() == 1
+    }
+}
+
+test "a takeover by one that had lost the cluster keeps the hour that the other one read" {
+    for (track, pace, key) in paced() {
+        let theirs = Watcher {}
+        let mine = Watcher {}
+        theirs.reads(track, T0, T0 + 3600, pace) { at => if at >= T0 + 1200 && at < T0 + 2160 { 0 } else { 3 } }
+        mine.reads(track, T0 + 2, T0 + 102, pace) { _at => 3 }
+        let file = relayed(theirs, mut mine)
+        assert state_text(file, key, T0, 120, 30) == "${"3".repeat(10)}${"0".repeat(8)}${"3".repeat(12)}"
+        // Vuelve a leer diez minutos después del relevo: en medio no se sabe.
+        mine.reads(track, T0 + 4200, T0 + 4800, pace) { _at => 0 }
+        let after = read_history(mine.text.view_of()).history
+        assert state_text(after, key, T0, 120, 40) == "${"3".repeat(10)}${"0".repeat(8)}${"3".repeat(13)}${"-".repeat(4)}${"0".repeat(5)}"
+    }
+}
+
+test "a takeover adds what this one read after the other one, and nothing it did not read" {
+    for (track, pace, key) in paced() {
+        let theirs = Watcher {}
+        let mine = Watcher {}
+        // La última de la otra es una caída. Esta siguió leyendo: bien, y luego mal otra vez.
+        theirs.reads(track, T0, T0 + 20 * pace, pace) { at => if at == T0 + 10 * pace || at == T0 + 20 * pace { 0 } else { 3 } }
+        mine.reads(track, T0 + 2, T0 + 40 * pace + 2, pace) { at => if at > T0 + 30 * pace { 0 } else { 3 } }
+        let file = relayed(theirs, mut mine)
+        assert state_text(file, key, T0, pace, 40) == "${"3".repeat(10)}0${"3".repeat(9)}0${"3".repeat(9)}${"0".repeat(10)}"
+        // Antes de la primera lectura de esta, lo último de la otra; ni un segundo menos.
+        assert state_text(file, key, T0 + 20 * pace, 1, 4) == "0033"
+        assert file.covers[track].len() == 1
+    }
+}
+
+test "a takeover from one that closed long before leaves a gap in between" {
+    for (track, pace, key) in paced() {
+        let theirs = Watcher {}
+        let mine = Watcher {}
+        theirs.reads(track, T0 - 2400, T0 - 1200, pace) { _at => 0 }
+        mine.reads(track, T0, T0 + 1200, pace) { _at => 3 }
+        let file = relayed(theirs, mut mine)
+        assert state_text(file, key, T0 - 2400, 240, 15) == "${"0".repeat(6)}${"-".repeat(4)}${"3".repeat(5)}"
+    }
+}
+
+test "in a takeover each list goes by its own readings" {
+    // La otra se cerró entre lecturas: de los Deployments, esta tiene una posterior; de los nodos, no.
+    let theirs = Watcher {}
+    let mine = Watcher {}
+    theirs.reads(0, T0, T0 + 300, 5) { _at => 3 }
+    theirs.reads(4, T0 + 20, T0 + 290, 30) { at => if at == T0 + 290 { 0 } else { 3 } }
+    mine.reads(0, T0 + 2, T0 + 312, 5) { at => if at > T0 + 305 { 0 } else { 3 } }
+    mine.reads(4, T0 + 1, T0 + 271, 30) { _at => 3 }
+    let file = relayed(theirs, mut mine)
+    assert state_text(file, PAGOS, T0 + 290, 5, 4) == "3330"
+    assert state_text(file, "N - nodo-1", T0 + 230, 30, 3) == "330"
+}
+
+test "what was deleted is gone after a takeover, and the runs of both stay" {
+    let theirs = Watcher {}
+    let mine = Watcher {}
+    for e in theirs.recorder.note(deploys([load_of("pagos", 3, 3), load_of("vieja", 1, 1)]), T0) { e.write(mut theirs.text) }
+    for e in theirs.recorder.note(Rows.Jobs { items: [cron_job("a-1", "a", T0 - 100, T0 - 60, .Complete)] }, T0) { e.write(mut theirs.text) }
+    mine.reads(0, T0 + 2, T0 + 12, 5) { _at => 3 }
+    for e in mine.recorder.note(Rows.Jobs { items: [cron_job("a-2", "a", T0 - 50, T0 - 10, .Failed)] }, T0 + 3) { e.write(mut mine.text) }
+    let file = relayed(theirs, mut mine)
+    assert file.last_seen(0, "D tienda vieja") is .Gone && !(file.last_seen(0, PAGOS) is .Gone)
+    assert file.runs.values_view()[0].len() == 2
+}
+
+test "readings already joined in one line leave a gap and claim nothing" {
+    // Antes de que otra escribiera, los apuntes se juntaban: no se sabe cuándo fue la primera lectura después de la suya.
+    let theirs = Watcher {}
+    theirs.reads(0, T0, T0 + 300, 5) { at => if at == T0 + 300 { 0 } else { 3 } }
+    let mine = Watcher {}
+    mine.text.push_str("${T0 + 2} * D\n${T0 + 2} $PAGOS 3 3 v\n${T0 + 602} + ${T0 + 2} D\n")
+    let file = relayed(theirs, mut mine)
+    assert state_text(file, PAGOS, T0, 60, 11) == "333330----3"
+}

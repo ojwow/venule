@@ -1,0 +1,47 @@
+/// Tests de las pantallas y del menú.
+namespace venule
+
+/// Todas las pantallas: las del menú y el detalle de cada tipo de carga.
+fn every_route() -> Vec<Route> {
+    let out: Vec<Route> = Vec.new()
+    for group in menu() {
+        for section in group.sections { out.push(section.route.clone()) }
+    }
+    out.push(.Objects)
+    out.push(Route.Detail { kind: .Deployment, r#namespace: "tienda", name: "pagos-api", tab: .Map })
+    out.push(Route.Detail { kind: .Deployment, r#namespace: "tienda", name: "pagos-api", tab: .Latido })
+    out.push(Route.Detail { kind: .Deployment, r#namespace: "tienda", name: "pagos-api", tab: .Versions })
+    out.push(Route.Detail { kind: .StatefulSet, r#namespace: "datos", name: "redis", tab: .Map })
+    out.push(Route.Detail { kind: .DaemonSet, r#namespace: "interno", name: "registro", tab: .Map })
+    out
+}
+
+test "the menu shows only the sections of this delivery" {
+    let out: Vec<str> = Vec.new()
+    for group in menu() {
+        if group.title is .Some(title) { out.push("[${tr(.Es, title)}]") }
+        for section in group.sections { out.push(tr(.Es, section.title)) }
+    }
+    assert std.text.join(out, " ") == "Latido [Cargas de trabajo] Deployments StatefulSets DaemonSets Pods Jobs CronJobs Autoescalado [Operadores] Instalados Helm Recursos propios [Observar] Logs Eventos Historial de versiones"
+}
+
+test "every screen marks its section" {
+    for group in menu() {
+        for section in group.sections { assert section.route.section().title == section.title }
+    }
+    let redis = Route.Detail { kind: .StatefulSet, r#namespace: "datos", name: "redis", tab: .Map }
+    assert redis.section().title == .StatefulSets
+    assert Route.Objects.section().title == .OwnResources
+}
+
+test "a screen asks only for the lists that are not always asked" {
+    for route in every_route() {
+        assert route.lists().len() > 0
+        for list in route.wanted() {
+            for always in LATIDO_LISTS { assert list != always }
+        }
+    }
+    assert Route.Hpas.wanted().len() == 1 && Route.Hpas.wanted()[0] == .Hpas
+    assert Route.Latido.wanted().len() == 0
+    assert (Route.Workloads { kind: .Deployment }).wanted().len() == 0
+}

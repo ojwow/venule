@@ -1,0 +1,194 @@
+/// La aplicación: une el proxy, las tareas que hablan con el clúster y la ventana.
+namespace venule
+
+const OPEN_W: f32 = 1280.0
+const OPEN_H: f32 = 800.0
+const MIN_H: f32 = 360.0
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    draw_shell(s, mut v) { mut v, area =>
+        match s.route {
+            .Workloads { kind } => draw_table(s, mut v, area, s.workloads(kind), workload_columns(), false),
+            .Pods => draw_table(s, mut v, area, s.pods.items.view_of(), pod_columns(), s.more_pods),
+            .Jobs => draw_table(s, mut v, area, s.jobs.items.view_of(), job_columns(), false),
+            .CronJobs => draw_table(s, mut v, area, s.cronjobs.items.view_of(), cron_columns(), false),
+            .Hpas => draw_table(s, mut v, area, s.hpas.items.view_of(), hpa_columns(), false),
+            .Events => draw_table(s, mut v, area, s.events.shown.view_of(), event_columns(area), s.events.more),
+            .Versions => draw_latest(s, mut v, area),
+            .Detail { .. } => draw_detail(s, mut v, area),
+            .Latido => draw_latido(s, mut v, area),
+            .Operators | .Helm | .OwnResources | .Objects => draw_operators(s, mut v, area),
+            .Logs => draw_logs_page(s, mut v, area),
+        }
+    }
+}
+
+/// Abre la ventana y la mantiene hasta que se cierra. `false` si no se pudo abrir.
+fn run_window(
+    mut s: State,
+    replies: std.sync.Channel<Reply>,
+    jobs: std.sync.Channel<Job>,
+    wanted: std.sync.Mutex<Vec<ListKind>>,
+    scribe: std.sync.Mutex<Scribe>,
+) -> bool
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Process }
+{
+    let look = if s.want_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(OPEN_W, OPEN_H, APP_NAME, look, .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    if !sh.is_open() { return false }
+    defer sh.close()
+    s.theme.faces = load_faces(mut sh)
+    let scene = ui.Scene.new<Msg>(OPEN_W, OPEN_H)
+    // `on` solo corre cuando llega un mensaje: el primer Tick hay que ponerlo a mano.
+    let first = Msg.Tick(0)
+    loop {
+        // Solo se puede copiar con la ventana parada.
+        if std.mem.take(mut s.logs.clip) is .Some(text) { let _ = sh.clipboard_write(text) }
+        if s.theme.icons.len() == 0 || s.want_dark != s.theme.dark { wear_theme(mut s, mut sh) }
+        ui.dispatch_with(mut scene, mut s, move first, draw) { mut s, move msg, move cmds =>
+            on(mut s, move msg, replies, jobs, wanted, scribe, move cmds)
+        }
+        // Si el tema ha llegado antes que el primer fotograma, se cambia sin que llegue a verse el otro.
+        if s.want_dark != s.theme.dark {
+            scene.quit = false
+            first = Msg.Tick(s.tick)
+            continue
+        }
+        sh.run_with(mut scene, mut s, 16, draw) { mut s, move msg, move cmds =>
+            on(mut s, move msg, replies, jobs, wanted, scribe, move cmds)
+        }
+        // `on` también para la ventana cuando cambia el tema: se pinta de nuevo y se sigue.
+        if (s.want_dark == s.theme.dark && s.logs.clip is .None) || !scene.quit { return true }
+        scene.quit = false
+        first = Msg.Tick(s.tick)
+    }
+    true
+}
+
+/// Pone el tema que toca, con sus iconos.
+fn wear_theme(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    let faces = s.theme.faces
+    let icons = std.mem.take(mut s.theme.icons)
+    s.theme = Theme { faces, icons, ..Theme.of(s.want_dark) }
+    load_icons(mut sh, mut s.theme)
+    let _ = sh.set_theme(if s.want_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
+}
+
+/// La ventana con sus tareas detrás. Al cerrarla corta lo que estén pidiendo; si no,
+/// habría que esperar a la red.
+fn run_connected(
+    proxy: std.sync.Mutex<Proxy>,
+    home: str,
+    dir: str,
+    path: str,
+    kubectl: Kubectl,
+    mut s: State,
+    replies: std.sync.Channel<Reply>,
+    jobs: std.sync.Channel<Job>,
+    wanted: std.sync.Mutex<Vec<ListKind>>,
+    scribe: std.sync.Mutex<Scribe>,
+) -> bool
+    needs { ui.WindowHost, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let socket = proxy.with { mut p => p.base() }
+    scope {
+        let operators = fork { run_operators(scribe, wanted, kubectl, home, replies) }
+        let visits = fork { run_visits(scribe, replies) }
+        let lists = fork { run_lists(wanted, home, scribe, replies) }
+        let work = fork { run_jobs(jobs, replies) }
+        let drain = fork { keep_drained(proxy, replies) }
+        let history = fork { run_history(dir, path, scribe, replies) }
+        let logs = fork { run_logs(socket, scribe) }
+        let opened = run_window(mut s, replies, jobs, wanted, scribe)
+        logs.cancel()
+        lists.cancel()
+        operators.cancel()
+        visits.cancel()
+        work.cancel()
+        drain.cancel()
+        history.cancel()
+        opened
+    }
+}
+
+fn run() -> bool
+    needs {
+        ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs,
+        std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll,
+    }
+{
+    let replies = std.sync.Channel.new<Reply>(8)
+    defer std.sync.Channel.release(move replies)
+    let jobs = std.sync.Channel.new<Job>(4)
+    defer std.sync.Channel.release(move jobs)
+    let wanted = std.sync.Mutex.new<Vec<ListKind>>(Vec.new())
+    defer { let _ = std.sync.Mutex.into_inner(move wanted) }
+    let scribe = new_scribe()
+    defer { let _ = std.sync.Mutex.into_inner(move scribe) }
+    let bus = has_session_bus()
+    let dir = state_dir()
+    let known = last_scheme(dir)
+    let dark = known ?? true
+    // El portal del escritorio puede tardar: se le pregunta mientras se abre lo demás.
+    scope {
+        let scheme = fork { if bus { follow_scheme(dir, known, replies) } }
+        let opened = open_and_run(dark, dir, replies, jobs, wanted, scribe)
+        scheme.cancel()
+        opened
+    }
+}
+
+/// El proxy se abre aquí, en el hilo principal (ver `open_proxy`), y antes que la ventana.
+/// Si no se puede, la ventana sale igual y dice por qué. Vuelve al cerrarla.
+fn open_and_run(
+    dark: bool,
+    dir: str,
+    replies: std.sync.Channel<Reply>,
+    jobs: std.sync.Channel<Job>,
+    wanted: std.sync.Mutex<Vec<ListKind>>,
+    scribe: std.sync.Mutex<Scribe>,
+) -> bool
+    needs {
+        ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs,
+        std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll,
+    }
+{
+    let lang = system_lang()
+    let proxy = try { open_proxy()? } catch {
+        error => {
+            let s = State.failed(error)
+            s.lang = lang
+            s.want_dark = dark
+            return run_window(mut s, replies, jobs, wanted, scribe)
+        },
+    }
+    let s = State.new()
+    s.lang = lang
+    s.want_dark = dark
+    s.latido = last_look(dir)
+    s.logs.dir = downloads_dir()
+    s.cluster = proxy.context.clone()
+    s.utc_offset = local_offset()
+    let kubectl = kubectl_for(proxy.context)
+    let path = history_path(dir, proxy.server, proxy.context)
+    let socket = proxy.base()
+    let home = proxy.r#namespace.clone()
+    // El candado es lo que deja usar el proxy desde otra tarea.
+    let shared = std.sync.Mutex.new(move proxy)
+    defer Proxy.close(std.sync.Mutex.into_inner(move shared))
+    provide { UnixClient(socket) } { run_connected(shared, home, dir, path, kubectl, mut s, replies, jobs, wanted, scribe) }
+}
+
+/// Segundos que la hora local va por delante de UTC, según `TZ` o `/etc/localtime`.
+/// Se lee al abrir: la ventana no puede usar el reloj.
+fn local_offset() -> i64 needs { std.sys.Clock } {
+    try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        if run() { return 0 }
+        std.sys.Stdio.eprintln(fill(tr(system_lang(), .NoWindow), [APP_NAME]))
+        2
+    }
+}

@@ -1,0 +1,606 @@
+/// Los logs en pantalla: los avisos, el recuadro con las líneas y el pie. El recuadro es un solo control que pinta
+/// los renglones que caben, así que da igual cuántas líneas haya. La barra está en `view_logs_bar.blood`.
+namespace venule
+
+const LOG_PT: f32 = 14.0
+/// El margen del recuadro, con su raya. En el de la izquierda va la señal de desplegar.
+const LOG_PAD_X: f32 = 18.0
+const LOG_PAD_Y: f32 = 9.0
+/// Entre la hora, el pod y el texto.
+const LOG_GAP: f32 = 10.0
+/// La barra de desplazamiento y lo que mide como poco lo que se arrastra.
+const LOG_BAR_W: f32 = 10.0
+const LOG_THUMB_MIN: f32 = 28.0
+const FOOT_LINE: f32 = 21.0
+/// Entre los avisos y el recuadro.
+const NOTES_GAP: f32 = 8.0
+/// El log no se queda con menos que esto por muchos avisos que haya.
+const LOG_MIN_H: f32 = 80.0
+/// Las coincidencias que se marcan en una línea como mucho.
+const MARKS_MAX: u64 = 500
+/// Los nombres de pods que se dicen en un aviso antes de contar los demás.
+const NAMES_SAID: u64 = 3
+
+// Los colores.
+
+/// El papel del recuadro.
+fn log_paper(t: Theme) -> ui.Color { rgb(if t.dark { 0x171618 } else { 0xfaf9fa }) }
+
+/// Para distinguir pods, que además llevan su nombre: en oscuro y en claro. Ninguno es de los de estado.
+const POD_INKS: [(u32, u32); 6] = [
+    (0x83b0dc, 0x2c6496), (0xd59acb, 0x8b3f80), (0x62b8b2, 0x23706d), (0xb3a5ea, 0x5f4fa8), (0xc9b98a, 0x6b5b28), (0xe0a58c, 0x92472b),
+]
+
+fn pod_ink(t: Theme, i: u64) -> ui.Color {
+    let inks = POD_INKS[i % POD_INKS.len]
+    rgb(if t.dark { inks.0 } else { inks.1 })
+}
+
+/// Los 16 de una terminal, con los del tema. El negro y el blanco pasan a ser los que se leen sobre este papel.
+fn terminal_ink(t: Theme, n: u8) -> ui.Color {
+    match n % 8 {
+        0 => t.muted,
+        1 => t.bad,
+        2 => t.ok,
+        3 => t.mid,
+        4 => pod_ink(t, 0),
+        5 => pod_ink(t, 1),
+        6 => pod_ink(t, 2),
+        _ => t.ink,
+    }
+}
+
+// Las dos entradas: la sección del menú y la pestaña del detalle.
+
+/// La sección Logs: su nombre y, debajo, los logs de lo elegido o la lista para elegir.
+fn draw_logs_page(s: State, mut v: ui.View<Msg>, area: Area) {
+    let t = s.theme
+    draw_title(mut v, t, area.pad, .Logs, tr(s.lang, .Logs)) { mut v => v.space() }
+    let below = Area { h: area.h - TITLE_TOP - TITLE_H - TITLE_GAP, ..area }
+    if !s.logs.choosing && s.logs.picked is .Some(subject) {
+        draw_logs(s, mut v, below, subject)
+    } else {
+        draw_log_chooser(s, mut v, t, below)
+    }
+}
+
+/// Dónde queda cada parte de los logs en su sitio de la pantalla.
+struct LogPlan {
+    tools: Vec<Tool>,
+    notes: Vec<Note>,
+    note_texts: Vec<NoteText>,
+    foot: Vec<str>,
+    box_w: f32,
+    box_h: f32,
+    grid: LogGrid,
+    fit: LogFit,
+}
+
+/// Las columnas del recuadro: el ancho de una letra y dónde empieza cada cosa.
+@derive(Copy)
+struct LogGrid {
+    letter: f32,
+    who: f32,
+    text: f32,
+    /// Las horas llevan el día, porque hay líneas que no son de hoy.
+    day: bool,
+}
+
+/// Los logs de `subject` en `area`, con sus controles. Lo que hay que leer lo decide `logs_on_screen`: aquí solo se
+/// dibuja, y va directamente en la caja de la pantalla.
+fn draw_logs(s: State, mut v: ui.View<Msg>, area: Area, subject: LogSubject) {
+    let t = s.theme
+    let plan = log_plan(s, mut v, t, area, subject)
+    if !s.typing {
+        for mods in [ui.Mods {}, ui.Mods { shift: true }] { v.key(.Char { ch: '/' }, mods, Msg.Focus(log_control_id(.Search))) }
+        v.key(.End, ui.Mods {}, Msg.Logs(.Follow(true, plan.fit)))
+        v.key(.Char { ch: 'f' }, ctrl(), Msg.Focus(log_control_id(.Search)))
+    }
+    v.stack("logs", ui.Box { h: .Fixed(area.h) }) { mut v =>
+        v.col("page", ui.Box { h: .Fill, pad: ui.Insets.xy(area.pad, 0.0) }) { mut v =>
+            draw_tools(s, mut v, t, plan.tools, plan.fit, subject)
+            v.spacer("tools-gap", .Fill, .Fixed(TITLE_GAP))
+            for i in 0..plan.notes.len() { draw_note(mut v, t, "note-$i", plan.note_texts[i], plan.notes[i].ink, 12.0) }
+            if plan.notes.len() > 0 { v.spacer("notes-gap", .Fill, .Fixed(NOTES_GAP)) }
+            draw_log_box(s, mut v, t, plan)
+            v.col("foot", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let quiet = v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.muted) })
+                for i in 0..plan.foot.len() { v.text_box("foot-$i", plan.foot[i], .Hug, .Fixed(FOOT_LINE), quiet) }
+            }
+        }
+        if s.logs.menu is .Some(menu) {
+            for tool in plan.tools {
+                if tool.control == menu.control() { draw_log_menu(s, mut v, t, menu, area.pad + tool.x, tool.y, area) }
+            }
+        }
+    }
+}
+
+fn log_plan(s: State, mut v: ui.View<Msg>, t: Theme, area: Area, subject: LogSubject) -> LogPlan {
+    let room = area.w - 2.0 * area.pad
+    let tools = place_tools(tool_widths(mut v, s, subject), room)
+    let notes = log_notes(s, subject)
+    let note_texts = [note_text(mut v, t, n, room, 12.0) for n in notes]
+    let foot = wrap(foot_text(s), room) { x => v.measure_text(x, t.font(TEXT_PT)) }
+    let box_h = area.h - tools_height(tools) - TITLE_GAP - foot.len().to_f32() * FOOT_LINE - 6.0 - 10.0
+    for n in note_texts { box_h -= n.height() }
+    if notes.len() > 0 { box_h -= NOTES_GAP }
+    box_h = std.f32.max(box_h, LOG_MIN_H)
+    let grid = log_grid(s, mut v, t)
+    let cols = std.f32.max((room - grid.text - LOG_BAR_W - 4.0) / grid.letter, 8.0).to_u64()
+    LogPlan { tools, notes, note_texts, foot, box_w: room, box_h, grid, fit: LogFit { cols, height: box_h - 2.0 * LOG_PAD_Y } }
+}
+
+fn log_grid(s: State, mut v: ui.View<Msg>, t: Theme) -> LogGrid {
+    let l = s.logs
+    let letter = v.measure_text(std.text.repeat("0", 50), t.mono(LOG_PT)) / 50.0
+    // Con la primera basta: están en orden.
+    let offset = l.offset(s.utc_offset)
+    let day = l.buffer.lines.len() > 0 && (l.buffer.lines[0].at / 1_000_000_000 + offset) / 86_400 != (s.now() + offset) / 86_400
+    let who = LOG_PAD_X
+    if l.times != .Hidden { who += (if day { 14.0 } else { 8.0 }) * letter + LOG_GAP }
+    let text = who
+    if l.named() {
+        let widest: u32 = 0
+        for x in l.board.sources { widest = std.num.max(widest, text_columns(x.label)) }
+        text += std.num.min(widest, 24).to_f32() * letter + LOG_GAP
+    }
+    LogGrid { letter, who, text, day }
+}
+
+// Lo que hay que saber.
+
+/// Unos cuantos nombres: `a, b, c y 4 más`.
+fn names_text(lang: Lang, names: Vec<str>) -> str {
+    let said = std.text.join([clean(names[i]) for i in 0..std.num.min(names.len(), NAMES_SAID)], ", ")
+    if names.len() <= NAMES_SAID { return said }
+    fill(say(lang, .AndOthers), [said, "${names.len() - NAMES_SAID}"])
+}
+
+/// Los que están así, por su nombre. De un solo pod, el del contenedor.
+fn sources_in(l: Logs, subject: LogSubject, is: |LogSource| -> bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in l.board.sources {
+        if !is(x) { continue }
+        out.push(if x.label == "" { subject.name() } else { x.label.clone() })
+    }
+    out
+}
+
+/// Por qué falta algún log y qué se puede leer mientras. Cada cosa, una vez, con todos los que están igual.
+fn log_notes(s: State, subject: LogSubject) -> Vec<Note> {
+    let t = s.theme
+    let lang = s.lang
+    let l = s.logs
+    let b = l.board
+    let out: Vec<Note> = Vec.new()
+    if subject is .Workload { kind, r#namespace, name } {
+        let list = s.list_info(list_for(kind))
+        match find_workload(s, kind, r#namespace, name) {
+            .Some(w) => if w.selector == "" { out.push(Note { what: tr(lang, .NoSelector), ink: t.mid, age: "" }) },
+            // En el detalle de la carga lo dice él.
+            .None => if list.last_ok != 0 && s.route == .Logs { out.push(Note { what: tr(lang, .Deleted), ink: t.bad, age: "" }) },
+        }
+    }
+    // Que no haya conexión ya lo dice el aviso de toda la ventana.
+    if b.error is .Some(e) && !is_outage(e) { out.push(Note { what: message(lang, e), ink: t.bad, age: "" }) }
+    if b.ready && b.sources.len() == 0 && !l.previous { out.push(Note { what: say(lang, .NoPods), ink: t.ink, age: "" }) }
+
+    let denied = sources_in(l, subject) { x => x.state == .Denied }
+    if denied.len() > 0 {
+        let what = fill(say(lang, .Denied), [names_text(lang, denied)])
+        // Solo si el clúster los ha enseñado.
+        if (b.pods.any { p => p.containers.len() > 0 }) { what = "$what ${say(lang, .DeniedButSeen)}" }
+        out.push(Note { what, ink: t.bad, age: "" })
+    }
+    let wrong = sources_in(l, subject) { x => x.state == .WrongContainer }
+    if wrong.len() > 0 { out.push(Note { what: fill(say(lang, .WrongContainer), [names_text(lang, wrong), container_text(s)]), ink: t.bad, age: "" }) }
+    // Los que tienen intento anterior ya se ven: solo se dice si no lo tiene ninguno.
+    let first = sources_in(l, subject) { x => x.state == .NoPrevious }
+    if l.previous && b.ready && first.len() == b.sources.len() {
+        out.push(Note { what: fill(say(lang, .NoPrevious), [if first.len() == 0 { subject.name() } else { names_text(lang, first) }]), ink: t.ink, age: "" })
+    }
+    for reason in waiting_reasons(b) {
+        let empty = sources_in(l, subject) { x => waits_for(x, reason) && x.last_at == 0 }
+        let read = sources_in(l, subject) { x => waits_for(x, reason) && x.last_at != 0 }
+        // Sin motivo, ni siquiera tiene nodo.
+        let why = pod_reason(lang, if reason == "" { "Pending" } else { reason })
+        if empty.len() > 0 {
+            let who = names_text(lang, empty)
+            let what = if is_generic_wait(reason) { fill(say(lang, .Creating), [who]) } else { fill(say(lang, .WaitingNoLog), [who, why.clone()]) }
+            out.push(Note { what, ink: t.mid, age: "" })
+        }
+        if read.len() > 0 { out.push(Note { what: fill(say(lang, .WaitingAgain), [names_text(lang, read), why]), ink: t.mid, age: "" }) }
+    }
+    let cut = sources_in(l, subject) { x => x.state == .Cut && x.tries > 1 }
+    if cut.len() > 0 { out.push(Note { what: fill(say(lang, .Cut), [names_text(lang, cut)]), ink: t.mid, age: "" }) }
+    let gone = sources_in(l, subject) { x => x.state == .PodGone }
+    if gone.len() > 0 {
+        let read = b.sources.any { x => x.state == .PodGone && x.last_at != 0 }
+        out.push(Note { what: fill(say(lang, if read { .PodGone } else { .PodGoneEmpty }), [names_text(lang, gone)]), ink: t.ink, age: "" })
+    }
+    for x in b.sources {
+        if x.state is .Failed(why) {
+            out.push(Note { what: fill(say(lang, .Refused), [if x.label == "" { subject.name() } else { clean(x.label) }, why.clone()]).trim(), ink: t.bad, age: "" })
+            break
+        }
+    }
+    out
+}
+
+fn waits_for(x: LogSource, reason: str) -> bool { if x.state is .Waiting(why) { why == reason } else { false } }
+
+/// Los motivos por los que espera alguno, sin repetir.
+fn waiting_reasons(b: LogBoard) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in b.sources { if x.state is .Waiting(why) && !out.contains(why) { out.push(why.clone()) } }
+    out
+}
+
+/// El pie: cuántas líneas hay, lo que falta y lo último que ha hecho el usuario.
+fn foot_text(s: State) -> str {
+    let l = s.logs
+    let lang = s.lang
+    let parts: Vec<str> = Vec.new()
+    if l.said is .Some(said) {
+        parts.push(match said {
+            .Copied(n) => if n == 1 { say(lang, .OneCopied) } else { fill(say(lang, .Copied), [thousands(lang, n)]) },
+            .Saving => say(lang, .Saving),
+            .Saved(path) => fill(say(lang, .SavedIn), [clean(path)]),
+            .NotSaved => fill(say(lang, .NotSaved), [clean(l.dir)]),
+        })
+    }
+    let total = l.buffer.lines.len()
+    let lines = if l.sifting() { fill(say(lang, .LinesOf), [thousands(lang, l.count()), thousands(lang, total)]) } else { lines_text(lang, total) }
+    let pods = l.pod_count()
+    if pods > 1 { lines = "${fill(say(lang, .ManyPods), ["$pods"])}, $lines" }
+    parts.push(lines)
+    let dropped = l.buffer.base + l.skipped
+    if dropped > 0 { parts.push(fill(say(lang, .Dropped), [thousands(lang, dropped)])) }
+    let out = l.board.left_out
+    if out > 0 { parts.push(fill(say(lang, if out == 1 { .OneLeftOut } else { .LeftOut }), ["$out", "$LOG_PODS"])) }
+    "${std.text.join(parts, ". ")}."
+}
+
+fn Logs.pod_count(l: Logs) -> u64 {
+    let n: u64 = 0
+    for i in 0..l.board.sources.len() { if i == 0 || l.board.sources[i].pod != l.board.sources[i - 1].pod { n += 1 } }
+    n
+}
+
+// El recuadro.
+
+fn log_box_id() -> ui.Id { logs_id().child("page").child("box") }
+
+/// Donde está el teclado para moverse por las líneas.
+fn log_text_id() -> ui.Id { log_box_id().child("text") }
+
+fn log_resume_id() -> ui.Id { log_box_id().child("resume").child("go").child("button") }
+
+fn log_older_id() -> ui.Id { log_box_id().child("older").child("in").child("button") }
+
+fn draw_log_box(s: State, mut v: ui.View<Msg>, t: Theme, plan: LogPlan) {
+    let l = s.logs
+    let paper = v.style(ui.Style { bg: .Some(log_paper(t)), border_w: 1.0, border: .Some(t.line), clip_children: true, focus_for: log_text_id() })
+    v.stack("box", ui.Box { h: .Fixed(plan.box_h) }) { mut v =>
+        v.col("text", ui.Box { h: .Fill, style: paper }) { mut v =>
+            v.describe(0, foot_text(s))
+            paint_log(s, mut v, t, plan)
+        }
+        v.on_input { move e => log_input(e, s, plan) }
+        if l.count() == 0 { draw_no_lines(s, mut v, t, plan) }
+        if l.count() > 0 && !l.follow { draw_log_resume(s, mut v, t, plan) }
+        let top = l.top(plan.fit)
+        if l.count() > 0 && !l.follow && top.place == 0 && top.off == 0.0 && l.tail < LOG_LINES_MAX && l.buffer.base == 0 && !l.sifting() {
+            let text = say(s.lang, .Older)
+            let w = text_width(mut v, text, t.font(TEXT_PT)) + 24.0
+            let place = ui.Insets { left: plan.box_w - w - LOG_BAR_W - 12.0, top: 8.0, right: 0.0, bottom: 0.0 }
+            v.col("older", ui.Box { w: .Fixed(plan.box_w), h: .Fixed(8.0 + CONTROL_H), pad: place }) { mut v =>
+                plain_button(mut v, t, log_older_id(), text, w, Msg.Logs(.Older))
+            }
+        }
+    }
+}
+
+/// Por qué no hay ninguna línea.
+fn draw_no_lines(s: State, mut v: ui.View<Msg>, t: Theme, plan: LogPlan) {
+    let l = s.logs
+    let hidden = l.buffer.lines.len() > 0
+    let opening = !l.board.ready && l.board.error is .None || (l.board.sources.any { x => x.state == .Opening }) || l.sorter.waiting()
+    let live = l.board.sources.any { x => x.state is .Live | .Read | .Ended(_, _) }
+    let text = if hidden { say(s.lang, .NothingMatches) } else if opening { say(s.lang, .Reading) } else if live { say(s.lang, .Silent) } else { return }
+    v.col("empty", ui.Box { w: .Fixed(plan.box_w - 2.0 * LOG_PAD_X), h: .Fixed(80.0), gap: GAP, pad: ui.Insets.xy(LOG_PAD_X, LOG_PAD_Y + 2.0) }) { mut v =>
+        v.text("text", text, v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.muted) }))
+        if hidden {
+            let label = say(s.lang, .ShowAll)
+            let w = text_width(mut v, label, t.font(TEXT_PT)) + 24.0
+            plain_button(mut v, t, log_box_id().child("empty").child("in").child("button"), label, w, Msg.Logs(.Sift(false, false, plan.fit)))
+        }
+    }
+}
+
+/// El botón para volver al final, que dice cuántas líneas han llegado mientras.
+fn draw_log_resume(s: State, mut v: ui.View<Msg>, t: Theme, plan: LogPlan) {
+    let n = s.logs.fresh
+    let text = if n == 0 { say(s.lang, .GoToEnd) } else if n == 1 { say(s.lang, .OneNew) } else { fill(say(s.lang, .ManyNew), [thousands(s.lang, n)]) }
+    let w = text_width(mut v, text, t.font(TEXT_PT)) + 46.0
+    let top = plan.box_h - CONTROL_H - 12.0
+    let place = ui.Insets { left: plan.box_w - w - LOG_BAR_W - 12.0, top, right: 0.0, bottom: 0.0 }
+    v.col("resume", ui.Box { w: .Fixed(plan.box_w), h: .Fixed(top + CONTROL_H), pad: place }) { mut v =>
+        decorated_button(mut v, t, "go", log_resume_id(), text, t.ink, w, 0, Msg.Logs(.Follow(true, plan.fit))) { mut v =>
+            draw_icon(mut v, t, "arrow", .ArrowDown, 12, .Ink)
+        }
+    }
+}
+
+/// Pinta los renglones que caben, y solo esos.
+fn paint_log(s: State, mut v: ui.View<Msg>, t: Theme, plan: LogPlan) {
+    let l = s.logs
+    let count = l.count()
+    if count == 0 { return }
+    let top = l.top(plan.fit)
+    let y = LOG_PAD_Y - top.off
+    let place = top.place
+    while place < count && y < plan.box_h {
+        paint_line(s, mut v, t, plan, place, y)
+        y += l.height_at(place, plan.fit)
+        place += 1
+    }
+    // Todo cabe: no hay barra.
+    if top.place == 0 && top.off == 0.0 && place == count && y <= plan.box_h { return }
+    let seen = (place - top.place).to_f32()
+    let bar = plan.box_h - 4.0
+    let thumb = std.f32.clamp(bar * seen / count.to_f32(), LOG_THUMB_MIN, bar)
+    let at = if l.follow { 1.0 } else { std.f32.min(top.place.to_f32() / std.f32.max(count.to_f32() - seen, 1.0), 1.0) }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(plan.box_w - LOG_BAR_W, 2.0 + (bar - thumb) * at, LOG_BAR_W - 4.0, thumb), fill: t.muted.with_alpha(0.55), radius: 3.0,
+    })
+}
+
+/// Un texto en su sitio, en la letra de ancho fijo.
+fn paint_mono(mut v: ui.View<Msg>, t: Theme, text: str, x: f32, y: f32, w: f32, ink: ui.Color) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y + 1.0, w + 40.0, LOG_ROW_H - 2.0), color: ink, font: t.mono(LOG_PT), pin_y: .Start })
+}
+
+fn paint_line(s: State, mut v: ui.View<Msg>, t: Theme, plan: LogPlan, place: u64, y: f32) {
+    let l = s.logs
+    let x = l.line(place)
+    let g = plan.grid
+    let key = x.key()
+    if l.is_selected(x) || l.hit == .Some(key) {
+        let h = l.height_at(place, plan.fit)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, y, plan.box_w - 2.0, h), fill: t.sur })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, y, 3.0, h), fill: if l.hit == .Some(key) { t.mid } else { t.ink } })
+    }
+    if l.times != .Hidden { paint_mono(mut v, t, log_clock(x.at, l.offset(s.utc_offset), g.day), LOG_PAD_X, y, g.who - LOG_PAD_X, t.muted) }
+    if x.note is .Some(note) {
+        let who = if l.named() { l.label(x) } else { match l.open { .Some(subject) => subject.name(), .None => "" } }
+        let ink = if note is .Missed(_) || (note is .Ended(_, code) && code != 0) { t.mid } else { t.muted }
+        paint_mono(mut v, t, "— ${note_line(s.lang, note, who)}", g.who, y, plan.box_w, ink)
+        return
+    }
+    if l.named() {
+        let who = l.label(x)
+        let shown = if text_columns(who) > 24 { shorten(who, 24) } else { who }
+        paint_mono(mut v, t, shown, g.who, y, g.text - g.who, pod_ink(t, l.pod_number(x.who.to_u64())))
+    }
+    let row = y
+    if l.unfolded_rows(key) is .Some(i) {
+        paint_mono(mut v, t, "-", 6.0, y, 10.0, t.muted)
+        for r in l.unfolded[i].rows {
+            if row > plan.box_h { return }
+            row = paint_text_rows(l, mut v, t, plan, PaintedText { text: r.text.clone(), width: r.width }, row)
+        }
+    } else {
+        if x.json { paint_mono(mut v, t, "+", 6.0, y, 10.0, t.muted) }
+        let look = PaintedText { text: x.text.clone(), width: x.width, hues: x.hues.clone(), base: .Plain }
+        // Una línea con sus propios colores no se repinta: solo se marca su nivel.
+        if x.level == .Error && x.hues.len() == 0 { look.base = .Error }
+        if x.level != .Plain {
+            look.level = x.level
+            look.word = .Some((x.level_from.to_u64(), x.level_to.to_u64()))
+        }
+        row = paint_text_rows(l, mut v, t, plan, look, row)
+    }
+    if x.lost > 0 { paint_mono(mut v, t, fill(say(s.lang, .LineMissing), [size_text(s.lang, x.lost)]), g.text, row, plan.box_w, t.muted) }
+}
+
+/// Qué pod es, contando desde el primero: los contenedores de uno llevan su mismo color.
+fn Logs.pod_number(l: Logs, who: u64) -> u64 {
+    let n: u64 = 0
+    for i in 1..std.num.min(who + 1, l.board.sources.len()) { if l.board.sources[i].pod != l.board.sources[i - 1].pod { n += 1 } }
+    n
+}
+
+/// Un texto con todo lo que decide sus colores.
+struct PaintedText {
+    text: str,
+    width: u32,
+    hues: Vec<Hue> = Vec.new(),
+    /// El color de todo él.
+    base: Level = .Plain,
+    /// La palabra que dice su nivel.
+    level: Level = .Plain,
+    word: Option<(u64, u64)> = .None,
+}
+
+fn level_ink(t: Theme, level: Level) -> ui.Color {
+    match level {
+        .Plain => t.ink,
+        .Warn => t.mid,
+        .Error => t.bad,
+    }
+}
+
+/// Pinta los renglones de un texto desde `y`. Devuelve dónde empieza lo siguiente.
+fn paint_text_rows(l: Logs, mut v: ui.View<Msg>, t: Theme, plan: LogPlan, look: PaintedText, y: f32) -> f32 {
+    let rows: Vec<(u64, u64)> = if l.wrap { text_rows(look.text, look.width, plan.fit.cols) } else { [columns_between(look.text, look.width, l.pan, plan.fit.cols)] }
+    let marks = marks_in(look.text, l.query)
+    let at = y
+    for r in rows {
+        if at > plan.box_h { break }
+        // Una línea enorme puede empezar muy por encima de lo que se ve.
+        if at + LOG_ROW_H > 0.0 { paint_row(mut v, t, plan, look, marks, r.0, r.1, at) }
+        at += LOG_ROW_H
+    }
+    y + rows.len().to_f32() * LOG_ROW_H
+}
+
+/// Un renglón, a tramos del mismo color.
+fn paint_row(mut v: ui.View<Msg>, t: Theme, plan: LogPlan, look: PaintedText, marks: Vec<(u64, u64)>, from: u64, to: u64, y: f32) {
+    let ascii = look.width.to_u64() == look.text.len
+    let x = plan.grid.text
+    let hue = first_past(look.hues.len(), from) { n => look.hues[n].to.to_u64() }
+    let mark = first_past(marks.len(), from) { n => marks[n].1 }
+    let i = from
+    while i < to {
+        let end = to
+        let ink = level_ink(t, look.base)
+        // Van en orden y sin solaparse: basta con el que toca o el siguiente.
+        while hue < look.hues.len() && look.hues[hue].to.to_u64() <= i { hue += 1 }
+        if hue < look.hues.len() {
+            let h = look.hues[hue]
+            if i >= h.from.to_u64() {
+                ink = terminal_ink(t, h.ink)
+                end = std.num.min(end, h.to.to_u64())
+            } else { end = std.num.min(end, h.from.to_u64()) }
+        }
+        let (a, b) = look.word ?? (0, 0)
+        if i >= a && i < b {
+            ink = level_ink(t, look.level)
+            end = std.num.min(end, b)
+        } else if a > i { end = std.num.min(end, a) }
+        while mark < marks.len() && marks[mark].1 <= i { mark += 1 }
+        let marked = mark < marks.len() && i >= marks[mark].0
+        if mark < marks.len() { end = std.num.min(end, if marked { marks[mark].1 } else { marks[mark].0 }) }
+        let piece = look.text[i..end].clone()
+        let cols = if ascii { end - i } else { text_columns(piece).to_u64() }
+        let w = cols.to_f32() * plan.grid.letter
+        if marked { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + 2.0, w, LOG_ROW_H - 4.0), fill: t.mid }) }
+        paint_mono(mut v, t, piece, x, y, w, if marked { t.bg } else { ink })
+        x += w
+        i = end
+    }
+}
+
+/// El primero de `n` tramos ordenados que acaba después de `at`.
+fn first_past(n: u64, at: u64, end_of: |u64| -> u64) -> u64 {
+    let low: u64 = 0
+    let high = n
+    while low < high {
+        let middle = (low + high) / 2
+        if end_of(middle) <= at { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Dónde está lo que se busca, sin solaparse.
+fn marks_in(text: str, query: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    if query == "" { return out }
+    let from: u64 = 0
+    while out.len() < MARKS_MAX {
+        let at = std.text.find_fold_from(text, query, from) ?? text.len
+        if at >= text.len { break }
+        out.push((at, at + query.len))
+        from = at + query.len
+    }
+    out
+}
+
+/// El trozo de un texto que se ve sin ajustar: `cols` columnas después de las `skip` primeras.
+fn columns_between(text: str, width: u32, skip: u64, cols: u64) -> (u64, u64) {
+    if width.to_u64() == text.len { return (std.num.min(skip, text.len), std.num.min(skip + cols, text.len)) }
+    let from: Option<u64> = .None
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        if used >= skip && from is .None { from = .Some(i) }
+        let size = letter_size(std.text.byte(text, i))
+        used += std.text.char_width(std.text.Char(scalar_at(text, i, size)))
+        if used > skip + cols { return (from ?? i, i) }
+        i += size
+    }
+    (from ?? text.len, text.len)
+}
+
+// El ratón y las teclas.
+
+/// Las columnas que se mueve de lado cada vez.
+const PAN_STEP: u64 = 8
+
+fn log_input(e: ui.InputEvent, s: State, plan: LogPlan) -> ui.Reply<Msg> {
+    let l = s.logs
+    let fit = plan.fit
+    let y = e.y - LOG_PAD_Y
+    let on_bar = e.x > plan.box_w - LOG_BAR_W - 2.0
+    match e.kind {
+        .Wheel { dx, dy, .. } => {
+            let aside = if e.mods.shift { dy } else { dx }
+            if !l.wrap && std.f32.abs(aside) > 0.0 && (e.mods.shift || std.f32.abs(dx) > std.f32.abs(dy)) { return .Send(Msg.Logs(.Pan(l.panned(aside > 0.0, fit)))) }
+            return .Send(Msg.Logs(.Scroll(dy, fit)))
+        },
+        .Down { button: .Left, .. } => {
+            if l.count() == 0 { return .Take }
+            if on_bar { return .Send(Msg.Logs(.Slide(y / fit.height, fit))) }
+            let x = l.line(l.place_at(std.f32.max(y, 0.0), fit))
+            if x.json && e.x < LOG_PAD_X { return .Send(Msg.Logs(.Fold(x.key(), fit))) }
+            return .Send(Msg.Logs(.Press(x.key(), e.mods.shift, fit)))
+        },
+        .Move => return if l.drag == .None { .Pass } else { .Send(Msg.Logs(.Drag(y, fit))) },
+        .Up { .. } | .Cancel => return if l.drag == .None { .Pass } else { .Send(Msg.Logs(.Release)) },
+        _ => (),
+    }
+    let .Key { key, .. } = letter_or_key(e) else { return .Pass }
+    let extend = e.mods.shift
+    let plain = e.mods == (ui.Mods {})
+    let at: Option<LineKey> = match l.selected {
+        .Some(range) => .Some(range.to),
+        .None => .None,
+    }
+    let open = at is .Some(k) && l.unfolded_rows(k).is_some()
+    if e.mods == ctrl() && key is .Char { ch: 'c' } { return .Send(Msg.Logs(.Copy(fit))) }
+    match key {
+        .Up => .Send(Msg.Logs(.Go(.Up, extend, fit))),
+        .Down => .Send(Msg.Logs(.Go(.Down, extend, fit))),
+        .PageUp => .Send(Msg.Logs(.Go(.PageUp, extend, fit))),
+        .PageDown => .Send(Msg.Logs(.Go(.PageDown, extend, fit))),
+        .Home => .Send(Msg.Logs(.Go(.Home, extend, fit))),
+        .End => .Send(Msg.Logs(.Go(.End, extend, fit))),
+        .Enter | .Space => if plain && at is .Some(k) { .Send(Msg.Logs(.Fold(k, fit))) } else { .Pass },
+        .Right | .Left => {
+            let right = key == .Right
+            if at is .Some(k) && right != open && l.folds(k) { return .Send(Msg.Logs(.Fold(k, fit))) }
+            if l.wrap { .Pass } else { .Send(Msg.Logs(.Pan(l.panned(right, fit)))) }
+        },
+        .Char { ch: 'n' } => .Send(Msg.Logs(.Next(extend, fit))),
+        .Escape => if l.selected.is_some() { .Send(Msg.Logs(.Unselect)) } else { .Pass },
+        _ => key_input(e, log_text_id(), .None),
+    }
+}
+
+/// En la ventana las letras sueltas llegan como texto: `j`, `k` y `n` valen como teclas, y `N` va hacia atrás.
+fn letter_or_key(e: ui.InputEvent) -> ui.InputKind {
+    match e.kind {
+        .Text { text } => match text {
+            "n" | "N" => .Key { key: .Char { ch: 'n' }, repeat: false },
+            _ => letter_key(e.kind),
+        },
+        _ => if e.mods == (ui.Mods {}) { letter_key(e.kind) } else { e.kind.clone() },
+    }
+}
+
+fn Logs.folds(l: Logs, key: LineKey) -> bool {
+    let place = l.place_of(key)
+    place < l.count() && l.line(place).key() == key && l.line(place).json
+}
+
+/// Las columnas que quedarían a la izquierda al moverse a un lado, sin pasarse de lo más largo que se ve.
+fn Logs.panned(l: Logs, right: bool, fit: LogFit) -> u64 {
+    if !right { return if l.pan < PAN_STEP { 0 } else { l.pan - PAN_STEP } }
+    let widest: u64 = 0
+    if l.count() > 0 {
+        for i in l.top(fit).place..l.last_seen(fit) + 1 { widest = std.num.max(widest, l.line(i).width.to_u64()) }
+    }
+    if l.pan + fit.cols >= widest { l.pan } else { l.pan + PAN_STEP }
+}

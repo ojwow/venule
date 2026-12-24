@@ -1,0 +1,254 @@
+/// El `kubectl proxy` de Venule: un hijo que escucha en un socket Unix privado y solo deja leer las
+/// listas de Venule. Lo que se pide por él está en `kube.blood`.
+namespace venule
+
+/// Lecturas seguidas de una tubería como mucho.
+const MAX_READS: u64 = 64
+/// Letras que se enseñan de lo último que ha dicho kubectl.
+const MAX_DETAIL: u32 = 200
+
+/// Espera máxima a que kubectl conteste o el proxy diga que ya escucha.
+const START_NS: u64 = 10_000_000_000
+
+/// El proxy en marcha. `context` es el clúster al que está atado aunque luego
+/// se cambie de contexto en otra terminal; `server`, su dirección, y `namespace`, el que tiene puesto.
+linear struct Proxy {
+    child: std.sys.IoChild,
+    /// Carpeta privada con el socket. Se borra con el proxy.
+    dir: str,
+    context: str,
+    server: str,
+    r#namespace: str,
+}
+
+/// El socket Unix en el que escucha, para `UnixClient`.
+fn Proxy.base(p: Proxy) -> str { socket_path(p.dir) }
+
+/// Las rutas que el proxy deja pasar: las listas que pide Venule, los logs y nada más. Así ni otro
+/// programa del mismo usuario puede leer por aquí, por ejemplo, los Secrets. Lo de Helm se pregunta por otro
+/// lado, en `helm.blood`, porque este filtro solo ve la ruta y no puede distinguir una lista sin contenido.
+/// kubectl separa las expresiones por comas, así que ninguna puede llevar una.
+fn accepted_paths() -> str {
+    let paths: Vec<str> = [
+        r#"^/apis/apps/v1/(namespaces/[a-z0-9-]+/)?(deployments|statefulsets|daemonsets|replicasets|controllerrevisions)$"#,
+        r#"^/apis/batch/v1/(namespaces/[a-z0-9-]+/)?(jobs|cronjobs)$"#,
+        r#"^/apis/autoscaling/v2/(namespaces/[a-z0-9-]+/)?horizontalpodautoscalers$"#,
+        r#"^/api/v1/(namespaces/[a-z0-9-]+/)?(pods|events)$"#,
+        // Solo el log: ni el pod ni nada más de lo que cuelga de él. El nombre no puede ser `..`.
+        r#"^/api/v1/namespaces/[a-z0-9-]+/pods/[a-z0-9]([a-z0-9.-]*[a-z0-9])?/log$"#,
+        r#"^/api/v1/namespaces/[a-z0-9-]+/services$"#,
+        r#"^/apis/networking\.k8s\.io/v1/namespaces/[a-z0-9-]+/ingresses$"#,
+        r#"^/api/v1/nodes$"#,
+        r#"^/apis/metrics\.k8s\.io/v1beta1/nodes$"#,
+        // Los recursos propios de cualquier grupo, que siempre lleva un punto: OLM, los CRD, las Routes y los objetos
+        // de cada operador. Los grupos de Kubernetes sin punto y el principal, donde están los Secrets, no entran.
+        r#"^/apis/([a-z0-9-]+\.)+[a-z0-9-]+/v[a-z0-9]+/(namespaces/[a-z0-9-]+/)?[a-z0-9-]+$"#,
+    ]
+    std.text.join(paths, ",")
+}
+
+/// Lo que no pasa aunque esté en `accepted_paths`: de los grupos con punto que no son de un CRD, lo que Venule no
+/// usa, y nada que se llame `secrets`.
+fn rejected_paths() -> str {
+    let paths: Vec<str> = [
+        r#"^/apis/([^/]+/)+secrets$"#,
+        r#"^/apis/(oauth|user)\.openshift\.io/"#,
+        r#"^/apis/(admissionregistration|apiregistration|authentication|authorization|certificates|coordination|discovery|events|flowcontrol\.apiserver|internal\.apiserver|node|rbac\.authorization|resource|scheduling|storage|storagemigration)\.k8s\.io/"#,
+        r#"^/apis/networking\.k8s\.io/v[a-z0-9]+/([a-z]+|namespaces/[^/]+/networkpolicies)$"#,
+        r#"^/apis/metrics\.k8s\.io/v[a-z0-9]+/(namespaces/[^/]+/)?pods$"#,
+    ]
+    std.text.join(paths, ",")
+}
+
+/// Los argumentos de `setpriv`, que mata al proxy si Venule muere de golpe.
+fn proxy_args(context: str, socket: str) -> Vec<str> {
+    [
+        "--pdeathsig",
+        "TERM",
+        "env",
+        "KUBERC=off",
+        "KUBECTL_KUBERC=false",
+        "kubectl",
+        "proxy",
+        // kubectl lo crea con permiso 0700, que en un socket es lo mismo que 0600, y no abre puertos.
+        "--unix-socket=$socket",
+        // Sin esto se pierde la ruta de la dirección del clúster, que la lleva por ejemplo en Rancher.
+        "--append-server-path",
+        "--accept-paths=${accepted_paths()}",
+        "--reject-paths=${rejected_paths()}",
+        "--reject-methods=(?i)^(POST|PUT|PATCH|DELETE)$$",
+        "--context=$context",
+    ]
+}
+
+/// Abre el proxy para el clúster activo de kubectl.
+///
+/// Solo desde el hilo principal: `--pdeathsig` salta cuando acaba el hilo que lanzó
+/// al hijo, no el programa, así que desde otra tarea el proxy moriría antes de tiempo.
+fn open_proxy() -> Proxy
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { KubeError }
+{
+    let context = current_context()?
+    let (ns, server) = context_details(context)?
+    let dir = make_private_dir()?
+    errdefer remove_private_dir(dir)
+    let cmd = std.sys.command("setpriv")
+    cmd.args = proxy_args(context, socket_path(dir))
+    let child = try {
+        std.sys.spawn_io(cmd, proxy_streams())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { fail .NoSetpriv }
+            fail .Unreachable
+        },
+    }
+    if !wait_ready(mut child, socket_path(dir)) {
+        let error = start_failure(mut child)
+        std.sys.IoChild.abort(move child)
+        fail error
+    }
+    Proxy { child, dir: dir.clone(), context, server, r#namespace: ns }
+}
+
+fn proxy_streams() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+}
+
+/// Por qué el proxy no ha dicho que escucha: ha acabado o, si no, tarda demasiado.
+fn start_failure(mut child: std.sys.IoChild) -> KubeError {
+    let ended = try { child.wait_within(1_000_000_000)? } catch { std.sys.IoError { .. } => .None }
+    if ended is .None { return .Unreachable }
+    let said = ""
+    for _ in 0..MAX_READS {
+        let text = read_errors(mut child, 0)
+        if text == "" { break }
+        said.push(text)
+    }
+    .NoProxy { detail: last_line(said) }
+}
+
+/// La última línea con algo escrito, lista para enseñar.
+fn last_line(text: str) -> str {
+    let last = ""
+    for line in std.text.split(text, "\n") {
+        let shown = clean(line)
+        if shown != "" { last = shown }
+    }
+    shorten(last, MAX_DETAIL)
+}
+
+/// Tira lo que el proxy haya escrito desde que escucha, sin esperar. Llamado de vez
+/// en cuando, las tuberías no se llenan y el proxy no se para al escribir. Cada lectura
+/// trae solo un trozo; el tope evita quedarse aquí si el proxy no deja de escribir.
+/// `false` si el proxy ha acabado.
+fn Proxy.drain(mut p: Proxy) -> bool {
+    for _ in 0..MAX_READS {
+        let out = read_output(mut p.child, 0)
+        let errors = read_errors(mut p.child, 0)
+        if out == "" && errors == "" { break }
+    }
+    try { p.child.try_wait()? is .None } catch { std.sys.IoError { .. } => false }
+}
+
+/// Mata el proxy, espera a que haya muerto y borra su carpeta.
+fn Proxy.close(move p: Proxy) needs { std.sys.Process, std.sys.Fs } {
+    let Proxy { child, dir, .. } = move p
+    std.sys.IoChild.abort(move child)
+    remove_private_dir(dir)
+}
+
+/// Cómo se arranca `kubectl`, siempre. Sin las preferencias del usuario (`kuberc`), que cambian lo que hace una orden sin
+/// que se vea en ella: a `proxy` le pueden quitar el filtro (`disable-filter`) y a `get`, hacerle sacar los Secrets enteros.
+const KUBECTL: [str; 4] = ["env", "KUBERC=off", "KUBECTL_KUBERC=false", "kubectl"]
+
+/// `kubectl` con estos argumentos, para acabar enseguida.
+fn kubectl_command(args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(KUBECTL[0])
+    cmd.args = [KUBECTL[i].clone() for i in 1..KUBECTL.len]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = START_NS
+    cmd
+}
+
+/// `env` ha arrancado y no lo encuentra.
+fn not_found(output: std.sys.Output) -> bool { output.status == std.sys.Exit.Code { code: 127 } }
+
+fn current_context() -> str needs { std.sys.Process } fails { KubeError } {
+    let cmd = kubectl_command(["config", "current-context"])
+    let context = try {
+        std.sys.Process.run(cmd)?.stdout.trim()
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { fail .NoKubectl }
+            fail .NoContext
+        },
+        std.sys.Nonzero { output } => {
+            if not_found(output) { fail .NoKubectl }
+            fail .NoContext
+        },
+    }
+    if context == "" { fail .NoContext }
+    context
+}
+
+const CONTEXT_DETAILS: str = "jsonpath={.contexts[0].context.namespace}|{.clusters[0].cluster.server}"
+
+/// El namespace del contexto y la dirección de su clúster. Pregunta solo por la configuración, sin ir a él.
+fn context_details(context: str) -> (str, str) needs { std.sys.Process } fails { KubeError } {
+    let cmd = kubectl_command(["config", "view", "--minify", "--context=$context", "-o", CONTEXT_DETAILS])
+    let said = try {
+        std.sys.Process.run(cmd)?.stdout.trim()
+    } catch {
+        std.sys.IoError { .. } => fail KubeError.NoProxy { detail: "" },
+        // Ese contexto no existe.
+        std.sys.Nonzero { output } => fail KubeError.NoProxy { detail: last_line(output.stderr) },
+    }
+    let parts = std.text.split(said, "|")
+    let ns = parts[0].trim()
+    (if ns == "" { "default" } else { ns }, if parts.len() > 1 { parts[1].trim() } else { "" })
+}
+
+/// `false` si el hijo acaba o pasan 10 s sin que diga que ya escucha en `socket`.
+fn wait_ready(mut child: std.sys.IoChild, socket: str) -> bool {
+    let deadline = std.perf.now_ns() + START_NS
+    let seen = ""
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { return false }
+        let text = read_output(mut child, deadline - now)
+        if text == "" { return false }
+        seen.push(text)
+        let lines = std.text.split(seen, "\n")
+        for line in lines {
+            if line.trim() == "Starting to serve on $socket" { return true }
+        }
+    }
+}
+
+/// Lo que haya en la salida del hijo; vacío si no llega nada a tiempo o ya acabó.
+fn read_output(mut child: std.sys.IoChild, timeout_ns: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let _ = child.read_stdout_within(mut bytes, timeout_ns)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Como `read_output`, con la salida de errores.
+fn read_errors(mut child: std.sys.IoChild, timeout_ns: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let _ = child.read_stderr_within(mut bytes, timeout_ns)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}

@@ -1,0 +1,348 @@
+/// En qué se diferencian dos plantillas de pod, campo a campo. Función pura, y no sabe de versiones: sirve igual para dos
+/// pods o para lo que hay y lo que se va a aplicar.
+///
+/// Cada plantilla se deshace en datos sueltos con su sitio (`resources.limits.memory`). Los elementos de una lista se
+/// reconocen por la clave que usa Kubernetes para juntarlas (el nombre de una variable, la ruta de un volumen) y no por su
+/// puesto. Si el orden cuenta (`args`, los contenedores de arranque), que cambie también es un cambio.
+namespace venule
+
+/// Un cambio. Sin `before` es nuevo, y sin `after` se ha quitado.
+struct Change {
+    /// El contenedor en el que está; vacío si es del pod.
+    container: str,
+    /// Con los nombres de la API; vacío si lo que cambia es que haya ese contenedor.
+    field: str,
+    before: Option<FieldValue>,
+    after: Option<FieldValue>,
+}
+
+@derive(Eq)
+struct FieldValue {
+    text: str,
+    /// No es el valor sino de dónde sale, como `Secret db/clave`.
+    reference: bool = false,
+    /// Está escrito tal cual y parece un secreto: no se enseña.
+    secret: bool = false,
+}
+
+/// Un dato de una plantilla. Dos son el mismo si coinciden contenedor, campo y `mark`.
+struct Leaf {
+    container: str,
+    field: str,
+    /// En las listas sin clave, el propio elemento.
+    mark: str = "",
+    value: FieldValue,
+    /// Para comparar: distingue `80` de `"80"` y no distingue `1Gi` de `1024Mi`.
+    raw: str,
+}
+
+/// Primero las imágenes, luego las variables y luego lo demás.
+fn template_changes(before: std.json.Value, after: std.json.Value) -> Vec<Change> {
+    let was: Vec<Leaf> = Vec.new()
+    let now: Vec<Leaf> = Vec.new()
+    flatten(before, Place {}, mut was)
+    flatten(after, Place {}, mut now)
+    let out: Vec<Change> = Vec.new()
+    let seen = leaf_places(now)
+    for a in was {
+        let .Some(i) = seen.lookup_str(a.id()) else {
+            if a.mark != ORDER { out.push(Change { container: a.container.clone(), field: a.field.clone(), before: .Some(a.value.clone()), after: .None }) }
+            continue
+        }
+        let b = now[i]
+        if a.raw == b.raw { continue }
+        let (x, y) = (a.value.clone(), b.value.clone())
+        // Lo que se lee igual pero no lo es, como `80` y `"80"`, sale como en el JSON.
+        if x.text == y.text && !x.secret && !y.secret {
+            x.text = a.raw.clone()
+            y.text = b.raw.clone()
+        }
+        // De una lista en la que también entra o sale algo, el orden solo se cuenta si cambia el de lo que sigue.
+        if a.mark == ORDER && !reordered(a.raw, b.raw) { continue }
+        out.push(Change { container: a.container.clone(), field: a.field.clone(), before: .Some(x), after: .Some(y) })
+    }
+    let old = leaf_places(was)
+    for b in now {
+        if b.mark == ORDER || old.contains_str(b.id()) { continue }
+        out.push(Change { container: b.container.clone(), field: b.field.clone(), before: .None, after: .Some(b.value.clone()) })
+    }
+    out.sort_by { (a: Change, b: Change) -> std.Ordering => change_rank(a).cmp(change_rank(b)).then(a.container.cmp(b.container)).then(a.field.cmp(b.field)) }
+    out
+}
+
+fn change_rank(c: Change) -> u8 { if c.field == "" { 0 } else if c.field == "image" { 1 } else if c.field.starts_with("env.") { 2 } else { 3 } }
+
+fn Leaf.id(l: Leaf) -> str { "${l.container}\n${l.field}\n${l.mark}" }
+
+fn leaf_places(all: Vec<Leaf>) -> std.Map<str, u64> {
+    let out: std.Map<str, u64> = std.Map.new()
+    for i in 0..all.len() { out.insert(all[i].id(), i) }
+    out
+}
+
+/// La marca del dato que guarda en qué orden iba una lista.
+const ORDER: str = "\u{1}"
+
+/// Los elementos que están en las dos listas no van en el mismo orden. Vienen uno por renglón.
+fn reordered(before: str, after: str) -> bool {
+    let a = std.text.split(before, "\n")
+    let b = std.text.split(after, "\n")
+    let kept_a = [x.clone() for x in a if b.contains(x)]
+    let kept_b = [x.clone() for x in b if a.contains(x)]
+    kept_a != kept_b
+}
+
+// El reparto en datos sueltos.
+
+/// Dónde está lo que se mira.
+struct Place {
+    container: str = "",
+    field: str = "",
+}
+
+/// El último nombre de un campo es el que dice qué es.
+fn Place.into(p: Place, key: str) -> Place {
+    // `metadata` y `spec` están siempre y no dicen nada.
+    if p.field == "" && (key == "metadata" || key == "spec") { return p.clone() }
+    Place { container: p.container.clone(), field: if p.field == "" { key.clone() } else { "${p.field}.$key" } }
+}
+
+const CONTAINER_LISTS: [str; 3] = ["containers", "initContainers", "ephemeralContainers"]
+
+/// La clave con la que Kubernetes junta cada lista. En las demás, cada elemento es él mismo.
+fn merge_keys(list: str) -> Vec<str> {
+    match list {
+        "volumes" | "imagePullSecrets" | "httpHeaders" | "sysctls" | "options" | "resourceClaims" => ["name"],
+        "volumeMounts" => ["mountPath"],
+        "volumeDevices" => ["devicePath"],
+        "ports" => ["containerPort", "protocol"],
+        "hostAliases" => ["ip"],
+        "topologySpreadConstraints" => ["topologyKey", "whenUnsatisfiable"],
+        "items" => ["key"],
+        "readinessGates" => ["conditionType"],
+        _ => Vec.new(),
+    }
+}
+
+/// Las listas en las que Kubernetes no mira el orden. En una que no se conoce, se cuenta.
+const UNORDERED: [str; 14] = [
+    "tolerations", "add", "drop", "matchExpressions", "matchFields", "nodeSelectorTerms", "values", "supplementalGroups", "namespaces",
+    "matchLabelKeys", "requiredDuringSchedulingIgnoredDuringExecution", "preferredDuringSchedulingIgnoredDuringExecution", "accessModes", "claims",
+]
+
+/// Vacíos es como si no estuvieran. Los demás, como `emptyDir`, dicen algo solo con estar.
+const EMPTY_IS_NOTHING: [str; 7] = ["securityContext", "resources", "annotations", "labels", "nodeSelector", "affinity", "metadata"]
+
+fn flatten(v: std.json.Value, at: Place, mut out: Vec<Leaf>) {
+    match v {
+        .Null => (),
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                // El hash lo pone Kubernetes a cada versión, y `$patch` no es de la plantilla.
+                if key == "$$patch" || (key == "pod-template-hash" && at.field == "labels") { continue }
+                match values[i] {
+                    .List { items } => flatten_list(items.view_of(), key, at, mut out),
+                    .Object { keys: inner, .. } => if inner.len() > 0 {
+                        flatten(values[i], at.into(key), mut out)
+                    } else if !is_one_of(EMPTY_IS_NOTHING, key) {
+                        push_leaf(mut out, at.into(key), "", FieldValue { text: "{}" }, "{}")
+                    },
+                    _ => flatten(values[i], at.into(key), mut out),
+                }
+            }
+        },
+        _ => {
+            let text = scalar_of(v)
+            let raw = std.json.Value.encode(v)
+            // La API escribe las cantidades de una sola forma, pero quien escribe un YAML no.
+            let amount = at.field.starts_with("resources.")
+            if amount && quantity(text) is .Some(n) { raw = "$n" }
+            // Una anotación, o la ruta y las cabeceras de una comprobación.
+            let free = at.field.starts_with("annotations.") || at.field.contains("httpGet.")
+            let secret = (at.field.starts_with("annotations.") && sounds_secret(at.field)) || (free && holds_secret(text))
+            push_leaf(mut out, at, "", FieldValue { text, secret }, raw)
+        },
+    }
+}
+
+fn is_one_of(all: [str], x: str) -> bool {
+    for a in all { if a == x { return true } }
+    false
+}
+
+fn push_leaf(mut out: Vec<Leaf>, at: Place, mark: str, move value: FieldValue, raw: str) {
+    out.push(Leaf { container: at.container.clone(), field: at.field.clone(), mark: mark.clone(), value, raw: raw.clone() })
+}
+
+fn flatten_list(items: [std.json.Value], name: str, at: Place, mut out: Vec<Leaf>) {
+    if items.len == 0 { return }
+    let order: Vec<str> = Vec.new()
+    let ordered = !is_one_of(UNORDERED, name)
+    if is_one_of(CONTAINER_LISTS, name) {
+        for item in items {
+            let inside = Place { container: text_at(item, "name") }
+            push_leaf(mut out, inside, "", FieldValue { text: name.clone() }, name)
+            for key in ["name"] { order.push(text_at(item, key)) }
+            flatten_container(item, inside, mut out)
+        }
+        // Los de arranque van uno detrás de otro; los demás, a la vez.
+        ordered = name == "initContainers"
+    } else if name == "env" {
+        // Una variable solo puede usar las que van antes.
+        ordered = false
+        for item in items {
+            let key = text_at(item, "name")
+            let value = env_value(item, key)
+            if !value.reference && value.text.contains("$$(") { ordered = true }
+            push_leaf(mut out, at.into("env").into(key), "", value.clone(), "${value.reference} ${value.text}")
+            order.push(key)
+        }
+    } else {
+        let keys = merge_keys(name)
+        ordered = ordered && keys.len() == 0
+        let before = ""
+        let times: std.Map<str, u64> = std.Map.new()
+        for item in items {
+            if keys.len() > 0 && item is .Object { .. } { flatten_keyed(item, keys, at.into(name), mut out); continue }
+            let value = element_value(item, name, before)
+            before = value.text.clone()
+            // El mismo dos veces son dos.
+            let n = (times.lookup_str(value.text) ?? 0) + 1
+            times.insert(value.text.clone(), n)
+            let mark = if n == 1 { value.text.clone() } else { "${value.text}\u{2}$n" }
+            push_leaf(mut out, at.into(name), mark, value.clone(), value.text)
+            order.push(mark)
+        }
+    }
+    if ordered {
+        let hidden = out.any { l => l.value.secret && l.field == at.into(name).field && l.container == at.container }
+        push_leaf(mut out, at.into(name), ORDER, FieldValue { text: std.text.join(order, " "), secret: hidden }, std.text.join(order, "\n"))
+    }
+}
+
+/// Un contenedor, sin lo que Kubernetes pone siempre igual.
+fn flatten_container(item: std.json.Value, at: Place, mut out: Vec<Leaf>) {
+    let all: Vec<Leaf> = Vec.new()
+    flatten(item, at, mut all)
+    for l in all {
+        let usual = l.field == "name" || (l.field == "terminationMessagePath" && l.value.text == "/dev/termination-log")
+            || (l.field == "terminationMessagePolicy" && l.value.text == "File")
+        if !usual { out.push(l.clone()) }
+    }
+}
+
+fn flatten_keyed(item: std.json.Value, keys: Vec<str>, at: Place, mut out: Vec<Leaf>) {
+    // Un puerto que no dice su protocolo es TCP.
+    let name = std.text.join([if k == "protocol" && text_at(item, k) == "" { "TCP" } else { text_at(item, k) } for k in keys], "/")
+    let own = at.into(name)
+    let all: Vec<Leaf> = Vec.new()
+    flatten(item, own, mut all)
+    let kept: u64 = 0
+    for l in all {
+        if (keys.any { k => l.field == "${own.field}.$k" }) { continue }
+        kept += 1
+        let leaf = l.clone()
+        if sounds_secret(name) && at.field.ends_with("httpHeaders") { leaf.value.secret = true }
+        out.push(leaf)
+    }
+    // De uno que solo es su clave, como el nombre de un Secret de imágenes, se dice esa.
+    if kept == 0 { push_leaf(mut out, at, name, FieldValue { text: name.clone() }, name) }
+}
+
+/// Lo que vale una variable: su texto o de dónde sale.
+fn env_value(item: std.json.Value, name: str) -> FieldValue {
+    let .Some(from) = item.get_view("valueFrom") else {
+        let text = text_at(item, "value")
+        return FieldValue { secret: text != "" && (sounds_secret(name) || holds_secret(text)), text: text.clone() }
+    }
+    for kind in [("secretKeyRef", "Secret"), ("configMapKeyRef", "ConfigMap")] {
+        if from.get_view(kind.0) is .Some(ref) { return FieldValue { text: "${kind.1} ${text_at(ref, "name")}/${text_at(ref, "key")}", reference: true } }
+    }
+    FieldValue { text: brief(from), reference: true }
+}
+
+/// Un elemento suelto de una lista. `before` es el anterior: en `--token abc`, el nombre va en uno y el valor en otro.
+fn element_value(item: std.json.Value, list: str, before: str) -> FieldValue {
+    let text = brief(item)
+    if list != "args" && list != "command" { return FieldValue { text } }
+    // Una ruta como `/opt/keycloak/bin/kc` no es el nombre de nada.
+    let after_name = !text.starts_with("--") && !before.contains("=") && !before.contains("/") && sounds_secret(before)
+    FieldValue { text: text.clone(), secret: after_name || holds_secret(text) }
+}
+
+/// Un trozo en una línea: `effect: NoSchedule, key: gpu`.
+fn brief(v: std.json.Value) -> str {
+    if !(v is .Object { .. } | .List { .. }) { return scalar_of(v) }
+    let all: Vec<Leaf> = Vec.new()
+    if v is .Object { .. } { flatten(v, Place {}, mut all) } else { return std.json.Value.encode(v) }
+    let parts = ["${l.field}: ${l.value.text}" for l in all if l.mark != ORDER]
+    parts.sort()
+    std.text.join(parts, ", ")
+}
+
+/// Un valor suelto como está escrito, sin comillas.
+fn scalar_of(v: std.json.Value) -> str {
+    match v {
+        .Null => "",
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        _ => std.json.Value.encode(v),
+    }
+}
+
+fn text_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { scalar_of(x) } else { "" } }
+
+/// `pass` vale también para `password`, `passwd` y `passphrase`, y `auth` para `authorization`.
+const SECRET_WORDS: [str; 11] = ["pass", "pwd", "token", "secret", "key", "credential", "auth", "cookie", "dsn", "connectionstring", "connection_string"]
+
+/// Por su nombre, lo que vale puede ser un secreto.
+fn sounds_secret(name: str) -> bool {
+    let low = std.text.lower(name)
+    for w in SECRET_WORDS { if low.contains(w) { return true } }
+    false
+}
+
+/// Un texto que ha escrito alguien (una variable, un argumento, un guion, una anotación, el motivo de un cambio) lleva dentro
+/// lo que parece un secreto: un nombre que lo dice y su valor, o una dirección con usuario. Ante la duda, sí.
+fn holds_secret(text: str) -> bool {
+    let low = std.text.lower(text)
+    for w in SECRET_WORDS { if gives_value(low, w) { return true } }
+    has_credentials(text)
+}
+
+/// Un nombre con `word` dentro y, después de `=`, `:`, `>` o un espacio, algo.
+fn gives_value(low: str, word: str) -> bool {
+    let from: u64 = 0
+    while from < low.len {
+        let at = std.text.find_from(low, word, from) ?? return false
+        let i = at + word.len
+        while i < low.len && in_name(low.byte(i)) { i += 1 }
+        from = i
+        let split = false
+        while i < low.len {
+            let b = low.byte(i)
+            // Las comillas pueden ir entre el nombre y el valor, pero no los separan.
+            if b == '=' || b == ':' || b == '>' || b <= 32 { split = true } else if b != '"' && b != '\'' && b != '\\' { break }
+            i += 1
+        }
+        if split && i < low.len { return true }
+    }
+    false
+}
+
+fn in_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b >= 128 }
+
+/// Una dirección con algo delante de `@`, como `postgres://ana:clave@db` o `ana:clave@tcp(db)`. Un correo no lo es, ni el
+/// `@sha256:` de una imagen.
+fn has_credentials(text: str) -> bool {
+    for piece in std.text.split(text.replace("\n", " ").replace("\t", " "), " ") {
+        let parts = std.text.split(piece, "@")
+        for i in 1..parts.len() {
+            let user = parts[i - 1]
+            if user.contains("://") || (user.contains(":") && !parts[i].starts_with("sha256:")) { return true }
+        }
+    }
+    false
+}

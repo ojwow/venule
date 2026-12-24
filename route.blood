@@ -1,0 +1,121 @@
+/// Las pantallas: cuáles hay, cuáles salen en el menú y qué listas necesita cada una.
+namespace venule
+
+/// Las pestañas del detalle de una carga.
+@derive(Copy, Eq)
+enum Tab { Map, Latido, Logs, Versions }
+
+/// Las que salen, por orden. Una pestaña nueva es una variante de `Tab`, su sitio aquí, su texto en `tab_text` y lo que
+/// dibuja en `draw_tab`.
+const TABS: [Tab; 4] = [.Map, .Latido, .Logs, .Versions]
+
+@derive(Eq)
+enum Route {
+    Latido,
+    Workloads { kind: Kind },
+    Pods,
+    Jobs,
+    CronJobs,
+    Hpas,
+    Events,
+    Versions,
+    Operators, Helm, OwnResources,
+    /// Los del recurso propio abierto, que está en `State.operators`.
+    Objects,
+    Logs,
+    Detail { kind: Kind, r#namespace: str, name: str, tab: Tab },
+}
+
+/// Una entrada del menú.
+struct Section {
+    route: Route,
+    title: Text,
+    icon: IconKind,
+}
+
+/// Un grupo del menú, que se pliega. Sin título, sus secciones van sueltas y destacadas.
+struct MenuGroup {
+    title: Option<Text>,
+    sections: Vec<Section>,
+}
+
+/// Solo lo que ya funciona o está a punto: las secciones de otras entregas no salen.
+fn menu() -> Vec<MenuGroup> {
+    let workloads: Vec<Section> = [
+        Section { route: Route.Workloads { kind: .Deployment }, title: .Deployments, icon: .Deployments },
+        Section { route: Route.Workloads { kind: .StatefulSet }, title: .StatefulSets, icon: .StatefulSets },
+        Section { route: Route.Workloads { kind: .DaemonSet }, title: .DaemonSets, icon: .DaemonSets },
+        Section { route: .Pods, title: .Pods, icon: .Pods },
+        Section { route: .Jobs, title: .Jobs, icon: .Jobs },
+        Section { route: .CronJobs, title: .CronJobs, icon: .CronJobs },
+        Section { route: .Hpas, title: .Hpas, icon: .Hpas },
+    ]
+    let operators: Vec<Section> = [
+        Section { route: .Operators, title: .Installed, icon: .Operators },
+        Section { route: .Helm, title: .Helm, icon: .Helm },
+        Section { route: .OwnResources, title: .OwnResources, icon: .OwnResources },
+    ]
+    let observe: Vec<Section> = [
+        Section { route: .Logs, title: .Logs, icon: .Logs },
+        Section { route: .Events, title: .Events, icon: .Events },
+        Section { route: .Versions, title: .VersionHistory, icon: .Versions },
+    ]
+    [
+        MenuGroup { title: .None, sections: [Section { route: .Latido, title: .Latido, icon: .Latido }] },
+        MenuGroup { title: .Some(.Workloads), sections: workloads },
+        MenuGroup { title: .Some(.Operators), sections: operators },
+        MenuGroup { title: .Some(.Observe), sections: observe },
+    ]
+}
+
+/// La sección del menú en la que está una pantalla: la de una carga es su lista.
+fn Route.section(r: Route) -> Section {
+    let place = match r {
+        .Detail { kind, .. } => Route.Workloads { kind },
+        .Objects => Route.OwnResources,
+        _ => r.clone(),
+    }
+    for group in menu() {
+        for section in group.sections {
+            if section.route == place { return section.clone() }
+        }
+    }
+    menu()[0].sections[0].clone()
+}
+
+/// Son el detalle de la misma carga, aunque sea en otra pestaña.
+fn Route.same_workload(a: Route, b: Route) -> bool {
+    let .Detail { kind, r#namespace, name, .. } = a else { return false }
+    let .Detail { kind: k, r#namespace: ns, name: n, .. } = b else { return false }
+    kind == k && r#namespace == ns && name == n
+}
+
+/// Las listas de las que sale lo que enseña una pantalla. Sus fallos se dicen en ella.
+fn Route.lists(r: Route) -> Vec<ListKind> {
+    match r {
+        .Latido => [list for list in LATIDO_LISTS],
+        .Workloads { kind } | .Detail { kind, .. } => [list_for(kind)],
+        .Pods => [.Pods],
+        .Jobs => [.Jobs],
+        .CronJobs => [.CronJobs],
+        .Hpas => [.Hpas],
+        .Events => [.Events],
+        .Versions => [.Versions],
+        .Operators => [.Operators],
+        .Helm => [.Releases],
+        .OwnResources => [.Crds],
+        .Objects => [.Objects],
+        // De ellas se elige. Los pods los pide además mientras se elige: ver `tend_logs`.
+        .Logs => [.Deployments, .StatefulSets, .DaemonSets],
+    }
+}
+
+/// Las que hay que pedir solo mientras está abierta.
+fn Route.wanted(r: Route) -> Vec<ListKind> { [list for list in r.lists() if is_screen_list(list)] }
+
+fn is_screen_list(list: ListKind) -> bool {
+    for l in SCREEN_LISTS {
+        if l == list { return true }
+    }
+    false
+}

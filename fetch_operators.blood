@@ -1,0 +1,509 @@
+/// Lo que se le pide al clúster para las pantallas de operadores, y las tareas que lo piden mientras una de ellas
+/// está abierta.
+namespace venule
+
+/// Pide solo el nombre, las fechas y las marcas de cada elemento, nunca su contenido. No lleva otra opción
+/// detrás: un servidor que no sepa hacerlo tiene que decir que no.
+const ONLY_MARKS: str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+
+/// Las listas de estas pantallas que no son de `ListKind`, y las que solo se piden con sus marcas. Cada una sabe hacer su petición, y no hay otra forma
+/// de hacerla.
+enum Ask {
+    Csvs,
+    Extensions,
+    /// Los CRD, solo con sus marcas; enteros, de pocos en pocos porque llevan su esquema; y uno.
+    CrdMarks, Crds, OneCrd(str),
+    /// Las de OpenShift.
+    Routes,
+    /// Uno solo, sin su contenido, para que el clúster diga cuántos quedan.
+    Count(CrdRef),
+    Objects(CrdRef),
+    /// Para saber de quién son los pods y los ReplicaSets que tienen eventos: ver `learn_owners`.
+    PodOwners, SetOwners,
+}
+
+/// La petición, en el namespace `ns` o, si va vacío, en todo el clúster. `more` es lo que dice por dónde seguir.
+fn Ask.request(a: Ask, ns: str, more: str) -> http.ClientRequest fails { KubeError } {
+    let crds = "apis/apiextensions.k8s.io/v1"
+    let (group, name, options) = match a {
+        // Las copias que deja OLM en cada namespace pueden ser miles, y cada una lleva su icono.
+        .Csvs => ("apis/operators.coreos.com/v1alpha1", "clusterserviceversions", if ns == "" { "limit=50&labelSelector=${encoded("!olm.copiedFrom")}" } else { "limit=50" }),
+        .Extensions => ("apis/olm.operatorframework.io/v1", "clusterextensions", "limit=500"),
+        .CrdMarks => (crds, "customresourcedefinitions", "limit=500"),
+        .Crds => (crds, "customresourcedefinitions", "limit=20"),
+        .OneCrd(one) => (crds, "customresourcedefinitions", "limit=20&fieldSelector=${encoded("metadata.name=$one")}"),
+        .Routes => ("apis/route.openshift.io/v1", "routes", "limit=500"),
+        .Count(c) => (c.api_group()?, c.plural.clone(), "limit=1"),
+        .Objects(c) => (c.api_group()?, c.plural.clone(), "limit=200"),
+        .PodOwners => ("api/v1", "pods", "limit=500"),
+        .SetOwners => ("apis/apps/v1", "replicasets", "limit=500"),
+    }
+    let scope_path = if ns == "" { "" } else { "namespaces/${encoded(ns)}/" }
+    let request = http.ClientRequest.get("$API/$group/$scope_path$name?$options$more")
+    let bare = a is .CrdMarks | .Count(_) | .PodOwners | .SetOwners
+    if !bare { return request }
+    try { http.ClientRequest.with_header(move request, "Accept", ONLY_MARKS)? } catch { _ => fail .BadData }
+}
+
+/// La parte de la API de un recurso propio. Viene del clúster: tiene que ser un grupo con punto, como todos los
+/// de los CRD, y nombres sencillos.
+fn CrdRef.api_group(c: CrdRef) -> str fails { KubeError } {
+    if !c.group.contains(".") || !is_plain_name(c.group) || !is_plain_name(c.version) || !is_plain_name(c.plural) { fail .BadData }
+    "apis/${c.group}/${c.version}"
+}
+
+/// Minúsculas, cifras, guiones y puntos sueltos.
+fn is_plain_name(text: str) -> bool {
+    if text == "" || text.contains("..") || text.starts_with(".") { return false }
+    for i in 0..text.len {
+        let b = std.text.byte(text, i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+/// Las filas de una lista entera. `only` es el namespace en el que se mira; vacío, en todos. Con `home`, si no hay
+/// permiso para todos se mira en ese, y `only` lo dice.
+fn ask_rows<T>(ask: Ask, list: ListKind, home: str, mut only: str, parse: str -> Result<Vec<T>, ParseError>) -> Vec<T>
+    needs { http.Client } fails { KubeError }
+{
+    let pages = Pages { ask: .Some(ask.clone()), ..Pages.of(list, only, "") }
+    let out: Vec<T> = Vec.new()
+    while !pages.done {
+        let page = if home == "" { pages.next()? } else { pages.next_permitted(home, mut only)? }
+        match move page {
+            .Body(body) => {
+                let .Ok(rows) = parse(body) else { fail .BadData }
+                out.append_move(move rows)
+            },
+            .Restart => out.clear(),
+        }
+    }
+    out
+}
+
+// Las cuatro listas de las que salen los operadores. Que falle una no impide ver los de las demás.
+
+struct FoundCsvs { items: Vec<Csv> = Vec.new(), look: Look = .Unread, only: str = "" }
+struct FoundExtensions { items: Vec<Extension> = Vec.new(), look: Look = .Unread }
+struct FoundReleases { items: Vec<ReleaseRow> = Vec.new(), look: Look = .Unread, only: str = "" }
+struct FoundMarks { items: Vec<CrdMark> = Vec.new(), look: Look = .Unread }
+
+fn look_for_csvs(home: str) -> FoundCsvs needs { http.Client } {
+    let only = ""
+    let got = try ask_rows<Csv>(.Csvs, .Operators, home, mut only) { body => try parse_csvs(body) }
+    match move got {
+        .Ok(items) => FoundCsvs { look: Look.Found(items.len()), items, only },
+        .Err(e) => FoundCsvs { look: look_of(e) },
+    }
+}
+
+fn look_for_extensions() -> FoundExtensions needs { http.Client } {
+    let only = ""
+    let got = try ask_rows<Extension>(.Extensions, .Operators, "", mut only) { body => try parse_extensions(body) }
+    match move got {
+        .Ok(items) => FoundExtensions { look: Look.Found(items.len()), items },
+        .Err(e) => FoundExtensions { look: look_of(e) },
+    }
+}
+
+fn look_for_releases(kubectl: Kubectl, home: str, wanted: std.sync.Mutex<Vec<ListKind>>) -> FoundReleases needs { std.sys.Process } {
+    let only = ""
+    let got = try fetch_releases(kubectl, home, mut only, .Operators, wanted)
+    match move got {
+        .Ok(items) => FoundReleases { look: Look.Found(items.len()), items, only },
+        .Err(e) => FoundReleases { look: look_of(e) },
+    }
+}
+
+fn look_for_marks() -> FoundMarks needs { http.Client } {
+    let got = try fetch_marks()
+    match move got {
+        .Ok(items) => FoundMarks { look: Look.Found(items.len()), items },
+        .Err(e) => FoundMarks { look: look_of(e) },
+    }
+}
+
+fn fetch_marks() -> Vec<CrdMark> needs { http.Client } fails { KubeError } {
+    let only = ""
+    ask_rows<CrdMark>(.CrdMarks, .Crds, "", mut only) { body => try parse_marks(body) }?
+}
+
+// Lo que recuerda la tarea.
+
+struct Known {
+    /// Los CRD leídos enteros. Pesan mucho y cambian poco: se vuelven a leer solo si cambia alguno.
+    crds: Vec<CrdRow> = Vec.new(),
+    /// Las pantallas que ya han enseñado algo entero.
+    shown: Vec<ListKind> = Vec.new(),
+}
+
+/// Lo que hay que saber para pedir los objetos de un recurso del que solo se conocen las marcas.
+fn Known.reference(mut k: Known, m: CrdMark) -> Option<CrdRef> needs { http.Client } {
+    for c in k.crds { if c.name == m.name && c.mark.resource_version == m.resource_version { return .Some(c.reference()) } }
+    let only = ""
+    let .Ok(rows) = try ask_rows<CrdRow>(Ask.OneCrd(m.name.clone()), .Crds, "", mut only) { body => try parse_crds(body) } else { return .None }
+    if rows.len() != 1 { return .None }
+    k.crds.retain { c => c.name != m.name }
+    k.crds.push(rows[0].clone())
+    .Some(rows[0].reference())
+}
+
+/// Hay que seguir: la pantalla que lo pidió sigue abierta.
+fn still(wanted: std.sync.Mutex<Vec<ListKind>>, list: ListKind) -> bool { is_wanted(wanted, list) && !std.tasks.scope_cancelled() }
+
+// Cuántos hay de cada recurso.
+
+struct Counted {
+    name: str,
+    count: Option<u64>,
+}
+
+/// Lo que descansa cada fila entre dos. Con un clúster lejano no se nota; con uno rápido deja sitio a la ventana.
+const COUNT_REST_MS: i64 = 5
+
+/// Se piden de cuatro en cuatro, para no tardar ni pedirlos todos de golpe.
+fn count_all(refs: Vec<CrdRef>, list: ListKind, wanted: std.sync.Mutex<Vec<ListKind>>) -> Vec<Counted> needs { http.Client, std.tasks.Tasks } {
+    let (a, b, c, d) = all { count_lane(refs, 0, list, wanted), count_lane(refs, 1, list, wanted), count_lane(refs, 2, list, wanted), count_lane(refs, 3, list, wanted) }
+    let out: Vec<Counted> = Vec.new()
+    out.append_move(move a)
+    out.append_move(move b)
+    out.append_move(move c)
+    out.append_move(move d)
+    out
+}
+
+fn count_lane(refs: Vec<CrdRef>, lane: u64, list: ListKind, wanted: std.sync.Mutex<Vec<ListKind>>) -> Vec<Counted> needs { http.Client, std.tasks.Tasks } {
+    let out: Vec<Counted> = Vec.new()
+    for i in 0..refs.len() {
+        if i % 4 != lane { continue }
+        if !still(wanted, list) { return out }
+        let got = try count_of(refs[i])
+        out.push(Counted { name: refs[i].name.clone(), count: if got is .Ok(n) { n } else { .None } })
+        try { std.tasks.sleep(std.time.millis(COUNT_REST_MS))? } catch { std.tasks.Cancelled { .. } => return out }
+    }
+    out
+}
+
+fn count_of(c: CrdRef) -> Option<u64> needs { http.Client } fails { KubeError } {
+    let body = body_of(send(Ask.Count(c.clone()).request("", "")?, REQUEST_MS)?, .Objects)?
+    let .Ok(n) = try parse_count(body) else { return .None }
+    n
+}
+
+fn count_in(all: Vec<Counted>, name: str) -> Option<u64> {
+    for c in all { if c.name == name { return c.count } }
+    .None
+}
+
+// El panel.
+
+/// Lo que hay en un namespace para entrar desde fuera.
+struct Doors {
+    r#namespace: str,
+    services: Vec<Service> = Vec.new(),
+    fronts: Vec<Front> = Vec.new(),
+    /// Lo primero que no se ha podido mirar.
+    trouble: Option<KubeError> = .None,
+}
+
+fn Doors.blame(mut a: Doors, e: KubeError) { if a.trouble is .None { a.trouble = .Some(e.clone()) } }
+
+/// `routes` pasa a ser falso si el clúster no tiene Routes, para no volver a pedirlas.
+fn read_doors(ns: str, mut routes: bool) -> Doors needs { http.Client } {
+    let out = Doors { r#namespace: ns.clone() }
+    let got = try fetch_services(ns)
+    match move got {
+        .Ok(items) => out.services = items,
+        .Err(e) => out.blame(e),
+    }
+    let got = try fetch_beside(.Ingresses, ns)
+    match move got {
+        .Ok(bodies) => for body in bodies {
+            let got = try parse_fronts(body)
+            match move got { .Ok(items) => out.fronts.append_move(move items), .Err(_) => out.blame(.BadData) }
+        },
+        .Err(e) => out.blame(e),
+    }
+    if routes {
+        let here = ns.clone()
+        let got = try ask_rows<Front>(.Routes, .Ingresses, "", mut here) { body => try parse_routes(body) }
+        match move got {
+            .Ok(items) => out.fronts.append_move(move items),
+            .Err(e) => if e is .Missing { .. } { routes = false } else { out.blame(e) },
+        }
+    }
+    out
+}
+
+/// Las cargas que dicen de quién son, y lo primero que no se ha podido mirar.
+struct FoundWorkloads { items: Vec<Marked> = Vec.new(), trouble: Option<KubeError> = .None }
+
+fn look_for_workloads(kind: Kind, home: str) -> FoundWorkloads needs { http.Client } {
+    let only = ""
+    let got = try fetch_permitted(list_for(kind), home, mut only)
+    let bodies = match move got {
+        .Ok(all) => all,
+        .Err(e) => return FoundWorkloads { trouble: .Some(e) },
+    }
+    // Con permiso para un solo namespace, en los demás no se ha mirado.
+    let out = FoundWorkloads { trouble: if only == "" { .None } else { .Some(KubeError.Forbidden { list: list_for(kind) }) } }
+    for body in bodies {
+        let got = try parse_marked(kind, body)
+        match move got { .Ok(items) => out.items.append_move(move items), .Err(_) => out.trouble = .Some(.BadData) }
+    }
+    out
+}
+
+/// Los namespaces en los que se busca el panel de un operador como mucho.
+const MAX_PLACES: u64 = 20
+
+/// El panel de un operador cuyos pods son `own`, mirando en los sitios de `places`. Si falta algo por mirar y no se ha
+/// encontrado, no se sabe.
+fn panel_in(own: Vec<OwnPods>, places: Vec<Doors>, unseen: Option<KubeError>) -> Panel {
+    let links: Vec<Link> = Vec.new()
+    let looked: Vec<str> = Vec.new()
+    let nameless = ""
+    let trouble = unseen.clone()
+    let homes = pod_places(own)
+    for a in places {
+        if !homes.contains(a.r#namespace) { continue }
+        looked.push(a.r#namespace.clone())
+        if trouble is .None { trouble = a.trouble.clone() }
+        if nameless == "" { nameless = without_address(own, a) }
+        find_links(mut links, own, a)
+    }
+    if links.len() > 0 { return Panel.Found(links) }
+    if nameless != "" { return Panel.NoAddress(nameless) }
+    if trouble is .Some(e) { return Panel.Unsure(e.clone()) }
+    if own.len() == 0 { return .NoPods }
+    if looked.len() < homes.len() { return Panel.NotAll(homes.len(), looked.len()) }
+    Panel.Nothing(looked)
+}
+
+/// Los namespaces en los que hay pods suyos, sin repetir.
+fn pod_places(own: Vec<OwnPods>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for p in own { if !out.contains(p.r#namespace) { out.push(p.r#namespace.clone()) } }
+    out
+}
+
+/// Lo que se sabe sin preguntar a `kubectl`.
+struct FoundByHttp { csvs: FoundCsvs, extensions: FoundExtensions, marks: FoundMarks }
+
+/// Con `first`, si ya hay alguno lo enseña sin esperar a los de Helm: `kubectl` tarda en arrancar.
+fn look_by_http(home: str, first: bool, out: std.sync.Channel<Reply>) -> FoundByHttp needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let (csvs, extensions, marks) = all { look_for_csvs(home), look_for_extensions(), look_for_marks() }
+    if first {
+        let items = installed_rows(csvs.items, extensions.items, Vec.new(), marks.items)
+        let looked = Looked { olm: csvs.look.clone(), olm_v1: extensions.look.clone(), crds: marks.look.clone() }
+        if items.len() > 0 { let _ = deliver(out, own_listed(OwnRows.Installed { items, looked }, csvs.only)) }
+    }
+    FoundByHttp { csvs, extensions, marks }
+}
+
+// Las cuatro pantallas. Cada una da su respuesta, o `.None` si se ha cerrado a medias.
+
+fn read_installed(kubectl: Kubectl, home: str, mut known: Known, wanted: std.sync.Mutex<Vec<ListKind>>, out: std.sync.Channel<Reply>) -> Option<Reply>
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+{
+    let first = !known.shown.contains(.Operators)
+    let (by_http, releases) = all { look_by_http(home, first, out), look_for_releases(kubectl, home, wanted) }
+    if !still(wanted, .Operators) { return .None }
+    let FoundByHttp { csvs, extensions, marks } = move by_http
+    let looked = Looked { olm: csvs.look.clone(), olm_v1: extensions.look.clone(), helm: releases.look.clone(), crds: marks.look.clone() }
+    // Sin conexión no se ha mirado en ningún sitio. Lo de Helm va por otro camino: si solo falla eso, se dice aparte.
+    for look in [csvs.look, extensions.look, marks.look] {
+        if look is .Failed(e) && is_outage(e) { return .Some(Reply.ListFailed { list: .Operators, error: e.clone(), at: wall_seconds() }) }
+    }
+    let only = if csvs.only != "" { csvs.only.clone() } else { releases.only.clone() }
+    let rows = installed_rows(csvs.items, extensions.items, releases.items, marks.items)
+    if first && !deliver(out, own_listed(OwnRows.Installed { items: rows.clone(), looked: looked.clone() }, only)) { return .None }
+
+    let refs: Vec<CrdRef> = Vec.new()
+    for row in mut rows {
+        for o in mut row.owned {
+            if o.crd.version == "" && still(wanted, .Operators) {
+                let mark = marks.items.find { m => m.name == o.crd.name }
+                if mark is .Some(m) { if known.reference(m) is .Some(r) { o.crd = r } }
+            }
+            if o.crd.version != "" && !(refs.any { r => r.name == o.crd.name }) { refs.push(o.crd.clone()) }
+        }
+    }
+    let counts = count_all(refs, .Operators, wanted)
+    for row in mut rows { for o in mut row.owned { o.count = count_in(counts, o.crd.name) } }
+    if rows.len() > 0 && !find_panels(mut rows, home, wanted) { return .None }
+    if !still(wanted, .Operators) { return .None }
+    .Some(own_listed(OwnRows.Installed { items: rows, looked }, only))
+}
+
+/// Busca el panel de cada uno. `false` si se ha salido de la pantalla a medias.
+fn find_panels(mut rows: Vec<OperatorRow>, home: str, wanted: std.sync.Mutex<Vec<ListKind>>) -> bool needs { http.Client, std.tasks.Tasks } {
+    let (a, b, c) = all { look_for_workloads(.Deployment, home), look_for_workloads(.StatefulSet, home), look_for_workloads(.DaemonSet, home) }
+    let unseen: Option<KubeError> = .None
+    let workloads: Vec<Marked> = Vec.new()
+    for found in [a, b, c] {
+        if unseen is .None { unseen = found.trouble.clone() }
+        for w in found.items { workloads.push(w.clone()) }
+    }
+    let shared = shared_crds(rows)
+    let routes = true
+    let places: Vec<Doors> = Vec.new()
+    for row in mut rows {
+        let own = pods_of(row, workloads, shared)
+        let homes = pod_places(own)
+        for i in 0..std.num.min(homes.len(), MAX_PLACES) {
+            if (places.any { a => a.r#namespace == homes[i] }) { continue }
+            if !still(wanted, .Operators) { return false }
+            places.push(read_doors(homes[i], mut routes))
+        }
+        row.panel = panel_in(own, places, unseen)
+    }
+    true
+}
+
+fn read_releases(kubectl: Kubectl, home: str, wanted: std.sync.Mutex<Vec<ListKind>>) -> Option<Reply> needs { std.sys.Clock, std.sys.Process } {
+    let only = ""
+    let got = try fetch_releases(kubectl, home, mut only, .Releases, wanted)
+    if !still(wanted, .Releases) { return .None }
+    match move got {
+        .Ok(items) => .Some(own_listed(OwnRows.Releases { items }, only)),
+        .Err(error) => .Some(Reply.ListFailed { list: .Releases, error, at: wall_seconds() }),
+    }
+}
+
+fn read_crds(home: str, mut known: Known, wanted: std.sync.Mutex<Vec<ListKind>>, out: std.sync.Channel<Reply>) -> Option<Reply>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+{
+    // Los de OLM dicen de quién es cada uno.
+    let csvs = look_for_csvs(home)
+    let first = !known.shown.contains(.Crds)
+    let got = try refresh_crds(mut known) { page => if first { let _ = deliver(out, crds_listed(page, csvs.items, true)) } }
+    let rows = match move got {
+        .Ok(items) => items,
+        .Err(error) => return .Some(Reply.ListFailed { list: .Crds, error, at: wall_seconds() }),
+    }
+    if !known.shown.contains(.Crds) && !deliver(out, crds_listed(rows, csvs.items, false)) { return .None }
+    let counts = count_all([c.reference() for c in rows], .Crds, wanted)
+    if !still(wanted, .Crds) { return .None }
+    for c in mut rows { c.count = count_in(counts, c.name) }
+    .Some(crds_listed(rows, csvs.items, false))
+}
+
+fn crds_listed(rows: Vec<CrdRow>, csvs: Vec<Csv>, more: bool) -> Reply needs { std.sys.Clock } {
+    let items = rows.clone()
+    for c in mut items { c.owner = owner_of(c.mark, csvs) }
+    own_listed(OwnRows.Crds { items, more }, "")
+}
+
+/// Los CRD enteros: los que ya se leyeron, si no ha cambiado ninguno. Pesan mucho: `first_page` recibe los primeros,
+/// si quedan más.
+fn refresh_crds(mut known: Known, first_page: |Vec<CrdRow>| -> ()) -> Vec<CrdRow> needs { http.Client } fails { KubeError } {
+    let marks = fetch_marks()?
+    let same = marks.all { m => known.crds.any { c => c.name == m.name && c.mark.resource_version == m.resource_version } }
+    if !same {
+        let rows: Vec<CrdRow> = Vec.new()
+        let pages = Pages { ask: .Some(.Crds), ..Pages.of(.Crds, "", "") }
+        let told = false
+        while !pages.done {
+            let .Body(body) = pages.next()? else {
+                rows.clear()
+                continue
+            }
+            let .Ok(page) = try parse_crds(body) else { fail .BadData }
+            rows.append_move(move page)
+            if !told && !pages.done { first_page(rows) }
+            told = true
+        }
+        known.crds = rows
+    }
+    [c.clone() for c in known.crds if marks.any { m => m.name == c.name }]
+}
+
+/// Los objetos que se leen como mucho de un recurso. Con más, la lista dice que hay más.
+const OBJECT_LIMIT: u64 = 2_000
+
+fn read_objects(crd: CrdRow, home: str, wanted: std.sync.Mutex<Vec<ListKind>>) -> Option<Reply> needs { http.Client, std.sys.Clock } {
+    let only = ""
+    let items: Vec<ObjectRow> = Vec.new()
+    let pages = Pages { ask: .Some(Ask.Objects(crd.reference())), ..Pages.of(.Objects, "", "") }
+    while !pages.done && items.len() < OBJECT_LIMIT {
+        if !still(wanted, .Objects) { return .None }
+        let got = if crd.namespaced { try pages.next_permitted(home, mut only) } else { try pages.next() }
+        match move got {
+            .Ok(.Body(body)) => {
+                let .Ok(rows) = try parse_objects(body, crd.columns) else { return .Some(Reply.ListFailed { list: .Objects, error: .BadData, at: wall_seconds() }) }
+                items.append_move(move rows)
+            },
+            .Ok(.Restart) => items.clear(),
+            .Err(error) => return .Some(Reply.ListFailed { list: .Objects, error, at: wall_seconds() }),
+        }
+    }
+    .Some(own_listed(OwnRows.Objects { crd: crd.name.clone(), items, more: !pages.done }, only))
+}
+
+fn own_listed(move rows: OwnRows, only: str) -> Reply needs { std.sys.Clock } {
+    Reply.Listed { rows: Rows.Own(move rows), at: wall_seconds(), only: only.clone() }
+}
+
+// Las tareas.
+
+/// La lista de operadores que quiere la pantalla abierta, si es una de estas, y el recurso, si son sus objetos.
+fn open_list(scribe: std.sync.Mutex<Scribe>, wanted: std.sync.Mutex<Vec<ListKind>>) -> (Option<ListKind>, Option<CrdRow>) {
+    for list in [ListKind.Operators, .Releases, .Crds, .Objects] {
+        if !is_wanted(wanted, list) { continue }
+        let crd: Option<CrdRow> = .None
+        if list == .Objects { crd = scribe.with { mut w => w.errands.crd.clone() } }
+        return (.Some(list), crd)
+    }
+    (.None, .None)
+}
+
+/// Pide lo que quiera la pantalla abierta, si es de operadores, y otra vez cada poco. Con las demás no pide nada.
+/// Acaba al cancelar su tarea o cerrar `out`.
+fn run_operators(
+    scribe: std.sync.Mutex<Scribe>,
+    wanted: std.sync.Mutex<Vec<ListKind>>,
+    kubectl: Kubectl,
+    home: str,
+    out: std.sync.Channel<Reply>,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+{
+    let known = Known {}
+    loop {
+        let (open, crd) = open_list(scribe, wanted)
+        let .Some(list) = open else {
+            if !pause(out) { return }
+            continue
+        }
+        let name = if crd is .Some(c) { c.name.clone() } else { "" }
+        let reply: Option<Reply> = match list {
+            .Releases => read_releases(kubectl, home, wanted),
+            .Crds => read_crds(home, mut known, wanted, out),
+            .Objects => if crd is .Some(c) { read_objects(c, home, wanted) } else { .None },
+            _ => read_installed(kubectl, home, mut known, wanted, out),
+        }
+        if reply is .Some(r) {
+            if r is .Listed { .. } && !known.shown.contains(list) { known.shown.push(list) }
+            if !deliver(out, r) { return }
+        }
+        for _ in 0..refresh_ms(list) / POLL_MS {
+            if !pause(out) { return }
+            let (now, now_crd) = open_list(scribe, wanted)
+            let now_name = if now_crd is .Some(c) { c.name.clone() } else { "" }
+            if now != .Some(list) || now_name != name { break }
+        }
+    }
+}
+
+/// Abre en el navegador lo que pide el usuario. Va aparte para no esperar a una lista lenta.
+fn run_visits(scribe: std.sync.Mutex<Scribe>, out: std.sync.Channel<Reply>) needs { std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let visits = scribe.with { mut w => std.mem.take(mut w.errands.visits) }
+        for a in visits {
+            if open_address(a) is .Some(why) { if !deliver(out, Reply.NotOpened { why }) { return } }
+        }
+        if !pause(out) { return }
+    }
+}

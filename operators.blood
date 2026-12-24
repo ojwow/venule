@@ -1,0 +1,387 @@
+/// Los operadores: qué se sabe de cada uno, qué se tiene abierto y cómo cambia. De dónde sale está en
+/// `fetch_operators.blood` y en `parse_operators.blood`; cómo se ve, en `view_operators.blood`.
+namespace venule
+
+/// Con qué está instalado, que es quien dice lo que se sabe de él.
+@derive(Copy, Eq)
+enum Source {
+    Olm, OlmV1, Helm,
+    /// Solo lo dicen las etiquetas de sus CRD: no se sabe dónde está ni cómo.
+    Labels,
+}
+
+/// Un recurso propio, lo justo para pedir los suyos. `name` es `plural.grupo`.
+struct CrdRef {
+    name: str,
+    group: str,
+    version: str,
+    plural: str,
+    kind: str,
+}
+
+/// Uno de los recursos de un operador y cuántos hay; `.None` si no se sabe.
+struct Owned {
+    crd: CrdRef,
+    count: Option<u64> = .None,
+}
+
+/// Una dirección que ha escrito otro y cómo la llama. Se comprueba al enseñarla y al abrirla.
+@derive(Eq)
+struct Link {
+    name: str,
+    url: str,
+    /// Por qué los pods a los que lleva son del operador, si no son los suyos propios.
+    proof: Option<Proof> = .None,
+}
+
+/// La carga a la que se llega y su dueño, que es un objeto de un recurso del operador.
+@derive(Eq)
+struct Proof {
+    workload: str,
+    owner: str,
+}
+
+/// Lo que se ha encontrado al buscar el panel de un operador.
+enum Panel {
+    Unread,
+    Found(Vec<Link>),
+    /// Se ha mirado en estos namespaces.
+    Nothing(Vec<str>),
+    /// Hay pods suyos en tantos namespaces, y se ha mirado en tantos.
+    NotAll(u64, u64),
+    /// Este Ingress lleva a sus pods, pero sin decir un sitio concreto.
+    NoAddress(str),
+    /// No se sabe cuáles son sus pods, así que no hay qué buscar.
+    NoPods,
+    /// No se ha podido mirar en todas partes.
+    Unsure(KubeError),
+}
+
+struct OperatorRow {
+    source: Source,
+    r#namespace: str = "",
+    /// El que se enseña, distinto del de los demás de su namespace.
+    name: str = "",
+    /// Lo que lo identifica en su sitio: el ClusterServiceVersion, el ClusterExtension o la versión de Helm.
+    id: str = "",
+    version: str = "",
+    /// A la que se está actualizando.
+    next: str = "",
+    provider: str = "",
+    /// Cómo está, con las palabras de quien lo ha instalado.
+    phase: str = "",
+    reason: str = "",
+    message: str = "",
+    health: Health = .Rolling,
+    /// Solo con Helm: su revisión y el chart, si lo dicen las etiquetas de sus recursos.
+    revision: u64 = 0,
+    chart: str = "",
+    owned: Vec<Owned> = Vec.new(),
+    web: Vec<Link> = Vec.new(),
+    /// Las etiquetas de sus propios pods, un juego por cada carga suya.
+    pods: Vec<Vec<Label>> = Vec.new(),
+    panel: Panel = .Unread,
+}
+
+/// Una versión instalada con Helm, según las etiquetas del Secret en el que la guarda.
+struct ReleaseRow {
+    r#namespace: str,
+    name: str,
+    revision: u64,
+    /// Vacío si no lo dicen sus etiquetas.
+    status: str,
+    /// Cuándo cambió por última vez; 0 si no se sabe.
+    at: i64,
+    health: Health,
+}
+
+/// Las marcas que dejan en un CRD quienes lo instalan.
+struct CrdMark {
+    name: str = "",
+    /// Cambia cada vez que cambia el CRD.
+    resource_version: str = "",
+    release: str = "",
+    release_ns: str = "",
+    extension: str = "",
+    managed_by: str = "",
+    instance: str = "",
+    version: str = "",
+    chart: str = "",
+}
+
+/// Una columna de las que trae un CRD para enseñar sus objetos.
+struct CrdColumn {
+    name: str,
+    /// `string`, `integer`, `number`, `boolean` o `date`.
+    kind: str,
+    /// Cómo se llega a su valor, y como está escrito; `.None` si no se sabe leer.
+    path: Option<Vec<Step>>,
+    text: str,
+    /// Solo sale al desplegar la fila.
+    wide: bool,
+}
+
+struct CrdRow {
+    name: str,
+    group: str,
+    plural: str,
+    kind: str,
+    namespaced: bool,
+    /// Las que se pueden pedir y la que se pide.
+    versions: Vec<str>,
+    version: str,
+    /// Las que solo salen al desplegar una fila, al final.
+    columns: Vec<CrdColumn>,
+    /// El Service que convierte unas versiones en otras, si lo hay.
+    converter: str = "",
+    mark: CrdMark,
+    /// De qué operador es, si los datos lo dicen; vacío si no.
+    owner: str = "",
+    count: Option<u64> = .None,
+}
+
+fn CrdRow.reference(c: CrdRow) -> CrdRef {
+    CrdRef { name: c.name.clone(), group: c.group.clone(), version: c.version.clone(), plural: c.plural.clone(), kind: c.kind.clone() }
+}
+
+/// El valor de una columna de un objeto.
+@derive(Eq)
+enum Cell {
+    Empty,
+    Words(str),
+    /// Como está escrito y, en milésimas, para ordenar.
+    Amount(str, i64),
+    When(i64),
+}
+
+struct ObjectRow {
+    r#namespace: str,
+    name: str,
+    created_at: i64,
+    cells: Vec<Cell>,
+}
+
+/// Lo que ha dado de sí mirar en un sitio.
+@derive(Eq)
+enum Look {
+    Unread,
+    /// El clúster no lo tiene instalado.
+    Absent,
+    Denied,
+    Failed(KubeError),
+    /// Cuántos hay.
+    Found(u64),
+}
+
+fn look_of(e: KubeError) -> Look {
+    match e {
+        .Missing { .. } => .Absent,
+        .Forbidden { .. } => .Denied,
+        _ => Look.Failed(e.clone()),
+    }
+}
+
+/// Dónde se ha mirado. Los CRD hacen falta para saber qué versiones de Helm son operadores.
+struct Looked {
+    olm: Look = .Unread,
+    olm_v1: Look = .Unread,
+    helm: Look = .Unread,
+    crds: Look = .Unread,
+}
+
+/// Lo que traen las tareas para estas pantallas.
+enum OwnRows {
+    Installed { items: Vec<OperatorRow>, looked: Looked },
+    Releases { items: Vec<ReleaseRow> },
+    /// Quedan más por llegar si `more`.
+    Crds { items: Vec<CrdRow>, more: bool },
+    /// Los del recurso `crd`. Quedan más sin leer si `more`.
+    Objects { crd: str, items: Vec<ObjectRow>, more: bool },
+}
+
+fn OwnRows.list(r: OwnRows) -> ListKind {
+    match r {
+        .Installed { .. } => .Operators,
+        .Releases { .. } => .Releases,
+        .Crds { .. } => .Crds,
+        .Objects { .. } => .Objects,
+    }
+}
+
+/// Lo que la ventana les deja a las tareas de los operadores en `Scribe`. No espera a que lo recojan.
+struct Errands {
+    /// El recurso cuyos objetos se quieren ver.
+    crd: Option<CrdRow> = .None,
+    /// Las que el usuario ha pedido abrir.
+    visits: Vec<Address> = Vec.new(),
+}
+
+/// El menú con las direcciones de un operador.
+struct LinksMenu {
+    key: str,
+    /// Las de su panel; si no, las de la web del proyecto.
+    panel: bool,
+    /// Lo que hay por encima, desde el principio de la pantalla.
+    y: f32,
+}
+
+struct Operators {
+    installed: Listing<OperatorRow> = Listing {},
+    looked: Looked = Looked {},
+    releases: Listing<ReleaseRow> = Listing {},
+    crds: Listing<CrdRow> = Listing {},
+    more_crds: bool = false,
+    /// El recurso abierto y sus objetos.
+    crd: Option<CrdRow> = .None,
+    objects: Listing<ObjectRow> = Listing {},
+    more_objects: bool = false,
+    links: Option<LinksMenu> = .None,
+    /// Por qué no se abrió lo último que se quiso abrir.
+    trouble: Option<Text> = .None,
+    /// Las direcciones que ha pedido abrir, hasta que las recoge `leave_errands`.
+    visits: Vec<Address> = Vec.new(),
+}
+
+fn Operators.info(o: Operators, list: ListKind) -> ListInfo {
+    match list {
+        .Releases => o.releases.info(),
+        .Crds => o.crds.info(),
+        .Objects => o.objects.info(),
+        _ => o.installed.info(),
+    }
+}
+
+fn Operators.fail(mut o: Operators, list: ListKind, move why: Option<KubeError>) {
+    match list {
+        .Releases => o.releases.error = why,
+        .Crds => o.crds.error = why,
+        .Objects => o.objects.error = why,
+        _ => o.installed.error = why,
+    }
+}
+
+/// Guarda una lista recién llegada.
+fn Operators.store(mut o: Operators, move rows: OwnRows, at: i64, only: str, move error: Option<KubeError>) {
+    match move rows {
+        .Installed { items, looked } => {
+            o.installed = Listing { items, only: only.clone(), last_ok: at, error }
+            o.looked = looked
+        },
+        .Releases { items } => o.releases = Listing { items, only: only.clone(), last_ok: at, error },
+        .Crds { items, more } => {
+            o.crds = Listing { items, last_ok: at, error }
+            o.more_crds = more
+        },
+        .Objects { crd, items, more } => {
+            // Los de otro recurso, que ya no está abierto, llegan tarde.
+            if o.crd is .Some(open) && open.name == crd {
+                o.objects = Listing { items, only: only.clone(), last_ok: at, error }
+                o.more_objects = more
+            }
+        },
+    }
+}
+
+/// Los namespaces de lo que ha llegado, para el desplegable.
+fn Operators.add_namespaces(o: Operators, mut out: Vec<str>) {
+    for r in o.installed.items { if r.r#namespace != "" { out.push(r.r#namespace.clone()) } }
+    for r in o.releases.items { out.push(r.r#namespace.clone()) }
+    for r in o.objects.items { if r.r#namespace != "" { out.push(r.r#namespace.clone()) } }
+}
+
+@derive(Eq)
+enum OperatorMsg {
+    /// Abre el menú con las direcciones del operador de esta fila: las de su panel o las de su web. El número es
+    /// lo que hay por encima.
+    OpenLinks(str, bool, f32),
+    CloseLinks,
+    /// El teclado pasa a esta dirección del menú.
+    FocusLink(u64),
+    /// Abre en el navegador esta dirección, que se está viendo.
+    Visit(str),
+    /// De los objetos de un recurso, a la lista de recursos.
+    Leave(Hand),
+}
+
+fn update_operators(mut s: State, move msg: OperatorMsg, jobs: std.sync.Channel<Job>) {
+    match move msg {
+        .OpenLinks(key, panel, y) => {
+            s.operators.trouble = .None
+            s.operators.links = .Some(LinksMenu { key, panel, y })
+        },
+        .CloseLinks => s.operators.links = .None,
+        .FocusLink(_) => (),
+        .Visit(url) => {
+            s.operators.links = .None
+            // Lo que se abre pasa siempre por aquí, venga de donde venga.
+            let checked = check_address(url)
+            if checked is .Ok(a) { s.operators.visits.push(a.clone()) }
+        },
+        .Leave(_) => go(mut s, .OwnResources, jobs),
+    }
+}
+
+/// Les deja a las tareas lo que haya cambiado.
+fn leave_errands(mut s: State, scribe: std.sync.Mutex<Scribe>) {
+    let visits = std.mem.take(mut s.operators.visits)
+    let crd = s.operators.crd.clone()
+    scribe.with { mut w =>
+        for a in visits { w.errands.visits.push(a.clone()) }
+        w.errands.crd = crd.clone()
+    }
+}
+
+/// Dónde va el teclado con este mensaje, si se mueve.
+fn operator_focus(s: State, msg: OperatorMsg) -> Option<ui.Id> {
+    match msg {
+        .OpenLinks(_, _, _) => .Some(link_id(0)),
+        .FocusLink(i) => .Some(link_id(i)),
+        .CloseLinks | .Visit(_) => {
+            let .Some(m) = s.operators.links else { return .None }
+            .Some(links_button_id(m.key, m.panel))
+        },
+        .Leave(.Keys) => {
+            let .Some(c) = s.operators.crd else { return .None }
+            .Some(row_id(row_key(c.group, c.plural)))
+        },
+        .Leave(.Mouse) => .None,
+    }
+}
+
+/// Abre los objetos del recurso `c`, con su lista de cero.
+fn open_crd(mut s: State, c: CrdRow) {
+    s.operators.crd = .Some(c.clone())
+    s.operators.objects = Listing {}
+    s.operators.more_objects = false
+    s.tables.retain { kept => kept.0 != .Objects }
+    enter(mut s, .Objects, .None)
+}
+
+/// Pone en orden la lista abierta, si es de las de aquí. Los recursos propios y los objetos sin namespace no
+/// miran el namespace elegido: no son de ninguno.
+fn arrange_operators(s: State, route: Route, mut t: Table, fresh: bool) {
+    match route {
+        .Operators => {
+            t.row_h = OPERATOR_H
+            place_rows(s, mut t, s.operators.installed.items.view_of(), s.namespace_filter, fresh)
+        },
+        .Helm => place_rows(s, mut t, s.operators.releases.items.view_of(), s.namespace_filter, fresh),
+        .OwnResources => place_rows(s, mut t, s.operators.crds.items.view_of(), "", fresh),
+        .Objects => {
+            let anywhere = s.operators.crd is .Some(c) && !c.namespaced
+            place_rows(s, mut t, s.operators.objects.items.view_of(), if anywhere { "" } else { s.namespace_filter }, fresh)
+        },
+        _ => (),
+    }
+}
+
+/// Lo que dice al desplegarse la fila `at` de la lista abierta.
+fn operator_fields(s: State, route: Route, at: u64) -> Vec<Field> {
+    match route {
+        .Operators => TableRow.fields(s.operators.installed.items[at], s),
+        .Helm => TableRow.fields(s.operators.releases.items[at], s),
+        .OwnResources => TableRow.fields(s.operators.crds.items[at], s),
+        .Objects => TableRow.fields(s.operators.objects.items[at], s),
+        _ => Vec.new(),
+    }
+}

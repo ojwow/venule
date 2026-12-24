@@ -1,0 +1,198 @@
+/// Tests de las versiones en pantalla y de cómo se piden.
+namespace venule
+
+fn field_change(field: str, before: str, after: str) -> Change {
+    Change { container: "app", field: field.clone(), before: .Some(FieldValue { text: before.clone() }), after: .Some(FieldValue { text: after.clone() }) }
+}
+
+fn version(number: i64, image: str, age: i64) -> Version {
+    Version { object: "web-$number", number, created_at: AT - age, image: image.clone(), cause: "", template: .Null }
+}
+
+/// Una carga con la pestaña abierta y estas versiones.
+fn with_versions(h: VersionHistory) -> State {
+    let s = opened()
+    on_tab(mut s, .Versions)
+    apply_reply(mut s, Reply.VersionsReady { request: 1, history: h.clone() })
+    s
+}
+
+fn three_versions() -> VersionHistory {
+    let old = Version { changes: [field_change("resources.limits.memory", "256Mi", "512Mi")], previous: 11, ..version(13, "pagos:2.4.0", 6 * 86400) }
+    let changes: Vec<Change> = [
+        field_change("image", "pagos:2.4.0", "pagos:2.4.1"),
+        Change { container: "app", field: "env.PASARELA_URL", before: .None, after: .Some(FieldValue { text: "ConfigMap pagos-config/url", reference: true }) },
+        Change { container: "app", field: "env.DB_PASSWORD", before: .Some(FieldValue { text: "clave-1", secret: true }), after: .Some(FieldValue { text: "clave-2", secret: true }) },
+    ]
+    let now = Version { changes, previous: 13, current: true, pods: .Some(3), cause: "sube a 2.4.1", ..version(14, "pagos:2.4.1", 4 * 3600) }
+    VersionHistory { versions: [now, old, version(11, "pagos:2.3.8", 19 * 86400)], limit: 10 }
+}
+
+test "the tab says number, when, image, pods, cause and what changed, and which one is current" {
+    let x = screen(with_versions(three_versions()), WIDEST, 800.0)
+    let text = x.texts()
+    assert text.contains("v14\nactual\nhace 4 h, pagos:2.4.1, 3 pods, sube a 2.4.1\n- imagen: pagos:2.4.0\n+ imagen: pagos:2.4.1\n+ variable PASARELA_URL: (sale de ConfigMap pagos-config/url)")
+    assert text.contains("variable DB_PASSWORD: cambia, y parece un secreto") && !text.contains("clave-")
+    assert text.contains("v13\nhace 6 días, pagos:2.4.0\nRespecto a la v11: las de en medio ya no están en el clúster.\n- resources.limits.memory: 256Mi\n+ resources.limits.memory: 512Mi")
+    assert text.contains("v11\nhace 19 días, pagos:2.3.8\nEs la más antigua que hay")
+    assert text.contains("Las anteriores a la v11 ya no están en el clúster, que guarda como mucho 10")
+}
+
+test "loading, failing, no versions and one not created yet are told apart" {
+    let s = opened()
+    on_tab(mut s, .Versions)
+    assert screen(s.clone(), 1280.0, 800.0).texts().contains("Cargando Versiones…")
+    apply_reply(mut s, Reply.VersionsFailed { request: 9, error: .BadData })
+    assert s.detail.versions.error is .None
+    apply_reply(mut s, Reply.VersionsFailed { request: 1, error: KubeError.Forbidden { list: .ReplicaSets } })
+    assert screen(move s, 1280.0, 800.0).texts().contains("No tienes permiso para ver ReplicaSets.")
+    assert screen(with_versions(VersionHistory {}), 1280.0, 800.0).texts().contains("no guarda ninguna versión")
+    let pending = VersionHistory { versions: [version(1, "a:1", 60)], limit: 10 }
+    assert screen(with_versions(pending), 1280.0, 800.0).texts().contains("aún no ha creado la versión")
+}
+
+test "the tab is asked for on entering it, once at a time, and scrolls with the keyboard" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let s = opened()
+    ask_versions(mut s, jobs)
+    assert queued(jobs) == ""
+    show_tab(mut s, .Versions, jobs)
+    ask_versions(mut s, jobs)
+    assert queued(jobs) == "versiones 1 pagos-api"
+    std.sync.Channel.release(move jobs)
+    let many = VersionHistory { versions: [Version { previous: 1, changes: [field_change("image", "a", "b")], ..version(500 - i.to_i64(), "a", 60) } for i in 0..300u64], limit: 1000 }
+    let x = screen(with_versions(many), 1280.0, 800.0)
+    assert x.w.slab.v.decl.len() < 400
+    x.input(.Focus { id: versions_id() })
+    x.input(.Key { key: .Down })
+    assert x.log.s.detail.versions.scroll == 2.0 * VERSION_LINE_H
+    x.input(.Key { key: .End })
+    assert x.texts().contains("Y 200 más.")
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == Route.Workloads { kind: .Deployment }
+}
+
+test "a very long value shows the part that changes, and what cannot be seen is written" {
+    let long = std.text.repeat("ñandú ", 100)
+    let said = change_lines(.Es, field_change("args", "${long}uno$long", "${long}dos$long"), false)
+    assert said[0].text.contains("uno") && said[1].text.contains("dos") && said[0].text.len < 260 && said[0].text.contains("…")
+    let space = change_lines(.Es, field_change("env.A", "x", "x "), false)
+    assert space[0].text == "- variable A: \"x\"" && space[1].text == "+ variable A: \"x \""
+    let empty = change_lines(.Es, field_change("env.A", "x", ""), true)
+    assert empty[1].text == "+ app, variable A: \"\""
+    let from = Change { container: "app", field: "env.K", before: .Some(FieldValue { text: "v", secret: true }), after: .Some(FieldValue { text: "Secret a/b", reference: true }) }
+    let lines = change_lines(.Es, from, false)
+    assert lines[0].text == "- variable K: oculto, parece un secreto" && lines[1].text == "+ variable K: (sale de Secret a/b)"
+}
+
+test "a line too long is broken without losing a letter" {
+    let x = VersionLine { text: "+ args: --una=1 ${std.text.repeat("x", 50)} fin", tone: .New }
+    let out = mono_lines(x, 20)
+    assert std.text.join([l.text.clone() for l in out], "").replace(" ", "") == x.text.replace(" ", "")
+    for l in out { assert l.text.len <= 20 }
+}
+
+// La sección.
+
+fn latest(kind: Kind, name: str, age: i64) -> LatestVersion {
+    LatestVersion { kind, r#namespace: "tienda", name: name.clone(), marks: Vec.new(), version: Version { changes: [field_change("image", "$name:1", "$name:2")], previous: 6, ..version(7, "$name:2", age) } }
+}
+
+fn latest_reply(items: Vec<LatestVersion>, failed: Vec<KubeError>) -> Reply {
+    Reply.Listed { rows: Rows.Versions { items: items.clone(), failed: failed.clone() }, at: AT, only: "" }
+}
+
+fn with_latest() -> State {
+    let s = on_screen(cluster(), .Versions)
+    apply_reply(mut s, latest_reply([latest(.Deployment, "pagos-api", 4 * 3600), latest(.Deployment, "catalogo", 60), latest(.StatefulSet, "catalogo", 7200)], Vec.new()))
+    s
+}
+
+test "the section has the last change of each workload, the newest first, and each goes to its tab and back" {
+    let x = wide(with_latest())
+    assert std.text.join([name_of(r.key) for r in x.log.s.table.rows], "|") == "catalogo Deployment|catalogo StatefulSet|pagos-api Deployment"
+    assert x.texts().contains("pagos-api\nv7, tienda\nhace 4 h, pagos-api:2\n- imagen: pagos-api:1\n+ imagen: pagos-api:2")
+    let key = row_id("tienda/pagos-api Deployment")
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    assert x.w.eph.focus == key
+    x.input(.Key { key: .Enter })
+    assert at_place(x.log.s) == "Deployment pagos-api Versiones"
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Versions && x.w.eph.focus == key
+}
+
+test "the section is filtered, says what it could not read and fits at any width" {
+    let s = with_latest()
+    apply_reply(mut s, latest_reply(s.latest.items.clone(), [KubeError.Forbidden { list: .Revisions }]))
+    assert wide(s.clone()).texts().contains("No tienes permiso para ver ControllerRevisions.")
+    set_filter(mut s, "statefulset")
+    assert s.table.rows.len() == 1
+    set_filter(mut s, "zzz")
+    assert wide(s.clone()).texts().contains("Nada coincide con el filtro.")
+    let big: Vec<LatestVersion> = [latest(.Deployment, "una-carga-con-un-nombre-bastante-largo-$i", 60) for i in 0..500u64]
+    big[0].version.changes = [field_change("env.UNA_VARIABLE_$i", std.text.repeat("x", 90), "y") for i in 0..40u64]
+    let y = on_screen(cluster(), .Versions)
+    apply_reply(mut y, latest_reply(big, Vec.new()))
+    for w in [640.0f32, 900.0, 1440.0] {
+        let x = screen(y.clone(), w, 700.0)
+        assert x.w.slab.v.decl.len() < 400 && x.misplaced(w) == "" && x.texts().contains("líneas más")
+    }
+    let z = screen(with_versions(three_versions()), 640.0, 700.0)
+    assert z.misplaced(640.0) == ""
+}
+
+// Lo que se pide.
+
+const APPS: str = "http://localhost/apis/apps/v1"
+
+test "the versions of a workload: only its own, by its uid" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve("$APPS/namespaces/tienda/deployments?limit=500&fieldSelector=metadata.name%3Dpagos-api", 200, asked_json("web:2", ""))
+        let items: Vec<str> = [replicaset_json(1, "", "web:1", 10), replicaset_json(2, "", "web:2", 20), replicaset_json(3, "", "web:3", 30).replace("u1", "otra")]
+        serve("$APPS/namespaces/tienda/replicasets?limit=500&labelSelector=app%3Dpagos-api", 200, r#"{"items":[ALL]}"#.replace("ALL", std.text.join(items, ",")))
+        assert versions_said(fetch_versions(deploy())?) == "2* web:2 <1 web:1|1 web:1 <0"
+        assert requested().len() == 2
+    }
+}
+
+test "the last change of all: one list that fails does not hide the rest" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve("$APPS/deployments?limit=500", 200, asked_json("web:3", ""))
+        serve("$APPS/replicasets?limit=500", 200, r#"{"items":[A,B,C]}"#.replace("A", replicaset_json(1, "", "web:1", 10)).replace("B,C", "${replicaset_json(3, "", "web:3", 30)},${replicaset_json(2, "", "web:2", 20)}"))
+        serve("$APPS/controllerrevisions?limit=500", 403, DENIED_JSON)
+        serve("$APPS/namespaces/tienda/controllerrevisions?limit=500", 403, DENIED_JSON)
+        let only = ""
+        let (items, failed) = fetch_latest("tienda", mut only)?
+        assert items.len() == 1 && items[0].version.number == 3 && value_said(items[0].version.changes[0].before) == "web:2"
+        assert items[0].marks.len() == 3 && failed.len() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 403, DENIED_JSON)
+        assert (try { let _ = fetch_latest("tienda", mut only)?; false } catch { _ => true })
+    }
+}
+
+test "a cause that carries a secret is not said" {
+    let all = three_versions()
+    all.versions[0].cause = "kubectl set env deployment/pagos DB_PASSWORD=zorro --record=true"
+    let text = screen(with_versions(all), WIDEST, 800.0).texts()
+    assert !text.contains("zorro") && text.contains("3 pods, causa oculta, parece un secreto")
+}
+
+test "a first and only version says it has not changed, and the history leaves it out and counts it" {
+    let only = VersionHistory { versions: [version(1, "a:1", 60)], limit: 10 }
+    let text = screen(with_versions(only), WIDEST, 800.0).texts()
+    assert text.contains("Primera versión: no ha cambiado desde que se creó.") && !text.contains("Es la más antigua")
+
+    let s = with_latest()
+    let fresh: Vec<LatestVersion> = [LatestVersion { kind: .Deployment, r#namespace: "tienda", name: "nueva-$i", marks: Vec.new(), version: version(1, "a:1", 60) } for i in 0..2u64]
+    let items = s.latest.items.clone()
+    items.append_move(fresh.clone())
+    apply_reply(mut s, latest_reply(items, Vec.new()))
+    let shown = wide(s.clone()).texts()
+    assert !shown.contains("nueva-0") && shown.contains("2 cargas no han cambiado desde que se crearon.")
+    apply_reply(mut s, latest_reply(fresh.clone(), Vec.new()))
+    let none = wide(s).texts()
+    assert none.contains("2 cargas no han cambiado desde que se crearon.") && !none.contains("No hay")
+}

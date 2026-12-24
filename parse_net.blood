@@ -1,0 +1,157 @@
+/// Services e Ingress, del JSON de la API al modelo.
+namespace venule
+
+struct Service {
+    name: str,
+    selector: Vec<Label>,
+    /// `ClusterIP`, `NodePort`…
+    kind: str = "ClusterIP",
+    /// No tiene dirección propia: su nombre lleva a cada pod.
+    headless: bool = false,
+    /// Lleva también a los pods que no están listos.
+    unready_too: bool = false,
+    /// Como `80 → 8080`, con el protocolo si no es TCP.
+    ports: Vec<str> = Vec.new(),
+}
+
+struct Ingress {
+    name: str,
+    /// En el orden de las reglas, sin repetir; al final, el de por defecto.
+    backends: Vec<Backend>,
+}
+
+/// Un Service al que se llega por `host` y `path`. Sin `host` propio es `*`, y sin `path`, vacío.
+@derive(std.Eq)
+struct Backend {
+    host: str,
+    path: str = "",
+    service: str,
+    port: str = "",
+}
+
+fn parse_services(json: str) -> Vec<Service> fails { ParseError } {
+    let body: ApiList<ApiService> = decode_list<ApiService>(json)?
+    let services: Vec<Service> = Vec.new()
+    for item in body.items.all {
+        let meta = item.metadata ?? ApiMeta {}
+        let spec = item.spec ?? ApiServiceSpec {}
+        services.push(Service {
+            name: meta.name ?? "",
+            selector: to_labels(spec.selector),
+            kind: spec.r#type ?? "ClusterIP",
+            headless: (spec.clusterIP ?? "") == "None",
+            unready_too: spec.publishNotReadyAddresses ?? false,
+            ports: [port_text(p) for p in spec.ports ?? Vec.new()],
+        })
+    }
+    services
+}
+
+/// `targetPort` puede ser un número o el nombre que le da el contenedor.
+fn port_text(p: ApiServicePort) -> str {
+    let from = "${p.port ?? 0}"
+    let to = if p.targetPort is .Some(word) { word.text.clone() } else { "" }
+    let route = if to == "" || to == from { from } else { "$from → $to" }
+    let protocol = p.protocol ?? "TCP"
+    if protocol == "TCP" { route } else { "$route $protocol" }
+}
+
+fn parse_ingresses(json: str) -> Vec<Ingress> fails { ParseError } {
+    let body: ApiList<ApiIngress> = decode_list<ApiIngress>(json)?
+    let ingresses: Vec<Ingress> = Vec.new()
+    for item in body.items.all { ingresses.push(to_ingress(item)) }
+    ingresses
+}
+
+fn to_ingress(i: ApiIngress) -> Ingress {
+    let meta = i.metadata ?? ApiMeta {}
+    let spec = i.spec ?? ApiIngressSpec {}
+    let backends: Vec<Backend> = Vec.new()
+    for rule in spec.rules ?? Vec.new() {
+        let http = rule.http ?? ApiHttpRule {}
+        for path in http.paths ?? Vec.new() {
+            add_backend(mut backends, rule.host ?? "*", path.path ?? "", path.backend ?? ApiBackend {})
+        }
+    }
+    add_backend(mut backends, "*", "", spec.defaultBackend ?? ApiBackend {})
+    Ingress { name: meta.name ?? "", backends }
+}
+
+/// Añade el Service del backend, si lo tiene y no estaba ya con ese host y esa ruta.
+fn add_backend(mut backends: Vec<Backend>, host: str, path: str, backend: ApiBackend) {
+    let service = backend.service ?? ApiServiceRef {}
+    if service.name is .Some(name) {
+        let port = service.port ?? ApiPortRef {}
+        let number = if port.number is .Some(n) { "$n" } else { port.name ?? "" }
+        let new = Backend { host: host.clone(), path: path.clone(), service: name.clone(), port: number }
+        if !backends.contains(new) { backends.push(new) }
+    }
+}
+
+@derive(std.Json)
+struct ApiService {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiServiceSpec> = .None,
+}
+
+@derive(std.Json)
+struct ApiServiceSpec {
+    r#type: Option<str> = .None,
+    clusterIP: Option<str> = .None,
+    publishNotReadyAddresses: Option<bool> = .None,
+    ports: Option<Vec<ApiServicePort>> = .None,
+    selector: Option<std.Map<str, str>> = .None,
+}
+
+@derive(std.Json)
+struct ApiServicePort {
+    port: Option<u32> = .None,
+    targetPort: Option<ApiWord> = .None,
+    protocol: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct ApiIngress {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiIngressSpec> = .None,
+}
+
+@derive(std.Json)
+struct ApiIngressSpec {
+    rules: Option<Vec<ApiRule>> = .None,
+    defaultBackend: Option<ApiBackend> = .None,
+}
+
+@derive(std.Json)
+struct ApiRule {
+    host: Option<str> = .None,
+    http: Option<ApiHttpRule> = .None,
+}
+
+@derive(std.Json)
+struct ApiHttpRule {
+    paths: Option<Vec<ApiPath>> = .None,
+}
+
+@derive(std.Json)
+struct ApiPath {
+    path: Option<str> = .None,
+    backend: Option<ApiBackend> = .None,
+}
+
+@derive(std.Json)
+struct ApiBackend {
+    service: Option<ApiServiceRef> = .None,
+}
+
+@derive(std.Json)
+struct ApiServiceRef {
+    name: Option<str> = .None,
+    port: Option<ApiPortRef> = .None,
+}
+
+@derive(std.Json)
+struct ApiPortRef {
+    name: Option<str> = .None,
+    number: Option<u32> = .None,
+}

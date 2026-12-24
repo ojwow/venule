@@ -1,0 +1,551 @@
+/// Tests de la conexión, con un `http.Client` de mentira.
+namespace venule
+
+const PODS_URL: str = "http://localhost/api/v1/namespaces/tienda/pods?limit=500&labelSelector=app%3Dpagos-api"
+const SERVICES_URL: str = "http://localhost/api/v1/namespaces/tienda/services?limit=500"
+const INGRESSES_URL: str = "http://localhost/apis/networking.k8s.io/v1/namespaces/tienda/ingresses?limit=500"
+const HPAS_URL: str = "http://localhost/apis/autoscaling/v2/namespaces/tienda/horizontalpodautoscalers?limit=500"
+const DEPLOYS_URL: str = "http://localhost/apis/apps/v1/deployments?limit=500"
+
+const NODES_URL: str = "http://localhost/api/v1/nodes?limit=500"
+const USAGE_URL: str = "http://localhost/apis/metrics.k8s.io/v1beta1/nodes?limit=500"
+const HOME_URL: str = "http://localhost/apis/apps/v1/namespaces/tienda/deployments?limit=500"
+
+const PODS_JSON: str = r#"{"metadata":{},"items":[{"metadata":{"name":"p1"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}}]}"#
+const SERVICES_JSON: str = r#"{"metadata":{},"items":[{"metadata":{"name":"pagos"},"spec":{"selector":{"app":"pagos-api"}}}]}"#
+const INGRESSES_JSON: str = r#"{"metadata":{},"items":[{"metadata":{"name":"tienda"},"spec":{"rules":[{"host":"tienda.com","http":{"paths":[{"backend":{"service":{"name":"pagos"}}}]}}]}}]}"#
+const DENIED_JSON: str = r#"{"kind":"Status","code":403}"#
+
+/// Una lista con un único elemento, `name`, y el token de la página siguiente.
+fn page(name: str, next: str) -> str {
+    let q = "\""
+    "{${q}metadata${q}:{${q}continue${q}:${q}$next${q}},${q}items${q}:[{${q}metadata${q}:{${q}name${q}:${q}$name${q}}}]}"
+}
+
+fn serve(url: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: url.clone() }, status, body)
+}
+
+fn serve_namespace(pods: u16, services: u16, ingresses: u16) needs { http.ClientStubCtrl } {
+    serve(PODS_URL, pods, if pods == 200 { PODS_JSON } else { DENIED_JSON })
+    serve(SERVICES_URL, services, if services == 200 { SERVICES_JSON } else { DENIED_JSON })
+    serve(INGRESSES_URL, ingresses, if ingresses == 200 { INGRESSES_JSON } else { DENIED_JSON })
+    serve(HPAS_URL, 200, r#"{"items":[]}"#)
+}
+
+/// Las direcciones pedidas, en orden. De paso comprueba lo que vale para todas.
+fn requested() -> Vec<str> needs { http.ClientStubCtrl, std.test.Asserts } {
+    let urls: Vec<str> = Vec.new()
+    for r in http.ClientStubCtrl.requests() {
+        assert r.method == .Get
+        assert !r.url.contains("secrets")
+        assert r.timeout.total_ms == 10_000 || r.timeout.total_ms == 5_000
+        assert r.max_response_bytes == 67_108_864
+        urls.push(r.url.clone())
+    }
+    urls
+}
+
+/// Como `requested`, por orden alfabético: las del mapa salen a la vez.
+fn sorted_requests() -> str needs { http.ClientStubCtrl, std.test.Asserts } {
+    let urls = requested()
+    urls.sort()
+    std.text.join(urls, " ")
+}
+
+/// Tarda 200 ms en abrir cada petición.
+layer SlowClient: http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.time.sleep(std.time.millis(200))
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+/// Solo contesta a lo que tenga ruta puesta; lo demás se queda 5 s esperando, salvo que se cancele.
+layer StuckClient: http.Client needs { http.Client, std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        try { http.Client.open(req)? } catch { e => {
+            try { std.tasks.sleep(std.time.millis(5_000))? } catch { std.tasks.Cancelled { .. } => {} }
+            fail e
+        } }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+fn titles(g: Graph) -> str {
+    let out: Vec<str> = Vec.new()
+    for n in g.nodes { if n.title != "" { out.push(n.title.clone()) } }
+    std.text.join(out, " ")
+}
+
+/// Los avisos del mapa.
+fn said(g: Graph) -> str { std.text.join([warning_text(.Es, w) for w in g.warnings], "|") }
+
+/// El error de pedir los deploys, o `.None` si salió bien.
+fn deploys_error() -> Option<KubeError> needs { http.Client } {
+    let only = ""
+    try { let _ = fetch_workloads(.Deployment, "tienda", mut only, 0)?; .None } catch { e => .Some(e) }
+}
+
+fn graph_error(d: Workload) -> Option<KubeError> needs { http.Client, std.tasks.Tasks } {
+    try { let _ = fetch_graph(d)?; .None } catch { e => .Some(e) }
+}
+
+test "messages are the agreed ones" {
+    assert message(.Es, .NoKubectl) == "No encuentro kubectl. Instálalo y vuelve a abrir Venule."
+    assert message(.Es, .NoSetpriv) == "Falta setpriv (paquete util-linux)."
+    assert message(.Es, .NoPrivateDir) == "No puedo crear una carpeta privada para la conexión."
+    assert message(.Es, .NoContext) == "kubectl no tiene ningún clúster activo."
+    assert message(.Es, .Unreachable) == "El clúster no responde."
+    assert message(.Es, KubeError.Forbidden { list: .Ingresses }) == "No tienes permiso para ver Ingress."
+    assert message(.Es, KubeError.NoProxy { detail: "" }) == "kubectl no ha podido abrir la conexión."
+    assert message(.Es, KubeError.NoProxy { detail: "error: no" }) == "kubectl no ha podido abrir la conexión. error: no"
+    assert message(.Es, .Login) == "Tu sesión del clúster ha caducado. Vuelve a iniciarla en la terminal."
+    assert message(.Es, .ProxyGone) == "Se ha cortado la conexión con kubectl. Cierra Venule y vuelve a abrirlo."
+    assert message(.Es, KubeError.Forbidden { list: .CronJobs }) == "No tienes permiso para ver CronJobs."
+    assert message(.Es, KubeError.Missing { list: .NodeUsage }) == "El clúster no ofrece el uso de los nodos."
+    assert message(.Es, .Expired) == "La lista ha cambiado mientras se leía. Vuelve a cargarla."
+    assert message(.Es, .BadData) == "El clúster ha respondido algo que no entiendo."
+}
+
+test "two pages of deploys are joined" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(DEPLOYS_URL, 200, page("uno", "a+b/c="))
+        serve("$DEPLOYS_URL&continue=a%2Bb%2Fc%3D", 200, page("dos", ""))
+        let only = ""
+        let ds = fetch_workloads(.Deployment, "tienda", mut only, 0)?
+        assert ds.len() == 2
+        assert ds[0].name == "uno"
+        assert ds[1].name == "dos"
+        assert requested().len() == 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a repeated continue token is bad data" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(DEPLOYS_URL, 200, page("uno", "t"))
+        serve("$DEPLOYS_URL&continue=t", 200, page("dos", "t"))
+        assert deploys_error() == .Some(.BadData)
+        assert requested().len() == 2
+    }
+}
+
+test "an expired token restarts the list only once" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(DEPLOYS_URL, 200, page("uno", "t"))
+        serve("$DEPLOYS_URL&continue=t", 410, "{}")
+        assert deploys_error() == .Some(.Expired)
+        assert requested().len() == 4
+    }
+}
+
+test "deploy list failures" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Sin ruta, el cliente de mentira falla como si no hubiera conexión.
+        assert deploys_error() == .Some(.Unreachable)
+        serve(DEPLOYS_URL, 403, DENIED_JSON)
+        serve(HOME_URL, 403, DENIED_JSON)
+        assert deploys_error() == .Some(KubeError.Forbidden { list: .Deployments })
+        http.ClientStubCtrl.clear_routes()
+        serve(DEPLOYS_URL, 401, "{}")
+        assert deploys_error() == .Some(.Login)
+        for status in [500u16, 502] {
+            http.ClientStubCtrl.clear_routes()
+            serve(DEPLOYS_URL, status, "getting credentials: exec: executable aws failed with exit code 255\n")
+            assert deploys_error() == .Some(.Login)
+        }
+        http.ClientStubCtrl.clear_routes()
+        serve(DEPLOYS_URL, 404, "{}")
+        assert deploys_error() == .Some(KubeError.Missing { list: .Deployments })
+        http.ClientStubCtrl.clear_routes()
+        serve(DEPLOYS_URL, 503, "{}")
+        assert deploys_error() == .Some(.Unreachable)
+        http.ClientStubCtrl.clear_routes()
+        serve(DEPLOYS_URL, 200, "<html>")
+        assert deploys_error() == .Some(.BadData)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Get, .Any, http.RequestError.Timeout { phase: .Total })
+        assert deploys_error() == .Some(.Unreachable)
+    }
+}
+
+/// Un refresco de la lista: `NOMBRES en ALCANCE`, o el error. `only` pasa de uno al siguiente.
+fn refresh(mut only: str) -> str needs { http.Client } {
+    try {
+        let ds = fetch_workloads(.Deployment, "tienda", mut only, 0)?
+        "${std.text.join([d.name.clone() for d in ds], " ")} en $only"
+    } catch { e => message(.Es, e) }
+}
+
+test "without permission for the whole cluster, the namespace of the context is listed" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let only = ""
+        serve(DEPLOYS_URL, 403, DENIED_JSON)
+        serve(HOME_URL, 200, page("uno", "t"))
+        serve("$HOME_URL&continue=t", 200, page("dos", ""))
+        assert refresh(mut only) == "uno dos en tienda"
+        // La siguiente ya va directa.
+        assert refresh(mut only) == "uno dos en tienda"
+        let next = "$HOME_URL&continue=t"
+        assert std.text.join(requested(), " ") == "$DEPLOYS_URL $HOME_URL $next $HOME_URL $next"
+
+        // Un fallo cualquiera no lo olvida; quedarse sin ese permiso, sí.
+        http.ClientStubCtrl.clear_routes()
+        assert refresh(mut only) == "El clúster no responde."
+        assert only == "tienda"
+        serve(HOME_URL, 403, DENIED_JSON)
+        assert refresh(mut only) == "No tienes permiso para ver Deployments."
+        serve(DEPLOYS_URL, 200, page("todo", ""))
+        assert refresh(mut only) == "todo en "
+    }
+}
+
+test "the namespace is only tried when permission is what is missing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let only = ""
+        serve(HOME_URL, 200, page("uno", ""))
+        serve(DEPLOYS_URL, 401, "{}")
+        assert refresh(mut only) == message(.Es, .Login)
+        http.ClientStubCtrl.clear_routes()
+        serve(DEPLOYS_URL, 403, DENIED_JSON)
+        serve(HOME_URL, 403, DENIED_JSON)
+        assert refresh(mut only) == "No tienes permiso para ver Deployments."
+        assert only == ""
+        assert requested().len() == 3
+    }
+}
+
+test "the map asks only for its namespace" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_namespace(200, 200, 200)
+        let g = fetch_graph(deploy())?
+        assert titles(g) == "tienda.com pagos pagos-api p1"
+        assert g.warnings.len() == 0
+        assert sorted_requests() == "$PODS_URL $SERVICES_URL $HPAS_URL $INGRESSES_URL"
+    }
+}
+
+test "the four lists of the map are requested at once" {
+    provide {
+        std.sys.Clock.Live, std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()), SlowClient,
+    } {
+        serve_namespace(200, 200, 200)
+        let start = std.perf.now_ns()
+        assert titles(fetch_graph(deploy())?) == "tienda.com pagos pagos-api p1"
+        // De una en una serían 800 ms.
+        assert std.perf.now_ns() - start < 400_000_000
+        assert requested().len() == 4
+    }
+}
+
+test "a list that fails cuts the others" {
+    for url in [PODS_URL, SERVICES_URL, INGRESSES_URL] {
+        provide {
+            std.sys.Clock.Live, std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()), StuckClient,
+        } {
+            serve(url, 401, "{}")
+            let start = std.perf.now_ns()
+            assert graph_error(deploy()) == .Some(.Login)
+            // Sin cortarlas, las otras tardarían 5 s.
+            assert std.perf.now_ns() - start < 2_000_000_000
+        }
+    }
+}
+
+test "pages of pods, services and ingresses are joined" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(PODS_URL, 200, page("p0", "t"))
+        serve("$PODS_URL&continue=t", 200, PODS_JSON)
+        serve(SERVICES_URL, 200, page("otro", "t"))
+        serve("$SERVICES_URL&continue=t", 200, SERVICES_JSON)
+        serve(INGRESSES_URL, 200, page("otro", "t"))
+        serve("$INGRESSES_URL&continue=t", 200, INGRESSES_JSON)
+        serve(HPAS_URL, 200, r#"{"items":[]}"#)
+        assert titles(fetch_graph(deploy())?) == "tienda.com pagos pagos-api p0 p1"
+    }
+}
+
+test "no permission for ingress keeps the map" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_namespace(200, 200, 403)
+        let g = fetch_graph(deploy())?
+        assert titles(g) == "pagos pagos-api p1"
+        assert said(g) == "No tienes permiso para ver Ingress."
+        assert (g.blind(.Ingresses) is .Some(_)) && !(g.blind(.Pods) is .Some(_))
+    }
+}
+
+test "no permission for anything still draws the deploy" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_namespace(403, 403, 403)
+        let g = fetch_graph(deploy())?
+        assert titles(g) == "pagos-api"
+        assert said(g) == "No tienes permiso para ver Pods.|No tienes permiso para ver Services.|No tienes permiso para ver Ingress."
+        assert (g.blind(.Pods) is .Some(_)) && (g.blind(.Services) is .Some(_)) && (g.blind(.Ingresses) is .Some(_)) && !(g.blind(.Hpas) is .Some(_))
+    }
+}
+
+/// Las cuatro listas del mapa con estas respuestas; la que lleva 0 no contesta.
+fn serve_map(pods: u16, services: u16, ingresses: u16, hpas: u16) needs { http.ClientStubCtrl } {
+    let all: [(str, u16, str); 4] = [
+        (PODS_URL, pods, PODS_JSON), (SERVICES_URL, services, SERVICES_JSON), (INGRESSES_URL, ingresses, INGRESSES_JSON), (HPAS_URL, hpas, r#"{"items":[]}"#),
+    ]
+    for a in all {
+        if a.1 == 0 {
+            http.ClientStubCtrl.on_error(.Get, http.StubMatch.Url { url: a.0.clone() }, http.RequestError.Timeout { phase: .Total })
+        } else {
+            serve(a.0, a.1, if a.1 == 200 { a.2 } else { "service unavailable" })
+        }
+    }
+}
+
+test "what arrives of a map is drawn, and what does not is said with its reason" {
+    let silent = "El clúster no contesta a esta lista."
+    let cases: Vec<([u16; 4], str, str)> = [
+        ([200, 200, 200, 503], "tienda.com pagos pagos-api p1", "Autoescalado: $silent"),
+        ([200, 200, 0, 200], "pagos pagos-api p1", "Ingress: $silent"),
+        ([503, 200, 200, 200], "tienda.com pagos pagos-api", "Pods: $silent"),
+        ([200, 0, 200, 200], "pagos-api p1", "Services: $silent"),
+        ([200, 404, 200, 200], "pagos-api p1", "El clúster no ofrece Services."),
+        ([0, 200, 503, 0], "pagos pagos-api", "Pods: $silent|Ingress: $silent|Autoescalado: $silent"),
+        // Un clúster que no conoce los Ingress o el autoescalado no tiene ninguno.
+        ([200, 200, 404, 404], "pagos pagos-api p1", ""),
+    ]
+    for c in cases {
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            serve_map(c.0[0], c.0[1], c.0[2], c.0[3])
+            let g = fetch_graph(deploy())?
+            assert titles(g) == c.1 && said(g) == c.2
+            assert g.nodes.count { n => n.kind == .Missing } == (if c.0[0] == 200 { 1 } else { 0 })
+        }
+    }
+}
+
+test "a list with an answer that cannot be read is said too" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(HPAS_URL, 200, "<html>")
+        serve_namespace(200, 200, 200)
+        let g = fetch_graph(deploy())?
+        assert titles(g) == "tienda.com pagos pagos-api p1" && said(g) == "Autoescalado: El clúster ha respondido algo que no entiendo."
+    }
+}
+
+test "a map fails whole only if nothing arrives or the session has expired" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_map(503, 503, 0, 503)
+        assert graph_error(deploy()) == .Some(.Unreachable)
+        // Lo que no se ha pedido no cuenta como que ha llegado.
+        assert graph_error(Workload { kind: .DaemonSet, selector: "", ..deploy() }) == .Some(.Unreachable)
+        http.ClientStubCtrl.clear_routes()
+        serve_map(503, 403, 403, 403)
+        assert graph_error(deploy()) == .Some(.Unreachable)
+        http.ClientStubCtrl.clear_routes()
+        serve_map(200, 401, 200, 200)
+        assert graph_error(deploy()) == .Some(.Login)
+    }
+}
+
+test "what goes around the pods is not waited for as long as them" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_map(200, 200, 200, 200)
+        let _ = fetch_graph(deploy())?
+        for r in http.ClientStubCtrl.requests() { assert r.timeout.total_ms == (if r.url == PODS_URL { REQUEST_MS } else { SIDE_MS }) }
+    }
+}
+
+test "without a selector no pods are requested" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_namespace(200, 200, 200)
+        let d = deploy()
+        d.selector = ""
+        let g = fetch_graph(d)?
+        assert titles(g) == "tienda.com pagos pagos-api"
+        assert said(g) == "Esta carga no tiene selector."
+        assert !(g.blind(.Pods) is .Some(_))
+        assert sorted_requests() == "$SERVICES_URL $HPAS_URL $INGRESSES_URL"
+    }
+}
+
+test "a service of the same name that does not choose the workload is asked for its pods, once" {
+    let url = "http://localhost/api/v1/namespaces/tienda/pods?limit=1&labelSelector=app%3Dpago-api"
+    let answers: Vec<(u16, str, Reach)> = [
+        (200, r#"{"items":[]}"#, .Nothing), (200, PODS_JSON, .Others), (403, DENIED_JSON, .Unsure), (503, "", .Unsure), (200, "<html>", .Unsure),
+        // Una página vacía que dice que hay más no demuestra nada.
+        (200, r#"{"metadata":{"continue":"t"},"items":[]}"#, .Unsure),
+    ]
+    for a in answers {
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            serve_namespace(200, 200, 200)
+            http.ClientStubCtrl.clear_routes()
+            serve(PODS_URL, 200, PODS_JSON)
+            serve(HPAS_URL, 200, r#"{"items":[]}"#)
+            serve(INGRESSES_URL, 200, r#"{"items":[]}"#)
+            serve(SERVICES_URL, 200, r#"{"items":[{"metadata":{"name":"pagos-api"},"spec":{"selector":{"app":"pago-api"}}}]}"#)
+            serve(url, a.0, a.1)
+            let g = fetch_graph(deploy())?
+            assert g.nodes[0].kind == .Service && g.nodes[0].reach == a.2
+            assert requested().len() == 5 && requested()[4] == url
+        }
+    }
+}
+
+test "the hpa of a workload is asked for, except for a daemonset, and a cluster without them has none" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(HPAS_URL, 200, r#"{"items":[{"metadata":{"name":"h"},"spec":{"scaleTargetRef":{"kind":"Deployment","name":"pagos-api"}}}]}"#)
+        serve_namespace(200, 200, 200)
+        assert titles(fetch_graph(deploy())?) == "tienda.com pagos h pagos-api p1"
+        let _ = fetch_graph(Workload { kind: .DaemonSet, ..deploy() })?
+        assert requested().len() == 7
+        http.ClientStubCtrl.clear_routes()
+        serve(HPAS_URL, 404, "{}")
+        serve_namespace(200, 200, 200)
+        assert said(fetch_graph(deploy())?) == ""
+        http.ClientStubCtrl.clear_routes()
+        serve(HPAS_URL, 403, DENIED_JSON)
+        serve_namespace(200, 200, 200)
+        assert said(fetch_graph(deploy())?) == "No tienes permiso para ver Autoescalado."
+    }
+}
+
+test "namespace and selector cannot change the request" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let d = deploy()
+        d.r#namespace = "a/../b?x"
+        d.selector = "app in (a,b),!c&limit=1"
+        let _ = graph_error(d)
+        assert requested().contains("$API/api/v1/namespaces/a%2F..%2Fb%3Fx/pods?limit=500&labelSelector=app%20in%20%28a%2Cb%29%2C%21c%26limit%3D1")
+    }
+}
+
+test "the twenty newest events of a pod" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let items: Vec<str> = Vec.new()
+        for i in 10..32 {
+            let time = "2026-12-23T10:00:${i}Z"
+            items.push(std.text.replace(r#"{"reason":"R","message":"T","lastTimestamp":"T"}"#, "\"T\"", "\"$time\""))
+        }
+        let list = std.text.join(items, ",")
+        let url = "$API/api/v1/namespaces/tienda/events?fieldSelector=involvedObject.kind%3DPod%2CinvolvedObject.name%3Dp1"
+        serve(url, 200, std.text.replace(r#"{"items":[X]}"#, "X", list))
+        let events = fetch_events("tienda", "p1")?
+        assert events.len() == 20
+        assert events[0].at == 1798020031
+        assert events[19].at == 1798020012
+        assert requested()[0] == url
+    }
+}
+
+test "events without permission" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Any, 403, DENIED_JSON)
+        let error: Option<KubeError> = try { let _ = fetch_events("tienda", "p1")?; .None } catch { e => .Some(e) }
+        assert error == .Some(KubeError.Forbidden { list: .Events })
+    }
+}
+
+/// Los nombres de las filas de una lista, y al final de qué namespace son si no son de todos.
+fn names_of(list: ListKind) -> str needs { http.Client } {
+    let only = ""
+    let names: Vec<str> = try {
+        match list {
+            .Deployments => [w.name.clone() for w in fetch_workloads(.Deployment, "tienda", mut only, 0)?],
+            .StatefulSets => [w.name.clone() for w in fetch_workloads(.StatefulSet, "tienda", mut only, 0)?],
+            .DaemonSets => [w.name.clone() for w in fetch_workloads(.DaemonSet, "tienda", mut only, 0)?],
+            .Jobs => [j.name.clone() for j in fetch_jobs("tienda", mut only)?],
+            .CronJobs => [c.name.clone() for c in fetch_cronjobs("tienda", mut only)?],
+            .Hpas => [h.name.clone() for h in fetch_hpas("tienda", mut only)?],
+            .Nodes => [n.name.clone() for n in fetch_nodes()?],
+            .NodeUsage => [u.name.clone() for u in fetch_node_usage()?],
+            _ => Vec.new(),
+        }
+    } catch { e => [message(.Es, e)] }
+    names.push(only)
+    std.text.join(names, " ").trim()
+}
+
+test "each list has its own address, pages and namespace to fall back to" {
+    let lists: Vec<(ListKind, str, str)> = [
+        (.Deployments, "apis/apps/v1", "deployments"),
+        (.StatefulSets, "apis/apps/v1", "statefulsets"),
+        (.DaemonSets, "apis/apps/v1", "daemonsets"),
+        (.Jobs, "apis/batch/v1", "jobs"),
+        (.CronJobs, "apis/batch/v1", "cronjobs"),
+        (.Hpas, "apis/autoscaling/v2", "horizontalpodautoscalers"),
+    ]
+    for l in lists {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let all = "http://localhost/${l.1}/${l.2}?limit=500"
+            let home = "http://localhost/${l.1}/namespaces/tienda/${l.2}?limit=500"
+            serve(all, 200, page("uno", "t"))
+            serve("$all&continue=t", 200, page("dos", ""))
+            assert names_of(l.0) == "uno dos"
+            http.ClientStubCtrl.clear_routes()
+            serve(all, 403, DENIED_JSON)
+            serve(home, 200, page("mio", ""))
+            assert names_of(l.0) == "mio tienda"
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Get, .Any, 403, DENIED_JSON)
+            assert names_of(l.0) == message(.Es, KubeError.Forbidden { list: l.0 })
+        }
+    }
+}
+
+test "nodes and their usage are of the whole cluster, each with its own error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(NODES_URL, 200, page("nodo-1", ""))
+        serve(USAGE_URL, 404, "404 page not found")
+        assert names_of(.Nodes) == "nodo-1"
+        assert names_of(.NodeUsage) == "El clúster no ofrece el uso de los nodos."
+        http.ClientStubCtrl.clear_routes()
+        serve(NODES_URL, 403, DENIED_JSON)
+        serve(USAGE_URL, 200, page("nodo-1", ""))
+        assert names_of(.Nodes) == "No tienes permiso para ver Nodos."
+        assert names_of(.NodeUsage) == "nodo-1"
+    }
+}
+
+test "a metrics-server that is down or hangs does not mean that the cluster is" {
+    let down = "El uso de los nodos no está disponible ahora."
+    let statuses: [u16; 3] = [500, 503, 504]
+    for status in statuses {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            serve(USAGE_URL, status, "service unavailable")
+            assert names_of(.NodeUsage) == down
+            // En cualquier otra lista, sí es el clúster.
+            serve(NODES_URL, status, "service unavailable")
+            assert names_of(.Nodes) == "El clúster no responde."
+        }
+    }
+    // Nadie contesta: que el clúster no responde ya lo dirán las demás listas.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } { assert names_of(.NodeUsage) == down }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(USAGE_URL, 500, "error getting credentials: exec: executable aws failed")
+        assert names_of(.NodeUsage) == message(.Es, .Login)
+    }
+}

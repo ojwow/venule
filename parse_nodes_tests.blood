@@ -1,0 +1,84 @@
+/// Tests de los nodos, su uso y las cantidades de Kubernetes.
+namespace venule
+
+const NODES_JSON: str = r#"{"items":[
+    {"metadata":{"name":"nodo-1","labels":{"kubernetes.io/os":"linux","node-role.kubernetes.io/control-plane":"","node-role.kubernetes.io/etcd":"true"}},
+     "spec":{},"status":{"capacity":{"cpu":"8","memory":"99Gi"},"allocatable":{"cpu":"7800m","memory":"32000000Ki"},"conditions":[{"type":"MemoryPressure","status":"False"},{"type":"Ready","status":"True"}]}},
+    {"metadata":{"name":"nodo-2"},"spec":{"unschedulable":true},"status":{"allocatable":{"cpu":"4","memory":"16Gi"},"conditions":[{"type":"Ready","status":"True"}]}}]}"#
+const USAGE_JSON: str = r#"{"kind":"NodeMetricsList","items":[
+    {"metadata":{"name":"nodo-1"},"usage":{"cpu":"2418000000n","memory":"15360000Ki"}},
+    {"metadata":{"name":"nodo-9"},"usage":{"cpu":"1","memory":"1Gi"}}]}"#
+
+fn percent_text(u: Option<Usage>) -> str {
+    match u { .Some(usage) => "${usage.percent()} %", .None => "sin datos" }
+}
+
+test "nodes: name, roles, size and whether they take pods" {
+    let nodes = parse_nodes(NODES_JSON)?
+    assert "${nodes[0].name} ${std.text.join(nodes[0].roles, ",")} ${nodes[0].cordoned}" == "nodo-1 control-plane,etcd false"
+    // Lo que se puede usar, no lo que tiene la máquina.
+    assert nodes[0].cpu_total == 7800
+    assert nodes[0].memory_total == 32_768_000_000
+    assert nodes[0].health == .Healthy
+    assert nodes[1].roles.len() == 0
+    assert nodes[1].cordoned
+    // Apartar un nodo es a propósito.
+    assert nodes[1].health == .Healthy
+}
+
+test "nodes: without metrics-server there are no percentages" {
+    let nodes = parse_nodes(NODES_JSON)?
+    for n in nodes {
+        assert n.cpu is .None
+        assert n.memory is .None
+    }
+}
+
+test "nodes: each one gets its own usage" {
+    let nodes = parse_nodes(NODES_JSON)?
+    add_usage(mut nodes, parse_node_usage(USAGE_JSON)?.view_of())
+    assert percent_text(nodes[0].cpu) == "31 %"
+    assert percent_text(nodes[0].memory) == "48 %"
+    // De este no ha dicho nada metrics-server.
+    assert percent_text(nodes[1].cpu) == "sin datos"
+    assert percent_text(nodes[1].memory) == "sin datos"
+}
+
+test "nodes: usage that is garbled or has no total is no data" {
+    let nodes = parse_nodes(r#"{"items":[{"metadata":{"name":"a"},"status":{"allocatable":{"cpu":"4"}}}]}"#)?
+    add_usage(mut nodes, parse_node_usage(r#"{"items":[{"metadata":{"name":"a"},"usage":{"cpu":"mucho","memory":"1Gi"}}]}"#)?.view_of())
+    assert nodes[0].cpu is .None
+    assert nodes[0].memory is .None
+}
+
+fn node_problem(conditions: str) -> str fails { ParseError } {
+    let n = parse_nodes(r#"{"items":[{"status":{"conditions":[C]}}]}"#.replace("[C]", conditions))?[0].clone()
+    assert (n.health == .Broken) == (n.problem != "")
+    n.problem
+}
+
+test "nodes: what is wrong with one" {
+    assert node_problem(r#"[{"type":"Ready","status":"True"},{"type":"DiskPressure","status":"False"}]"#)? == ""
+    assert node_problem(r#"[{"type":"Ready","status":"False"}]"#)? == "NotReady"
+    assert node_problem(r#"[{"type":"MemoryPressure","status":"Unknown"},{"type":"Ready","status":"Unknown"}]"#)? == "Unknown"
+    assert node_problem("[]")? == "Unknown"
+    assert node_problem(r#"[{"type":"MemoryPressure","status":"True"},{"type":"Ready","status":"True"}]"#)? == "MemoryPressure"
+    // Si no está listo, lo demás da igual.
+    assert node_problem(r#"[{"type":"MemoryPressure","status":"True"},{"type":"Ready","status":"False"}]"#)? == "NotReady"
+    // Una condición que no es de Kubernetes no se juzga.
+    assert node_problem(r#"[{"type":"Ready","status":"True"},{"type":"KernelDeadlock","status":"True"}]"#)? == ""
+}
+
+test "quantities" {
+    let cases: Vec<(str, f64)> = [
+        ("4", 4.0), ("0.5", 0.5), ("250m", 0.25), ("1500u", 0.0015), ("2418000000n", 2.418), ("2k", 2000.0),
+        ("129M", 129_000_000.0), ("1G", 1_000_000_000.0), ("1Ki", 1024.0), ("16Gi", 17_179_869_184.0),
+        ("1.5Gi", 1_610_612_736.0), ("2Ti", 2_199_023_255_552.0), ("129e6", 129_000_000.0), ("1E3", 1000.0),
+        ("0", 0.0),
+    ]
+    for c in cases {
+        let got = quantity(c.0) ?? -1.0
+        assert std.f64.abs(got - c.1) <= c.1 * 0.000000001
+    }
+    for bad in ["", "Ki", "m", "mucho", "1Xi", "-1", "1 Gi", "NaN", "inf"] { assert quantity(bad) is .None }
+}

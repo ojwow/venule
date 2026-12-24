@@ -1,0 +1,152 @@
+/// Las direcciones que vienen del clúster y cómo se abren en el navegador. Las escribe otra persona, así que
+/// solo se abre la que se puede enseñar entera y dice de verdad a qué sitio va.
+namespace venule
+
+/// Una dirección que se puede abrir. Solo la hace `check_address`.
+@derive(Eq)
+struct Address {
+    /// Lo que recibe el navegador, letra por letra igual que lo que se enseña.
+    url: str,
+    /// El sitio al que va, sin el puerto.
+    host: str,
+}
+
+/// Por qué una dirección no se abre.
+@derive(Copy, Eq)
+enum Refusal { Scheme, Hidden, User, Host, TooLong }
+
+fn refusal(lang: Lang, why: Refusal) -> str {
+    tr(lang, match why {
+        .Scheme => Text.OnlyWebAddresses,
+        .Hidden => .HiddenLetters,
+        .User => .UserInAddress,
+        .Host => .StrangeHost,
+        .TooLong => .AddressTooLong,
+    })
+}
+
+/// Con más letras no cabe entera en su menú.
+const MAX_ADDRESS: u64 = 400
+
+/// Una dirección escrita por otros, si se puede abrir. El sitio sale en minúsculas y en punycode, y lo demás que
+/// no es ASCII, codificado: así dos letras iguales a la vista no pasan por la misma.
+fn check_address(raw: str) -> Result<Address, Refusal> {
+    let text = raw.trim()
+    let start = std.text.ascii_lower_str(text)
+    let scheme = if start.starts_with("https://") { "https://" } else if start.starts_with("http://") { "http://" } else { return .Err(.Scheme) }
+    for c in std.text.chars(text) { if is_hidden(c) { return .Err(.Hidden) } }
+    let rest = text[scheme.len..text.len].clone()
+    let end = rest.len
+    for i in 0..rest.len {
+        let b = std.text.byte(rest, i)
+        // La barra invertida es una barra para los navegadores: el sitio no puede llevarla.
+        if b == '/' || b == '?' || b == '#' || b == '\\' {
+            end = i
+            break
+        }
+    }
+    let place = rest[0..end].clone()
+    let tail = rest[end..rest.len].clone()
+    if place.contains("@") { return .Err(.User) }
+    if tail.starts_with("\\") { return .Err(if tail.contains("@") { .User } else { .Host }) }
+    let .Some((host, port)) = split_port(place) else { return .Err(.Host) }
+    let .Some(shown) = plain_host(host) else { return .Err(.Host) }
+    let url = "$scheme$shown$port${encode_tail(tail)}"
+    if url.len > MAX_ADDRESS { return .Err(.TooLong) }
+    .Ok(Address { url, host: shown })
+}
+
+/// No se ve, o cambia cómo se ve lo de al lado: espacios, letras de control, las que invierten el orden y las
+/// que no ocupan.
+fn is_hidden(c: u32) -> bool {
+    let ranges: [(u32, u32); 17] = [
+        (0, 0x20), (0x7f, 0xa0), (0xad, 0xad), (0x34f, 0x34f), (0x61c, 0x61c), (0x115f, 0x1160), (0x1680, 0x1680), (0x17b4, 0x17b5),
+        (0x180b, 0x180f), (0x2000, 0x200f), (0x2028, 0x202f), (0x205f, 0x206f), (0x3000, 0x3000), (0xfe00, 0xfe0f), (0xfeff, 0xfeff),
+        (0xfff0, 0xffff), (0xe0000, 0xe0fff),
+    ]
+    for r in ranges { if c >= r.0 && c <= r.1 { return true } }
+    c == 0x3164 || c == 0xffa0
+}
+
+/// El sitio y, con los dos puntos delante, su puerto; vacío si no lo lleva.
+fn split_port(place: str) -> Option<(str, str)> {
+    let from: u64 = 0
+    if place.starts_with("[") { from = std.text.find(place, "]") ?? return .None }
+    let at = std.text.find_from(place, ":", from) ?? return .Some((place.clone(), ""))
+    let digits = place[at + 1..place.len].clone()
+    if digits.len == 0 || digits.len > 5 { return .None }
+    let port: u64 = 0
+    for i in 0..digits.len {
+        let b = std.text.byte(digits, i)
+        if b < '0' || b > '9' { return .None }
+        port = port * 10 + (b - '0').to_u64()
+    }
+    if port == 0 || port > 65_535 { .None } else { .Some((place[0..at].clone(), ":$digits")) }
+}
+
+/// El sitio como lo busca el navegador; `.None` si no es un nombre ni una dirección IP.
+fn plain_host(host: str) -> Option<str> {
+    if host.starts_with("[") {
+        if !host.ends_with("]") || std.text.count(host, ":") < 2 { return .None }
+        for i in 1..host.len - 1 {
+            let b = std.text.byte(host, i)
+            if !std.text.is_ascii_hexdigit(b) && b != ':' && b != '.' { return .None }
+        }
+        return .Some(std.text.ascii_lower_str(host))
+    }
+    let .Ok(plain) = try std.url.domain_to_ascii(host) else { return .None }
+    for i in 0..plain.len {
+        let b = std.text.byte(plain, i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' { return .None }
+    }
+    .Some(plain)
+}
+
+/// Lo que va detrás del sitio, con lo que no puede ir en una dirección codificado. También el dólar, que sí puede:
+/// `xdg-open` es un guion, y así no hay nada que ningún intérprete pueda tomar por una orden suya.
+fn encode_tail(tail: str) -> str {
+    let out = ""
+    for i in 0..tail.len {
+        let b = std.text.byte(tail, i)
+        let odd = b >= 128 || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' || b == '{' || b == '|' || b == '}' || b == '^' || b == '\\' || b == '$'
+        if odd {
+            out.push("%${std.text.upper(std.enc.hex_str([b]))}")
+        } else {
+            out.push(tail[i..i + 1])
+        }
+    }
+    out
+}
+
+// Abrir.
+
+/// El programa del escritorio que elige el navegador.
+const OPENER_COMMAND: [str; 1] = ["xdg-open"]
+/// Lo que se le espera. Si sigue en marcha es que él mismo es el navegador.
+const OPENER_NS: u64 = 4_000_000_000
+
+/// Abre `a` con el navegador del usuario. Devuelve qué ha ido mal, si algo.
+fn open_address(a: Address) -> Option<Text> needs { std.sys.Process } { open_with(OPENER_COMMAND, a) }
+
+/// Arranca `command` con la dirección como último argumento, tal cual y sin intérprete de órdenes. No acaba con
+/// Venule: es de quien lo ha pedido.
+fn open_with(command: [str], a: Address) -> Option<Text> needs { std.sys.Process } {
+    let cmd = std.sys.command(command[0])
+    cmd.args = [command[i].clone() for i in 1..command.len]
+    cmd.args.push(a.url.clone())
+    let quiet = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, quiet)? } catch {
+        std.sys.IoError { kind, .. } => return .Some(if kind == .NotFound { .NoXdgOpen } else { .BrowserFailed }),
+    }
+    let ended = try { child.wait_within(OPENER_NS)? } catch { std.sys.IoError { .. } => .None }
+    let failed = ended is .Some(exit) && exit != std.sys.Exit.Code { code: 0 }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        // En Linux no pasa nunca.
+        .Err(kept) => {
+            let std.sys.IoDetachError { child: left, .. } = move kept
+            std.sys.IoChild.abort(move left)
+        },
+    }
+    if failed { .Some(.BrowserFailed) } else { .None }
+}

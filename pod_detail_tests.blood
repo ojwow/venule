@@ -1,0 +1,138 @@
+/// Tests de lo que se sabe de un pod entero: contenedores, condiciones, cierres y eventos.
+namespace venule
+
+const FULL_POD: str = r#"{"metadata":{"name":"pagos-api-7f9c-x7k2p","namespace":"tienda","labels":{"app":"pagos-api"}},
+    "spec":{"nodeName":"nodo-5",
+        "initContainers":[{"name":"migrar","image":"registry.example.com/tienda/migrar:3"},{"name":"registro","image":"fluent-bit:4.0","restartPolicy":"Always"}],
+        "containers":[{"name":"app","image":"registry.example.com/tienda/pagos:2.4.1","resources":{"limits":{"memory":"512Mi","cpu":1},"requests":{"memory":"256Mi","cpu":"250m"}}}]},
+    "status":{"phase":"Running",
+        "conditions":[{"type":"Ready","status":"False","reason":"ContainersNotReady","message":"containers with unready status: [app]","lastTransitionTime":"2026-12-23T09:59:00Z"}],
+        "initContainerStatuses":[{"name":"migrar","ready":true,"restartCount":0,"state":{"terminated":{"exitCode":0,"reason":"Completed","finishedAt":"2026-12-23T08:00:00Z"}}},
+            {"name":"registro","ready":true,"restartCount":0,"state":{"running":{"startedAt":"2026-12-23T08:00:00Z"}}}],
+        "containerStatuses":[{"name":"app","ready":false,"restartCount":58,
+            "state":{"waiting":{"reason":"CrashLoopBackOff","message":"back-off 5m0s restarting failed container=app pod=pagos-api"}},
+            "lastState":{"terminated":{"exitCode":1,"reason":"Error","finishedAt":"2026-12-23T09:59:20Z"}}}]}}"#
+
+fn full_pod(json: str) -> PodDetail fails { ParseError } { parse_pod_details(r#"{"items":[POD]}"#.replace("POD", json))?[0].clone() }
+
+test "a whole pod is read, with its containers, limits, last exit and conditions" {
+    let p = full_pod(FULL_POD)?
+    assert p.row.name == "pagos-api-7f9c-x7k2p" && p.phase == "Running" && p.labels[0].value == "pagos-api"
+    assert std.text.join(["${c.name} ${c.image} ${c.restarts}" for c in p.containers], ", ") == "app pagos:2.4.1 58, migrar migrar:3 0, registro fluent-bit:4.0 0"
+    assert p.containers[1].role == .Init && p.containers[2].role == .Sidecar && p.containers[2].ready
+    let app = p.containers[0]
+    // Una cantidad puede venir como número.
+    assert amounts_text(.Es, app.requests) == "cpu 250m, memory 256Mi" && amounts_text(.Es, app.limits) == "cpu 1, memory 512Mi"
+    let .Some(end) = app.last else { assert false; return }
+    assert ending_words(end) == "Error, exit 1" && end.at == .Some(NOW - 40)
+    assert app.retry_at() == .Some(NOW + 260)
+    let .Some(ready) = p.condition("Ready") else { assert false; return }
+    assert ready.status == "False" && ready.reason == "ContainersNotReady" && ready.since == .Some(NOW - 60)
+    assert p.standing().0 == .Broken && p.standing().1 == "CrashLoopBackOff"
+}
+
+test "a pod without spec, status or states can be read too" {
+    assert full_pod("{}")?.containers.len() == 0
+    let p = full_pod(r#"{"spec":{"containers":[{"name":"app"}]},"status":{"phase":"Pending","conditions":null}}"#)?
+    assert p.containers[0].state is .Unknown && p.containers[0].last is .None
+    assert container_word(p.containers[0]).0 == "-"
+}
+
+test "the wait between restarts is read as kubernetes writes it, or not at all" {
+    assert back_off("back-off 5m0s restarting failed container=app") == .Some(300)
+    assert back_off("back-off 10s restarting failed container") == .Some(10)
+    assert back_off("back-off 1h2m3s restarting") == .Some(3723)
+    for text in ["", "back-off ", "back-off restarting", "Back-off pulling image", "back-off 5x restarting", "back-off 5m0s", "back-off 99999999999999999999s x"] { assert back_off(text) is .None }
+}
+
+/// Un pod en marcha que no está listo desde `lost`: su contenedor arrancó en `started`, tras cerrarse con `exit`.
+fn restarted(restarts: u32, exit: i64, started: i64, lost: i64) -> PodDetail {
+    PodDetail {
+        row: PodRow { name: "p", healthy: false, reason: "NotReady" },
+        containers: [ContainerRow {
+            name: "app", restarts, state: ContainerState.Running { since: .Some(started) },
+            last: if restarts == 0 { .None } else { .Some(Ending { reason: "Error", exit, message: "", at: .Some(started - 1) }) },
+        }],
+        conditions: [Condition { name: "Ready", status: "False", reason: "", message: "", since: .Some(lost) }],
+    }
+}
+
+fn standing_text(p: PodDetail) -> str { "${health_name(p.standing().0)} ${p.standing().1}" }
+
+test "a container that failed once and runs again is starting, and its last exit is said" {
+    let p = restarted(1, 1, NOW, NOW - 1)
+    assert standing_text(p) == "rolling NotReady" && ending_words(p.crash() ?? Ending { reason: "", exit: 0, message: "", at: .None }) == "Error, exit 1"
+    // La primera vez que arranca, o si acabó bien, no hay nada que decir.
+    assert restarted(0, 0, NOW, NOW - 1).crash() is .None && restarted(1, 0, NOW, NOW - 1).crash() is .None
+    let leaving = restarted(1, 1, NOW, NOW - 1)
+    leaving.row.reason = "Terminating"
+    assert standing_text(leaving) == "rolling Terminating" && leaving.crash() is .None
+}
+
+test "three restarts without having been ready are a fault" {
+    // Creado y sin estar listo desde entonces: cuentan todos.
+    let p = restarted(2, 1, NOW, NOW - 600)
+    p.row.created_at = NOW - 602
+    assert p.never_ready() && standing_text(p) == "rolling NotReady"
+    p.containers[0].restarts = 3
+    assert standing_text(p) == "broken Error" && p.crash() is .None
+    // Esperó un nodo mucho rato: cuenta desde que lo tuvo.
+    p.row.created_at = NOW - 9000
+    assert !p.never_ready()
+    p.conditions.push(Condition { name: "PodScheduled", status: "True", reason: "", message: "", since: .Some(NOW - 601) })
+    assert p.never_ready()
+    // Uno de arranque, igual.
+    let first = restarted(3, 1, NOW, NOW - 600)
+    first.row.reason = "PodInitializing"
+    first.row.created_at = NOW - 600
+    first.containers[0].role = .Init
+    assert standing_text(first) == "broken Error"
+}
+
+/// Lo que se dice de un contenedor en mapas seguidos. Cada parte: los reinicios que lleva y desde cuándo no está listo su
+/// pod, en segundos antes de `NOW`; -1 si lo está.
+fn watched_as(steps: [(u32, i64)]) -> str {
+    let memory: Vec<Watched> = Vec.new()
+    let out: Vec<str> = Vec.new()
+    for x in steps {
+        let p = restarted(x.0, 1, NOW, NOW - x.1)
+        if x.1 < 0 {
+            p.row = PodRow { name: "p", healthy: true, reason: "" }
+            p.containers[0].ready = true
+            p.conditions[0].status = "True"
+        }
+        let all: Vec<PodDetail> = [p]
+        memory = watch_restarts(mut all, memory)
+        out.push(health_name(all[0].standing().0))
+    }
+    std.text.join(out, " ")
+}
+
+test "a pod that was ready is broken only when three restarts have been seen since" {
+    // Los 40 de antes no dicen nada de ahora.
+    assert watched_as([(40, 90)]) == "rolling"
+    assert watched_as([(40, -1), (41, 90), (42, 90), (43, 90)]) == "healthy rolling rolling broken"
+    // Se abrió cuando ya fallaba: cuentan los que se ven desde entonces.
+    assert watched_as([(41, 90), (43, 90), (44, 90)]) == "rolling rolling broken"
+    // Entre medias volvió a estar listo: se empieza de cero, se haya visto o no.
+    assert watched_as([(41, 90), (43, -1), (44, 30), (45, 30)]) == "rolling healthy rolling rolling"
+    assert watched_as([(41, 90), (44, 30)]) == "rolling rolling"
+}
+
+test "a pod that fits no node says so and is not broken" {
+    let p = full_pod(r#"{"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable"}]}}"#)?
+    assert standing_text(p) == "rolling Unschedulable"
+    assert standing_text(full_pod(r#"{"status":{"phase":"Pending"}}"#)?) == "rolling Pending"
+}
+
+test "equal events are one, with the count of the cluster and their first and last time" {
+    let json = r#"{"items":[
+        {"reason":"BackOff","message":"Back-off","type":"Warning","count":50,"firstTimestamp":"2026-12-23T06:00:00Z","lastTimestamp":"2026-12-23T09:59:00Z"},
+        {"reason":"Pulled","message":"Ya estaba","type":"Normal","lastTimestamp":"2026-12-23T09:30:00Z","firstTimestamp":"2026-12-23T09:30:00Z"},
+        {"reason":"BackOff","message":"Back-off","type":"Warning","eventTime":"2026-12-23T08:00:00Z","series":{"count":7,"lastObservedTime":"2026-12-23T09:59:50Z"}},
+        {"reason":"BackOff","message":"Back-off","type":"Warning","lastTimestamp":"2026-12-23T09:00:00Z"},
+        {"reason":"BackOff","message":"Otra cosa","type":"Warning","count":0,"lastTimestamp":"2026-12-23T09:10:00Z"}]}"#
+    let all = group_events(parse_events(json)?)
+    assert std.text.join(["${e.reason} ${e.message} x${e.count} ${NOW - e.at} ${NOW - e.first}" for e in all], "|")
+        == "BackOff Back-off x58 10 14400|Pulled Ya estaba x1 1800 1800|BackOff Otra cosa x1 3000 $NOW"
+}

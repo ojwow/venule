@@ -1,0 +1,152 @@
+/// Tests de los colores y de la letra, sin ventana.
+namespace venule
+
+/// Contraste de WCAG entre dos colores opacos. Los de `ui` ya vienen en lineal.
+fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let x = luminance(a) + 0.05
+    let y = luminance(b) + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+test "contrast is the one of WCAG" {
+    let black = ui.Color.from_rgb(0, 1.0)
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    assert contrast(black, white) > 20.99 && contrast(white, black) < 21.01
+    assert contrast(white, white) == 1.0
+}
+
+test "every text reads at AA on every surface it is drawn on, in both themes" {
+    for dark in [true, false] {
+        let t = Theme.of(dark)
+        let inks: Vec<ui.Color> = [t.ink, t.muted, t.bad, t.mid, t.ok]
+        let surfaces: Vec<ui.Color> = [t.bg, t.sur]
+        for ink in inks {
+            for under in surfaces { assert contrast(ink, under) >= 4.5 }
+        }
+        let side_inks: Vec<ui.Color> = [t.side_ink, t.side_muted]
+        let side_surfaces: Vec<ui.Color> = [t.side, t.side_hover, t.side_on]
+        for ink in side_inks {
+            for under in side_surfaces { assert contrast(ink, under) >= 4.5 }
+        }
+    }
+}
+
+test "both themes have the colours of the prototype" {
+    let d = Theme.of(true)
+    let l = Theme.of(false)
+    assert d.dark && !l.dark
+    assert d.bg == ui.Color.from_rgb(0x1d1c1e, 1.0) && l.bg == ui.Color.from_rgb(0xffffff, 1.0)
+    assert d.side == ui.Color.from_rgb(0x3f0e17, 1.0) && l.side == ui.Color.from_rgb(0x5c121f, 1.0)
+    assert d.status(.Broken) == d.bad && l.status(.Rolling) == l.mid && l.status(.Healthy) == l.ok
+}
+
+
+
+fn strs(items: [str]) -> Vec<str> { [s.clone() for s in items] }
+
+test "fonts are looked for next to the program, then in the repo" {
+    assert font_dirs("/home/ana/.local/bin/venule") == strs(["/home/ana/.local/share/venule/fonts", "assets/fonts"])
+    assert font_dirs("venule") == strs(["assets/fonts"])
+    assert font_dirs("") == strs(["assets/fonts"])
+}
+
+test "the repo has every font and its licence" {
+    provide { std.sys.SystemFs } {
+        for file in FONT_FILES { assert find_font(font_dirs(""), file) == .Some("assets/fonts/$file") }
+        assert find_font(font_dirs(""), "no-existe.ttf") is .None
+        let notice = std.sys.Fs.read_text("NOTICE") ?? ""
+        for licence in ["OFL-AtkinsonHyperlegibleNext.txt", "OFL-AtkinsonHyperlegibleMono.txt"] {
+            assert notice.contains("assets/fonts/$licence")
+            assert (std.sys.Fs.read_text("assets/fonts/$licence") ?? "").contains("SIL OPEN FONT LICENSE Version 1.1")
+        }
+    }
+}
+
+test "without the fonts the system ones are used" {
+    let f = Faces.system()
+    assert f.text == ui.FACE_REGULAR && f.strong == ui.FACE_SEMIBOLD && f.mono == ui.FACE_MONO
+}
+
+test "the portal's answer is read, and a strange one is not guessed" {
+    assert scheme_of("(<<uint32 1>>,)\n") == .Some(true)
+    assert scheme_of("(<<uint32 2>>,)\n") == .Some(false)
+    assert scheme_of("(<<uint32 0>>,)\n") == .Some(false)
+    assert scheme_of("") is .None
+    assert scheme_of("Error: no hay portal") is .None
+}
+
+test "the last theme of the system is remembered" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/venule-tema-${std.sys.Process.pid()}"
+        assert last_scheme("$dir/a/b") is .None
+        remember_scheme("$dir/a/b", false)
+        assert last_scheme("$dir/a/b") == .Some(false)
+        remember_scheme("$dir/a/b", true)
+        assert last_scheme("$dir/a/b") == .Some(true)
+        std.sys.Fs.write_atomic("$dir/a/b/$SCHEME_FILE", "otra cosa")?
+        assert last_scheme("$dir/a/b") is .None
+        // Sin carpeta donde guardarlo no pasa nada.
+        remember_scheme("", true)
+        assert last_scheme("") is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "venule keeps its things in the state folder of the user" {
+    assert state_dir_of("/x/estado", "/home/ana") == "/x/estado/venule"
+    assert state_dir_of("", "/home/ana") == "/home/ana/.local/state/venule"
+    // Una ruta relativa no vale.
+    assert state_dir_of("estado", "/home/ana") == "/home/ana/.local/state/venule"
+    assert state_dir_of("", "") == ""
+}
+
+test "the digits of the bundled font are all as wide" {
+    provide { std.sys.SystemFs } {
+        for file in ["AtkinsonHyperlegibleNext-400.ttf", "AtkinsonHyperlegibleNext-600.ttf"] {
+            let widths = digit_widths(std.sys.Fs.read("assets/fonts/$file")?)
+            for w in widths { assert w > 0 && w == widths[0] }
+        }
+    }
+}
+
+fn be16(b: Vec<u8>, at: u64) -> u64 { b[at].to_u64() * 256 + b[at + 1].to_u64() }
+
+fn be32(b: Vec<u8>, at: u64) -> u64 { be16(b, at) * 65536 + be16(b, at + 2) }
+
+/// Dónde empieza una tabla de un TTF.
+fn table(b: Vec<u8>, name: str) -> u64 {
+    for i in 0..be16(b, 4) {
+        let at = 12 + i * 16
+        if std.text.from_utf8_lossy(b[at..at + 4]) == name { return be32(b, at + 8) }
+    }
+    0
+}
+
+/// Lo que avanza cada cifra, del 0 al 9, con la tabla `cmap` de formato 4.
+fn digit_widths(b: Vec<u8>) -> [u64; 10] {
+    let out: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let cmap = table(b, "cmap")
+    let hmtx = table(b, "hmtx")
+    let wide = be16(b, table(b, "hhea") + 34)
+    for t in 0..be16(b, cmap + 2) {
+        let sub = cmap + be32(b, cmap + 4 + t * 8 + 4)
+        if be16(b, sub) != 4 { continue }
+        let count = be16(b, sub + 6) / 2
+        for d in 0..10u64 {
+            let code = 48 + d
+            for k in 0..count {
+                let start = be16(b, sub + 16 + 2 * count + 2 * k)
+                if be16(b, sub + 14 + 2 * k) < code || start > code { continue }
+                let delta = be16(b, sub + 16 + 4 * count + 2 * k)
+                let offset_at = sub + 16 + 6 * count + 2 * k
+                let offset = be16(b, offset_at)
+                let glyph = if offset == 0 { code } else { be16(b, offset_at + offset + 2 * (code - start)) }
+                out[d] = be16(b, hmtx + 4 * std.num.min((glyph + delta) % 65536, wide - 1))
+                break
+            }
+        }
+    }
+    out
+}

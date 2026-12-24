@@ -1,0 +1,182 @@
+/// Las listas de Jobs y de CronJobs.
+namespace venule
+
+fn job_columns() -> Vec<Column> {
+    [
+        Column { title: .Name, min: 150.0, share: 3.0 },
+        Column { title: .Namespace, min: 96.0, share: 1.0 },
+        Column { title: .Status, min: 128.0, share: 0.6 },
+        Column { title: .Completions, min: 100.0, align: .Right, drop: 2 },
+        Column { title: .Took, min: 104.0, align: .Right, drop: 3, big_first: true },
+        Column { title: .Ended, min: 114.0, share: 0.4 },
+        Column { title: .FromCronJob, min: 110.0, share: 1.5, drop: 1 },
+    ]
+}
+
+/// Su estado con las palabras de Kubernetes, que no se traducen, y cuántos pods le han fallado.
+fn job_word(j: JobRow) -> str {
+    match j.state {
+        .Running => "Running",
+        .Complete => "Complete",
+        .Suspended => "Suspended",
+        .Failed => if j.failed == 0 { "Failed" } else if j.failed == 1 { "Failed, 1 pod" } else { "Failed, ${j.failed} pods" },
+    }
+}
+
+/// Los segundos que ha durado, o que lleva; `.None` si no ha empezado o no se sabe cuándo acabó.
+fn JobRow.took(j: JobRow, now: i64) -> Option<i64> {
+    let .Some(start) = j.started_at else { return .None }
+    let end = match j.state {
+        .Running => now,
+        _ => j.ended_at?,
+    }
+    .Some(std.num.max(end - start, 0))
+}
+
+fn took_text(s: State, j: JobRow) -> str {
+    if j.took(s.now()) is .Some(secs) { duration(s.lang, secs) } else { "" }
+}
+
+impl TableRow for JobRow {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    fn state(r: Self) -> Health { r.health }
+    fn image(r: Self) -> str { r.image.clone() }
+    fn sort_key(r: Self, column: Text, now: i64) -> SortKey {
+        match column {
+            .Namespace => SortKey.Words(r.r#namespace.clone()),
+            .Status => state_key(r.health, job_word(r)),
+            .Completions => SortKey.Number(share_of(r.succeeded, r.completions)),
+            .Took => match r.took(now) { .Some(n) => SortKey.Number(n), .None => .Unknown },
+            .Ended => age_key(r.ended_at),
+            .FromCronJob => if r.cron == "" { .Unknown } else { SortKey.Words(r.cron.clone()) },
+            _ => SortKey.Words(r.name.clone()),
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        match column {
+            .Name => cell(mut v, key, clean(r.name), w, t.strong(TEXT_PT), ink, .Left),
+            .Namespace => text_cell(mut v, t, key, clean(r.r#namespace), w, ink, .Left),
+            .Status => status_cell(mut v, t, key, r.health, job_word(r), w, ink),
+            .Completions => text_cell(mut v, t, key, "${r.succeeded}/${r.completions}", w, ink, .Right),
+            .Took => text_cell(mut v, t, key, took_text(s, r), w, ink, .Right),
+            .Ended => text_cell(mut v, t, key, ago_text(s, r.ended_at), w, ink, .Left),
+            _ => text_cell(mut v, t, key, clean(r.cron), w, ink, .Left),
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        let state = job_word(r)
+        [
+            Field { name: tr(s.lang, .Status), value: if r.reason == "" { state } else { "$state: ${clean(r.reason)}" } },
+            Field { name: tr(s.lang, .Completions), value: fill(tr(s.lang, .FinishedOf), ["${r.succeeded}", "${r.completions}"]) },
+            Field { name: tr(s.lang, .FailedPods), value: "${r.failed}" },
+            Field { name: tr(s.lang, .Started), value: ago_text(s, r.started_at) },
+            Field { name: tr(s.lang, .Ended), value: ago_text(s, r.ended_at) },
+            Field { name: tr(s.lang, .Took), value: took_text(s, r) },
+            Field { name: tr(s.lang, .Image), value: clean(r.image) },
+            Field { name: tr(s.lang, .FromCronJob), value: if r.cron == "" { tr(s.lang, .NoOwner) } else { clean(r.cron) } },
+        ]
+    }
+}
+
+fn cron_columns() -> Vec<Column> {
+    [
+        Column { title: .Name, min: 130.0, share: 2.0 },
+        Column { title: .Namespace, min: 92.0, share: 0.8 },
+        Column { title: .LastResult, min: 134.0, share: 0.4 },
+        Column { title: .Schedule, min: 186.0, share: 3.0 },
+        Column { title: .LastRun, min: 114.0, drop: 2 },
+        Column { title: .NextRun, min: 114.0, drop: 1 },
+        Column { title: .Active, min: 84.0, drop: 3 },
+    ]
+}
+
+fn cron_word(lang: Lang, c: CronRow) -> str {
+    match c.health {
+        .Broken => "Failed",
+        .Rolling => "Running",
+        .Healthy => if c.last_at is .None { tr(lang, .NeverRun) } else { "Complete" },
+    }
+}
+
+/// El horario con palabras y, detrás, como está escrito; solo lo escrito si no hay palabras exactas.
+fn schedule_text(lang: Lang, c: CronRow) -> str {
+    let words = cron_words(lang, c.schedule)
+    if words == "" { clean(c.schedule) } else { "$words (${clean(c.schedule)})" }
+}
+
+/// Cuándo le toca. Se calcula al leer la lista: si ya ha pasado de sobra, es que no se está leyendo y no vale.
+fn CronRow.coming(c: CronRow, now: i64) -> Option<i64> {
+    let .Some(at) = c.next_at else { return .None }
+    if now - at > 60 { .None } else { .Some(at) }
+}
+
+fn next_run_text(s: State, c: CronRow) -> str { if c.coming(s.now()) is .Some(at) { until(s.lang, at, s.now()) } else { "" } }
+
+impl TableRow for CronRow {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    fn name(r: Self) -> str { r.name.clone() }
+    fn state(r: Self) -> Health { r.health }
+    fn image(r: Self) -> str { r.image.clone() }
+    fn sort_key(r: Self, column: Text, now: i64) -> SortKey {
+        match column {
+            .Namespace => SortKey.Words(r.r#namespace.clone()),
+            .LastResult => state_key(r.health, cron_word(.En, r)),
+            .Schedule => SortKey.Words(r.schedule.clone()),
+            .LastRun => age_key(r.last_at),
+            .NextRun => if r.coming(now) is .Some(at) { SortKey.Number(at) } else { .Unknown },
+            .Active => SortKey.Number(if r.suspended { 1 } else { 0 }),
+            _ => SortKey.Words(r.name.clone()),
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        match column {
+            .Name => cell(mut v, key, clean(r.name), w, t.strong(TEXT_PT), ink, .Left),
+            .Namespace => text_cell(mut v, t, key, clean(r.r#namespace), w, ink, .Left),
+            .LastResult => if r.last_at is .None && r.health == .Healthy {
+                text_cell(mut v, t, key, cron_word(s.lang, r), w, t.muted, .Left)
+            } else {
+                status_cell(mut v, t, key, r.health, cron_word(s.lang, r), w, ink)
+            },
+            .Schedule => draw_schedule(r, s, mut v, key, w, ink),
+            .LastRun => text_cell(mut v, t, key, ago_text(s, r.last_at), w, ink, .Left),
+            .NextRun => text_cell(mut v, t, key, next_run_text(s, r), w, ink, .Left),
+            _ => text_cell(mut v, t, key, if r.suspended { "Suspended" } else { tr(s.lang, .Yes) }, w, if r.suspended { t.muted } else { ink }, .Left),
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        [
+            Field { name: tr(s.lang, .LastResult), value: cron_word(s.lang, r) },
+            Field { name: tr(s.lang, .Schedule), value: schedule_text(s.lang, r) },
+            Field { name: tr(s.lang, .TimeZone), value: if r.time_zone == "" { tr(s.lang, .ClusterZone) } else { clean(r.time_zone) } },
+            Field { name: tr(s.lang, .LastRun), value: ago_text(s, r.last_at) },
+            Field { name: tr(s.lang, .LastSuccess), value: ago_text(s, r.last_ok_at) },
+            Field { name: tr(s.lang, .NextRun), value: if r.suspended { "Suspended" } else if r.coming(s.now()) is .None { tr(s.lang, .UnknownRun) } else { next_run_text(s, r) } },
+            Field { name: tr(s.lang, .RunningJobs), value: "${r.active}" },
+            Field { name: tr(s.lang, .Image), value: clean(r.image) },
+            Field { name: tr(s.lang, .Active), value: if r.suspended { "Suspended" } else { tr(s.lang, .Yes) } },
+        ]
+    }
+}
+
+/// Las palabras y, si cabe, la expresión en letra de ancho fijo. Si no hay palabras o no caben, solo ella.
+/// Al desplegar la fila salen las dos.
+fn draw_schedule(r: CronRow, s: State, mut v: ui.View<Msg>, key: str, w: f32, ink: ui.Color) {
+    let t = s.theme
+    let words = cron_words(s.lang, r.schedule)
+    let raw = clean(r.schedule)
+    let mono = t.mono(SMALL_PT)
+    let words_w = std.f32.ceil(v.measure_text(words, t.font(TEXT_PT))) + 1.0
+    if words == "" || words_w > w {
+        cell(mut v, key, raw, w, mono, ink, .Left)
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed(w), gap: 10.0, align: .Center }) { mut v =>
+        cell(mut v, "words", words, words_w, t.font(TEXT_PT), ink, .Left)
+        let left = w - words_w - 10.0
+        // A medias, una expresión no dice nada.
+        if v.measure_text(raw, mono) <= left { cell(mut v, "raw", raw, left, mono, t.muted, .Left) }
+    }
+}

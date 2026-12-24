@@ -1,0 +1,602 @@
+/// Los iconos del prototipo. Se pintan una vez al abrir, a su tamaño exacto, y luego cada uno es
+/// una imagen: dibujarlos no cuesta nada por fotograma.
+namespace venule
+
+@derive(Copy, Eq)
+enum IconKind {
+    Brand,
+    Latido, Deployments, StatefulSets, DaemonSets, Pods, Jobs, CronJobs, Hpas, Logs,
+    Nodes, Namespaces,
+    Events, Versions,
+    /// Un evento de aviso.
+    Alert,
+    Operators, Helm, OwnResources,
+    /// Los de estado: bien, en marcha y roto.
+    Check, Turning, Cross,
+    ChevronDown, ChevronRight,
+    /// Una réplica lista, como un contenedor del color de su tipo de carga, y el hueco de una que falta.
+    DeploymentReplica, StatefulSetReplica, DaemonSetReplica, MissingReplica,
+    /// La letra incluida no trae flechas.
+    ArrowUp, ArrowDown, ArrowRight,
+}
+
+/// De qué color va un icono.
+@derive(Copy, Eq)
+enum Tone {
+    /// El de su tipo de recurso.
+    Own,
+    /// En el menú: normal, en la sección abierta y apagado.
+    Side, SideOn, SideMuted,
+    Ink, Muted,
+    Bad, Mid, Ok,
+}
+
+/// Un icono pintado: `size` es su ancho en puntos.
+@derive(Copy, Eq)
+struct IconKey {
+    kind: IconKind,
+    size: u32,
+    tone: Tone,
+}
+
+@derive(Copy)
+struct Icon {
+    key: IconKey,
+    image: ui.ImageId,
+}
+
+/// Todos los que se usan. Uno que no esté aquí no se dibuja.
+fn icon_set() -> Vec<IconKey> {
+    let out: Vec<IconKey> = [
+        IconKey { kind: .Brand, size: 27, tone: .Side },
+        IconKey { kind: .Check, size: 15, tone: .Ok },
+        IconKey { kind: .Turning, size: 15, tone: .Mid },
+        IconKey { kind: .Cross, size: 15, tone: .Bad },
+        IconKey { kind: .Alert, size: 15, tone: .Mid },
+        IconKey { kind: .Alert, size: 15, tone: .Muted },
+        IconKey { kind: .ChevronDown, size: 10, tone: .SideMuted },
+        IconKey { kind: .ChevronRight, size: 10, tone: .SideMuted },
+        IconKey { kind: .ChevronDown, size: 10, tone: .Ink },
+        IconKey { kind: .ChevronDown, size: 10, tone: .Muted },
+        IconKey { kind: .ChevronRight, size: 10, tone: .Muted },
+        IconKey { kind: .ArrowUp, size: 12, tone: .Ink },
+        IconKey { kind: .ArrowDown, size: 12, tone: .Ink },
+        IconKey { kind: .ArrowUp, size: 12, tone: .Mid },
+        IconKey { kind: .ArrowRight, size: 12, tone: .Muted },
+        IconKey { kind: .Check, size: 12, tone: .Side },
+    ]
+    let sections: [IconKind; 14] = [
+        .Latido, .Deployments, .StatefulSets, .DaemonSets, .Pods, .Jobs, .CronJobs, .Hpas, .Operators, .Helm, .OwnResources, .Logs, .Events, .Versions,
+    ]
+    for kind in sections {
+        out.push(IconKey { kind, size: 22, tone: .Side })
+        out.push(IconKey { kind, size: 22, tone: .SideOn })
+        out.push(IconKey { kind, size: 26, tone: .Own })
+    }
+    // Los grupos de Latido.
+    for kind in [IconKind.Deployments, .StatefulSets, .DaemonSets, .CronJobs, .Nodes, .Namespaces] { out.push(IconKey { kind, size: 22, tone: .Own }) }
+    // Los pods del mapa.
+    out.push(IconKey { kind: .Pods, size: 18, tone: .Own })
+    out.push(IconKey { kind: .Pods, size: 18, tone: .Muted })
+    out.push(IconKey { kind: .ChevronRight, size: 10, tone: .Ink })
+    for kind in [IconKind.DeploymentReplica, .StatefulSetReplica, .DaemonSetReplica] { out.push(IconKey { kind, size: REPLICA_W, tone: .Own }) }
+    out.push(IconKey { kind: .MissingReplica, size: REPLICA_W, tone: .Bad })
+    out
+}
+
+/// Dibuja un icono. Ocupa un número par de puntos para que, centrado en una fila de alto par, no
+/// quede entre dos píxeles.
+fn draw_icon(mut v: ui.View<Msg>, t: Theme, key: str, kind: IconKind, size: u32, tone: Tone) {
+    let wanted = IconKey { kind, size, tone }
+    let (w, h) = icon_box(kind, size)
+    let found = t.icons.find { i => i.key == wanted }
+    let image = match found {
+        .Some(icon) => icon.image,
+        .None => ui.ImageId.none(),
+    }
+    v.image(key, ui.Size { w: w.to_f32(), h: h.to_f32() }, image)
+}
+
+const REPLICA_W: u32 = 16
+const REPLICA_H: u32 = 10
+
+/// Lo que ocupa un icono. Todos son cuadrados menos las réplicas.
+fn icon_box(kind: IconKind, size: u32) -> (u32, u32) {
+    match kind {
+        .DeploymentReplica | .StatefulSetReplica | .DaemonSetReplica | .MissingReplica => (REPLICA_W, REPLICA_H),
+        _ => (size + size % 2, size + size % 2),
+    }
+}
+
+/// El icono de un estado y su color.
+fn draw_status(mut v: ui.View<Msg>, t: Theme, key: str, h: Health) {
+    match h {
+        .Broken => draw_icon(mut v, t, key, .Cross, 15, .Bad),
+        .Rolling => draw_icon(mut v, t, key, .Turning, 15, .Mid),
+        .Healthy => draw_icon(mut v, t, key, .Check, 15, .Ok),
+    }
+}
+
+/// Pinta todos los iconos en los colores del tema, que no tenía o tenía otros.
+fn load_icons(mut sh: ui.Window, mut t: Theme) needs { ui.WindowHost } {
+    let scale = match sh.window_display() {
+        .Some(d) => std.f32.clamp(d.scale, 1.0, 4.0),
+        .None => 1.0,
+    }
+    let old = std.mem.take(mut t.icons)
+    let set = icon_set()
+    for i in 0..set.len() {
+        let (rgba, w, h) = paint_icon(t, set[i], scale)
+        let image = if i < old.len() { old[i].image } else { ui.ImageId.none() }
+        t.icons.push(Icon { key: set[i], image: sh.replace_image(image, rgba.view_of(), w, h) })
+    }
+}
+
+/// Los dos colores de un icono: el de la figura y el de lo que va encima de ella.
+fn tone_inks(t: Theme, kind: IconKind, tone: Tone) -> (ui.Color, ui.Color) {
+    let over = t.bg.with_alpha(0.75)
+    match tone {
+        .Own => (match kind {
+            .StatefulSets | .StatefulSetReplica | .Nodes | .Helm => t.steel,
+            .Operators | .OwnResources => t.plum,
+            .DaemonSets | .DaemonSetReplica | .Hpas => t.teal,
+            .Logs | .Versions => t.sage,
+            .Jobs | .CronJobs | .Namespaces | .Events => t.ochre,
+            _ => t.rust,
+        }, over),
+        .Side => (if kind == .Brand { rgb(0xffffff) } else { rgb(0xfbe9ec) }, t.side),
+        .SideOn => (rgb(0xfbe9ec), t.side_on),
+        .SideMuted => (t.side_muted, t.side),
+        .Ink => (t.ink, over),
+        .Muted => (t.muted, over),
+        .Bad => (t.bad, over),
+        .Mid => (t.mid, over),
+        .Ok => (t.ok, over),
+    }
+}
+
+// Las figuras, con los números del prototipo.
+
+/// Una línea de puntos. Si está cerrada, el último se une con el primero.
+struct Contour {
+    points: Vec<(f32, f32)>,
+    closed: bool = false,
+}
+
+struct Shape {
+    contours: Vec<Contour>,
+    /// Grosor del trazo; 0 si la figura va rellena.
+    width: f32 = 0.0,
+    /// El trazo acaba recto y no redondo.
+    butt: bool = false,
+    /// Va encima, en el segundo color.
+    over: bool = false,
+}
+
+fn filled(move contours: Vec<Contour>) -> Shape { Shape { contours } }
+
+fn stroked(path: str, width: f32) -> Shape { Shape { contours: read_path(path), width } }
+
+/// Los trazos de los tipos de recurso: el de la figura y el de lo que lleva encima.
+fn line(path: str) -> Shape { stroked(path, 2.0) }
+
+fn detail(path: str) -> Shape { Shape { over: true, ..stroked(path, 1.6) } }
+
+/// Un trazo de esquinas y puntas rectas, como los de estado.
+fn flat(path: str, width: f32) -> Shape { Shape { butt: true, ..stroked(path, width) } }
+
+/// Un contenedor con `bars` listones.
+fn container(mut out: Vec<Shape>, x: f32, y: f32, w: f32, h: f32, bars: u32) {
+    out.push(filled(rect(x, y, w, h, 1.0)))
+    let lines: Vec<Contour> = Vec.new()
+    for i in 1..bars + 1 {
+        let at = x + w * i.to_f32() / (bars + 1).to_f32()
+        lines.append_move(rect(at - 0.65, y + 1.6, 1.3, h - 3.2, 0.0))
+    }
+    out.push(Shape { over: true, ..filled(move lines) })
+}
+
+/// Las figuras de un icono y el lado del cuadrado en el que están dibujadas.
+fn icon_shapes(kind: IconKind) -> (Vec<Shape>, f32) {
+    let out: Vec<Shape> = Vec.new()
+    let side: f32 = match kind {
+        .Brand => 128.0,
+        .Alert | .Check | .Turning | .Cross | .DeploymentReplica | .StatefulSetReplica | .DaemonSetReplica | .MissingReplica | .ArrowUp | .ArrowDown | .ArrowRight => 16.0,
+        .ChevronDown | .ChevronRight => 10.0,
+        _ => 24.0,
+    }
+    match kind {
+        .Brand => {
+            out.push(filled(read_path("M64 116C44 100 10 76 10 45 10 28 23 15 39 15c11 0 20 6 25 15 5-9 14-15 25-15 16 0 29 13 29 30 0 31-34 55-54 71z")))
+            out.push(Shape { contours: ellipse(64.0, 59.0, 15.0, 15.0), width: 7.0, over: true })
+            out.push(Shape { over: true, ..stroked("M64 34v50M39 59h50M46 41l36 36M82 41L46 77", 7.0) })
+        },
+        .Latido => out.push(line("M2 13h5l2.5-7 4 12 2.5-5h6")),
+        .Deployments => {
+            container(mut out, 2.0, 3.0, 14.0, 7.5, 3)
+            container(mut out, 2.0, 12.5, 20.0, 8.5, 5)
+        },
+        .StatefulSets => {
+            out.push(filled(read_path("M4 6v12c0 1.9 3.6 3 8 3s8-1.1 8-3V6z")))
+            out.push(filled(ellipse(12.0, 6.0, 8.0, 3.0)))
+            out.push(detail("M4 6c0 1.7 3.6 3 8 3s8-1.3 8-3M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"))
+        },
+        .DaemonSets => {
+            for i in 0..3u64 { container(mut out, 1.5 + 7.5 * i.to_f32(), 6.0, 6.0, 8.0, 1) }
+            out.push(line("M2 18.5h20"))
+        },
+        .Pods => {
+            out.push(filled(rect(4.0, 4.0, 16.0, 17.0, 1.0)))
+            out.push(detail("M12 5v15M8.5 7v11M15.5 7v11M7 13h3M14 13h3"))
+        },
+        .Logs => {
+            out.push(filled(rect(3.0, 3.0, 18.0, 18.0, 1.5)))
+            out.push(detail("M6.5 8h8M6.5 12h11M6.5 16h6"))
+        },
+        .Jobs => {
+            out.push(line("M12 2v5M8 11l4-4 4 4"))
+            container(mut out, 3.0, 11.5, 18.0, 9.5, 4)
+        },
+        .CronJobs => {
+            out.push(filled(ellipse(12.0, 12.0, 9.5, 9.5)))
+            out.push(Shape { over: true, ..stroked("M12 6.5V12l3.8 2.5", 2.2) })
+        },
+        .Hpas => {
+            container(mut out, 2.0, 14.0, 8.0, 7.0, 2)
+            out.push(line("M17 21V6M12.5 10.5L17 6l4.5 4.5"))
+        },
+        .Nodes => {
+            out.push(filled(rect(5.0, 2.0, 14.0, 20.0, 1.5)))
+            out.push(detail("M8 6h8M8 10h8M8 14h5M15.5 18.5h.1"))
+        },
+        .Namespaces => {
+            out.push(filled(read_path("M2 5h7l2 3h11v12H2z")))
+            out.push(detail("M2 11h20"))
+        },
+        .Events => {
+            out.push(filled(read_path("M12 3a6 6 0 0 0-6 6v5l-2 3.5h16L18 14V9a6 6 0 0 0-6-6z")))
+            out.push(line("M10 20.5h4"))
+        },
+        .Versions => out.push(line("M4.5 15a8 8 0 1 0 0-6M4 4v5h5M12 8v4.5l3 2")),
+        .Alert => {
+            out.push(Shape { contours: read_path("M8 2L14.5 13.5H1.5z"), width: 1.6 })
+            out.push(flat("M8 6v4M8 11v1.4", 1.6))
+        },
+        .Operators => {
+            out.push(filled(read_path("M12 3l1.6 2.7 3.1-.5.3 3.1 2.9 1.2-1.4 2.8 1.4 2.8-2.9 1.2-.3 3.1-3.1-.5L12 21.6l-1.6-2.7-3.1.5-.3-3.1-2.9-1.2 1.4-2.8-1.4-2.8L7 8.3l.3-3.1 3.1.5z")))
+            out.push(Shape { over: true, ..filled(ellipse(12.0, 12.3, 3.4, 3.4)) })
+        },
+        .Helm => {
+            out.push(Shape { contours: ellipse(12.0, 12.0, 6.0, 6.0), width: 2.0 })
+            out.push(stroked("M12 1.5v21M1.5 12h21M4.6 4.6l14.8 14.8M19.4 4.6L4.6 19.4", 1.7))
+        },
+        .OwnResources => out.push(filled(read_path("M3 9h5a2.5 2.5 0 1 1 4 0h4v4a2.5 2.5 0 1 1 0 4v4H3z"))),
+        .DeploymentReplica | .StatefulSetReplica | .DaemonSetReplica => {
+            out.push(filled(rect(0.0, 0.0, 16.0, 10.0, 1.0)))
+            out.push(Shape { over: true, ..flat("M4 2v6M8 2v6M12 2v6", 1.2) })
+        },
+        .MissingReplica => out.push(Shape { contours: dashes([(0.75, 0.75), (15.25, 0.75), (15.25, 9.25), (0.75, 9.25)], 2.5, 2.0), width: 1.3, butt: true }),
+        .Check => out.push(flat("M2.5 8.5l3.5 3.5 7.5-8", 2.0)),
+        .Turning => out.push(flat("M13.5 8A5.5 5.5 0 1 1 11.5 3.7M12 .8v3.4H8.6", 1.8)),
+        .Cross => out.push(flat("M3 3l10 10M13 3L3 13", 2.2)),
+        .ChevronDown => out.push(flat("M1 3l4 4 4-4", 1.5)),
+        .ChevronRight => out.push(flat("M3 1l4 4-4 4", 1.5)),
+        .ArrowUp => out.push(flat("M8 14V3M3.5 7.5L8 3l4.5 4.5", 1.8)),
+        .ArrowDown => out.push(flat("M8 2v11M3.5 8.5L8 13l4.5-4.5", 1.8)),
+        .ArrowRight => out.push(flat("M2 8h11M8.5 3.5L13 8l-4.5 4.5", 1.8)),
+    }
+    (out, side)
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Contour> {
+    if r == 0.0 {
+        return [Contour { points: [(x, y), (x + w, y), (x + w, y + h), (x, y + h)], closed: true }]
+    }
+    let points: Vec<(f32, f32)> = Vec.new()
+    let corners: [(f32, f32); 4] = [(x + w - r, y + h - r), (x + r, y + h - r), (x + r, y + r), (x + w - r, y + r)]
+    for c in 0..4u64 {
+        for i in 0..5u64 {
+            let (sin, cos) = std.f32.sin_cos((c * 4 + i).to_f32() * PI / 8.0)
+            points.push((corners[c].0 + r * cos, corners[c].1 + r * sin))
+        }
+    }
+    [Contour { points, closed: true }]
+}
+
+/// Los trozos de una raya discontinua que da la vuelta a `corners`.
+fn dashes(corners: Vec<(f32, f32)>, on: f32, off: f32) -> Vec<Contour> {
+    let out: Vec<Contour> = Vec.new()
+    // Lo que queda del trozo o del hueco por el que se va.
+    let left = on
+    let drawing = true
+    for i in 0..corners.len() {
+        let (ax, ay) = corners[i]
+        let (bx, by) = corners[(i + 1) % corners.len()]
+        let len = std.f32.abs(bx - ax) + std.f32.abs(by - ay)
+        let (dx, dy) = ((bx - ax) / len, (by - ay) / len)
+        let at: f32 = 0.0
+        while at < len {
+            let end = std.f32.min(at + left, len)
+            if drawing { out.push(Contour { points: [(ax + dx * at, ay + dy * at), (ax + dx * end, ay + dy * end)] }) }
+            left -= end - at
+            at = end
+            if left <= 0.001 {
+                drawing = !drawing
+                left = if drawing { on } else { off }
+            }
+        }
+    }
+    out
+}
+
+fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<Contour> {
+    let points: Vec<(f32, f32)> = Vec.new()
+    for i in 0..48u64 {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() * PI / 24.0)
+        points.push((cx + rx * cos, cy + ry * sin))
+    }
+    [Contour { points, closed: true }]
+}
+
+const PI: f32 = 3.14159265
+
+// Leer un camino de SVG.
+
+/// Lee el atributo `d` de un `path`: las órdenes que usan estos iconos, que son M, L, H, V, C, S, A
+/// y Z, en mayúscula o minúscula.
+fn read_path(text: str) -> Vec<Contour> {
+    let p = Pen { text: text.clone() }
+    let order: u8 = 0
+    loop {
+        p.skip_spaces()
+        if p.at >= text.len { break }
+        let c = std.text.byte(text, p.at)
+        if is_letter(c) {
+            order = c
+            p.at += 1
+        }
+        p.draw(order)
+        // Tras el primer punto, los que siguen sin letra son líneas.
+        if order == 'M' { order = 'L' }
+        if order == 'm' { order = 'l' }
+    }
+    p.finish(false)
+    move p.done
+}
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Por dónde va la lectura y dónde está la pluma.
+struct Pen {
+    text: str,
+    at: u64 = 0,
+    done: Vec<Contour> = Vec.new(),
+    points: Vec<(f32, f32)> = Vec.new(),
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    /// Dónde empezó el tramo, que es adonde vuelve al cerrarlo.
+    start_x: f32 = 0.0,
+    start_y: f32 = 0.0,
+    /// El segundo tirador de la última curva, para `S`.
+    grip_x: f32 = 0.0,
+    grip_y: f32 = 0.0,
+}
+
+fn Pen.skip_spaces(mut p: Pen) {
+    while p.at < p.text.len && (std.text.byte(p.text, p.at) == ' ' || std.text.byte(p.text, p.at) == ',') { p.at += 1 }
+}
+
+/// El número siguiente. Acaba donde empieza otro: en un signo o en un segundo punto.
+fn Pen.number(mut p: Pen) -> f32 {
+    p.skip_spaces()
+    let sign: f32 = 1.0
+    if p.at < p.text.len && std.text.byte(p.text, p.at) == '-' {
+        sign = -1.0
+        p.at += 1
+    }
+    let n: f32 = 0.0
+    let unit: f32 = 0.0
+    while p.at < p.text.len {
+        let c = std.text.byte(p.text, p.at)
+        if c == '.' && unit == 0.0 {
+            unit = 1.0
+        } else if c >= '0' && c <= '9' {
+            n = n * 10.0 + (c - '0').to_f32()
+            unit *= 10.0
+        } else { break }
+        p.at += 1
+    }
+    sign * (if unit > 1.0 { n / unit } else { n })
+}
+
+fn Pen.go(mut p: Pen, x: f32, y: f32) {
+    p.x = x
+    p.y = y
+    p.points.push((x, y))
+}
+
+fn Pen.finish(mut p: Pen, closed: bool) {
+    let points = std.mem.take(mut p.points)
+    if points.len() > 1 { p.done.push(Contour { points, closed }) }
+}
+
+fn Pen.draw(mut p: Pen, order: u8) {
+    let relative = order >= 'a'
+    let bx = if relative { p.x } else { 0.0 }
+    let by = if relative { p.y } else { 0.0 }
+    // Tras cerrar un tramo, la pluma sigue desde su principio.
+    if p.points.len() == 0 && order != 'M' && order != 'm' && order != 'Z' && order != 'z' { p.points.push((p.x, p.y)) }
+    match order {
+        'M' | 'm' => {
+            p.finish(false)
+            p.go(bx + p.number(), by + p.number())
+            p.start_x = p.x
+            p.start_y = p.y
+        },
+        'L' | 'l' => p.go(bx + p.number(), by + p.number()),
+        'H' | 'h' => p.go(bx + p.number(), p.y),
+        'V' | 'v' => p.go(p.x, by + p.number()),
+        'C' | 'c' => {
+            let (ax, ay) = (bx + p.number(), by + p.number())
+            p.curve(ax, ay, bx, by)
+        },
+        // El primer tirador es el reflejo del anterior.
+        'S' | 's' => p.curve(2.0 * p.x - p.grip_x, 2.0 * p.y - p.grip_y, bx, by),
+        'A' | 'a' => p.arc(bx, by),
+        _ => {
+            p.finish(true)
+            p.x = p.start_x
+            p.y = p.start_y
+            // Una orden que no se conoce no puede dejar la lectura parada.
+            if order != 'Z' && order != 'z' { p.at = p.text.len }
+        },
+    }
+}
+
+/// Una curva cuyo primer tirador ya se ha leído.
+fn Pen.curve(mut p: Pen, ax: f32, ay: f32, bx: f32, by: f32) {
+    let (gx, gy) = (bx + p.number(), by + p.number())
+    let (ex, ey) = (bx + p.number(), by + p.number())
+    let (sx, sy) = (p.x, p.y)
+    for i in 1..17u64 {
+        let k = i.to_f32() / 16.0
+        let j = 1.0 - k
+        let (a, b, c, d) = (j * j * j, 3.0 * j * j * k, 3.0 * j * k * k, k * k * k)
+        p.go(a * sx + b * ax + c * gx + d * ex, a * sy + b * ay + c * gy + d * ey)
+    }
+    p.grip_x = gx
+    p.grip_y = gy
+}
+
+/// Un arco de circunferencia. El giro de los ejes se lee y no se usa: aquí los dos radios son iguales.
+fn Pen.arc(mut p: Pen, bx: f32, by: f32) {
+    let r = p.number()
+    let _ = p.number()
+    let _ = p.number()
+    let large = p.number() != 0.0
+    let sweep = p.number() != 0.0
+    let (ex, ey) = (bx + p.number(), by + p.number())
+    let (dx, dy) = ((ex - p.x) / 2.0, (ey - p.y) / 2.0)
+    let half2 = dx * dx + dy * dy
+    if half2 == 0.0 { return }
+    // El centro está en la perpendicular por el medio, a un lado o al otro.
+    let k = std.f32.sqrt(std.f32.max(r * r / half2 - 1.0, 0.0)) * (if large == sweep { -1.0 } else { 1.0 })
+    let (cx, cy) = (p.x + dx - k * dy, p.y + dy + k * dx)
+    let from = std.f32.atan2(p.y - cy, p.x - cx)
+    let turn = std.f32.atan2(ey - cy, ex - cx) - from
+    if sweep && turn < 0.0 { turn += 2.0 * PI }
+    if !sweep && turn > 0.0 { turn -= 2.0 * PI }
+    let radius = std.f32.max(r, std.f32.sqrt(half2))
+    for i in 1..25u64 {
+        let (sin, cos) = std.f32.sin_cos(from + turn * i.to_f32() / 24.0)
+        p.go(cx + radius * cos, cy + radius * sin)
+    }
+}
+
+// Pintar.
+
+/// La imagen de un icono, en RGBA sin premultiplicar, con su ancho y su alto en píxeles.
+fn paint_icon(t: Theme, key: IconKey, scale: f32) -> (Vec<u8>, u64, u64) {
+    let (shapes, view) = icon_shapes(key.kind)
+    let (box_w, box_h) = icon_box(key.kind, key.size)
+    let (w, h) = ((box_w.to_f32() * scale + 0.5).to_u64(), (box_h.to_f32() * scale + 0.5).to_u64())
+    let zoom = key.size.to_f32() * scale / view
+    // El que sobra en los de tamaño impar se reparte arriba y abajo; por la izquierda no se mueve.
+    let down = if box_w == box_h { (h.to_f32() - key.size.to_f32() * scale) / 2.0 } else { 0.0 }
+    let placed = [place(s, zoom, 0.0, down) for s in shapes]
+    let (face, over) = tone_inks(t, key.kind, key.tone)
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let c = Blend {}
+            for s in placed {
+                let k = coverage(s, x.to_f32() + 0.5, y.to_f32() + 0.5)
+                if k > 0.0 { c.add(if s.over { over } else { face }, k) }
+            }
+            c.push_to(mut out)
+        }
+    }
+    (out, w, h)
+}
+
+fn place(s: Shape, zoom: f32, dx: f32, dy: f32) -> Shape {
+    let contours = [Contour { points: [(p.0 * zoom + dx, p.1 * zoom + dy) for p in c.points], closed: c.closed } for c in s.contours]
+    Shape { contours, width: s.width * zoom, butt: s.butt, over: s.over }
+}
+
+/// Un píxel a medio pintar: color premultiplicado, de 0 a 255 como lo mezcla un navegador.
+@derive(Copy)
+struct Blend {
+    r: f32 = 0.0,
+    g: f32 = 0.0,
+    b: f32 = 0.0,
+    a: f32 = 0.0,
+}
+
+fn Blend.add(mut c: Blend, ink: ui.Color, k: f32) {
+    let a = ink.a * k
+    c.r = c.r * (1.0 - a) + ui.linear_to_srgb_u8(ink.r).to_f32() * a
+    c.g = c.g * (1.0 - a) + ui.linear_to_srgb_u8(ink.g).to_f32() * a
+    c.b = c.b * (1.0 - a) + ui.linear_to_srgb_u8(ink.b).to_f32() * a
+    c.a = c.a * (1.0 - a) + a
+}
+
+fn Blend.push_to(c: Blend, mut out: Vec<u8>) {
+    let k = if c.a > 0.0 { 1.0 / c.a } else { 0.0 }
+    let parts: [f32; 4] = [c.r * k, c.g * k, c.b * k, c.a * 255.0]
+    for x in parts { out.push(std.f32.min(x + 0.5, 255.0).to_u8()) }
+}
+
+/// Qué parte del píxel con centro en (`x`, `y`) tapa la figura, por lo lejos que está su borde.
+fn coverage(s: Shape, x: f32, y: f32) -> f32 {
+    if s.width > 0.0 {
+        let far: f32 = 1.0e9
+        for c in s.contours { far = std.f32.min(far, c.edge_distance(x, y, s.width / 2.0, s.butt)) }
+        return std.f32.clamp(0.5 - far, 0.0, 1.0)
+    }
+    // Las partes de una figura rellena no se pisan, así que se suman.
+    let total: f32 = 0.0
+    for c in s.contours {
+        let edge = c.edge_distance(x, y, 0.0, false)
+        total += std.f32.clamp(if c.contains(x, y) { 0.5 + edge } else { 0.5 - edge }, 0.0, 1.0)
+    }
+    std.f32.min(total, 1.0)
+}
+
+/// Distancia de (`x`, `y`) al borde de un trazo de medio grosor `half`; negativa por dentro.
+fn Contour.edge_distance(c: Contour, x: f32, y: f32, half: f32, butt: bool) -> f32 {
+    let best: f32 = 1.0e9
+    let n = c.points.len()
+    let count = if c.closed { n } else { n - 1 }
+    for i in 0..count {
+        let (ax, ay) = c.points[i]
+        let (bx, by) = c.points[(i + 1) % n]
+        let (dx, dy) = (bx - ax, by - ay)
+        let len = std.f32.sqrt(dx * dx + dy * dy)
+        if len == 0.0 { continue }
+        let along = ((x - ax) * dx + (y - ay) * dy) / len
+        let aside = std.f32.abs((x - ax) * dy - (y - ay) * dx) / len
+        let past = std.f32.max(-along, along - len)
+        let is_end = butt && !c.closed && ((along < len / 2.0 && i == 0) || (along >= len / 2.0 && i + 1 == count))
+        let d = if is_end {
+            std.f32.max(past, aside - half)
+        } else if past > 0.0 {
+            std.f32.sqrt(past * past + aside * aside) - half
+        } else {
+            aside - half
+        }
+        best = std.f32.min(best, d)
+    }
+    best
+}
+
+fn Contour.contains(c: Contour, x: f32, y: f32) -> bool {
+    let inside = false
+    let n = c.points.len()
+    for i in 0..n {
+        let (ax, ay) = c.points[i]
+        let (bx, by) = c.points[(i + 1) % n]
+        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) { inside = !inside }
+    }
+    inside
+}

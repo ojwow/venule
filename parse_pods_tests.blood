@@ -1,0 +1,66 @@
+/// Tests de lo que se lee de cada pod para su lista: de quién es, qué tiene listo y cuándo se reinició.
+namespace venule
+
+fn one_pod(json: str) -> PodRow fails { ParseError } {
+    parse_pods(r#"{"items":[POD]}"#.replace("POD", json))?[0].clone()
+}
+
+/// De quién es un pod con estas etiquetas y estos dueños.
+fn owner_text(labels: str, owners: str) -> str fails { ParseError } {
+    let p = one_pod(r#"{"metadata":{"labels":LABELS,"ownerReferences":OWNERS}}"#.replace("LABELS", labels).replace("OWNERS", owners))?
+    "${p.owner_kind} ${p.owner}"
+}
+
+test "a pod of a deployment is known by the hash of its replicaset" {
+    let hash = r#"{"app":"web","pod-template-hash":"7d4b9c8f6d"}"#
+    let set = r#"[{"kind":"ReplicaSet","name":"web-7d4b9c8f6d","controller":true}]"#
+    assert owner_text(hash, set)? == "Deployment web"
+    // El nombre del Deployment también puede llevar guiones y hasta el mismo hash.
+    assert owner_text(hash, r#"[{"kind":"ReplicaSet","name":"web-7d4b9c8f6d-7d4b9c8f6d"}]"#)? == "Deployment web-7d4b9c8f6d"
+    // Sin la etiqueta, o si no es el final del nombre, el ReplicaSet no es de un Deployment.
+    assert owner_text(r#"{"app":"web"}"#, set)? == "ReplicaSet web-7d4b9c8f6d"
+    assert owner_text(r#"{"pod-template-hash":"9c8f6d"}"#, set)? == "ReplicaSet web-7d4b9c8f6d"
+    assert owner_text(r#"{"pod-template-hash":""}"#, r#"[{"kind":"ReplicaSet","name":"web-"}]"#)? == "ReplicaSet web-"
+    assert owner_text(hash, r#"[{"kind":"ReplicaSet","name":"-7d4b9c8f6d"}]"#)? == "ReplicaSet -7d4b9c8f6d"
+}
+
+test "any other pod is of whoever controls it, or of nobody" {
+    assert owner_text("{}", r#"[{"kind":"StatefulSet","name":"redis","controller":true}]"#)? == "StatefulSet redis"
+    assert owner_text("{}", r#"[{"kind":"Nota","name":"x"},{"kind":"Job","name":"copia-29411","controller":true}]"#)? == "Job copia-29411"
+    assert owner_text("{}", r#"[{"kind":"Nota","name":"x","controller":false}]"#)? == "Nota x"
+    assert owner_text("{}", "[]")? == " "
+    assert owner_text("null", "null")? == " "
+}
+
+test "ready containers count sidecars, and not the ones that only start it" {
+    let p = one_pod(r#"{"spec":{"containers":[{"name":"app","image":"registry.example.com/tienda/web:8.0.0"},{"name":"proxy","image":"envoy:1"}],
+        "initContainers":[{"name":"migra","image":"a"},{"name":"registro","image":"b","restartPolicy":"Always"}]},
+        "status":{"phase":"Running","initContainerStatuses":[{"name":"migra","ready":true,"restartCount":7},{"name":"registro","ready":true,"restartCount":2}],
+        "containerStatuses":[{"name":"app","ready":true,"restartCount":1},{"name":"proxy","ready":false}]}}"#)?
+    assert "${p.ready}/${p.containers} ${p.restarts} ${p.image}" == "2/3 3 web:8.0.0"
+    // Aún no ha llegado a ningún nodo: no hay estados, pero se sabe cuántos lleva.
+    let waiting = one_pod(r#"{"spec":{"containers":[{"name":"a"},{"name":"b"}]},"status":{"phase":"Pending"}}"#)?
+    assert "${waiting.ready}/${waiting.containers}" == "0/2"
+}
+
+test "the last restart is the newest of its containers" {
+    let p = one_pod(r#"{"metadata":{"creationTimestamp":"2026-12-23T08:00:00Z"},"status":{"phase":"Running","containerStatuses":[
+        {"restartCount":58,"lastState":{"terminated":{"finishedAt":"2026-12-23T09:00:00Z"}}},
+        {"restartCount":1,"lastState":{"terminated":{"finishedAt":"2026-12-23T08:30:00Z"}}},{"restartCount":0}]}}"#)?
+    assert p.restarts == 59 && p.restarted_at == .Some(NOW - 3600) && p.created_at == NOW - 7200
+    // El clúster ya no guarda cuándo fue.
+    let old = one_pod(r#"{"status":{"containerStatuses":[{"restartCount":3}]}}"#)?
+    assert old.restarts == 3 && old.restarted_at is .None
+}
+
+test "a pod that finished well is told apart from one that runs" {
+    assert one_pod(r#"{"status":{"phase":"Succeeded"}}"#)?.finished
+    let running = one_pod(r#"{"status":{"phase":"Running","containerStatuses":[{"ready":true}]}}"#)?
+    assert running.healthy && !running.finished
+    assert !one_pod(r#"{"status":{"phase":"Failed"}}"#)?.finished
+}
+
+test "restarts that do not fit together stay at the most that can be said" {
+    let p = one_pod(r#"{"metadata":{"name":"a"},"status":{"containerStatuses":[{"restartCount":2147483647},{"restartCount":2147483647},{"restartCount":2147483647}]}}"#)?
+    assert p.restarts == 4_294_967_295
+}

@@ -1,0 +1,437 @@
+/// La tabla de todas las listas, en pantalla: el filtro, los títulos que ordenan, las filas que se ven y las
+/// teclas. Lo que cambia va en mensajes; el orden y las medidas están en `table.blood`.
+namespace venule
+
+const FILTER_W: f32 = 221.0
+/// Lo que queda por encima y por debajo del texto de una fila para el marco del foco.
+const ROW_SPARE: f32 = 4.0
+/// La flecha de la columna ordenada, con su hueco.
+const ARROW_W: f32 = 16.0
+/// Lo que pide como poco la flecha de desplegar.
+const ARROW_ROOM: f32 = 20.0
+/// Una línea de una fila desplegada, el hueco de debajo de todas y lo que ocupan sus nombres.
+const FIELD_H: f32 = 22.0
+const FOLD_PAD: f32 = 12.0
+const FIELD_NAME_W: f32 = 170.0
+/// Con más ancho, los renglones largos se leen mal.
+const FIELD_MAX_W: f32 = 760.0
+/// Lo más que pide una columna por un texto largo.
+const WANT_MAX_W: f32 = 320.0
+
+fn filter_id() -> ui.Id { body_id().child("head").child("filter") }
+
+/// La identidad en la ventana de una fila, para darle el foco.
+fn row_id(key: str) -> ui.Id { body_id().child("rows").child(key) }
+
+fn title_id(column: Text) -> ui.Id { body_id().child("columns").child("titles").child(title_key(column)) }
+
+fn title_key(column: Text) -> str { "title-${std.arena.Ordinal.index(column)}" }
+
+/// Una pantalla que es una lista. `items` es todo lo que ha llegado y `more`, que el clúster tiene más.
+fn draw_table<T: TableRow>(s: State, mut v: ui.View<Msg>, area: Area, items: [T], columns: Vec<Column>, more: bool) {
+    let t = s.theme
+    let info = s.list_info(s.route.lists()[0])
+    // Las filas que se despliegan llevan una flecha delante, que en el margen de una ventana estrecha no cabe.
+    let lead = if items.len > 0 && TableRow.unfolds(items[0]) { std.f32.max(area.pad, ARROW_ROOM) } else { area.pad }
+    let room = area.w - lead - area.pad
+    // Con una sola columna no hace falta decir cómo se llama, y los eventos llevan una línea de filtros debajo del título.
+    let titled = columns.len() > 1
+    let height = area.h - TITLE_TOP - TITLE_H - TITLE_GAP - (if titled { COLUMNS_H } else { 0.0 }) - (if s.route == .Events { EVENTS_BAR_H } else { 0.0 })
+    // Las filas se colocan al llegar los datos y al tocar algo: aquí ya están en su orden.
+    let count = s.table.rows.len()
+    let widths = column_widths(asking(s, mut v, columns), room)
+    let fold: Vec<FieldText> = Vec.new()
+    if s.table.index_of(s.table.unfolded) is .Some(i) {
+        let row = s.table.rows[i]
+        // Si en su columna no cabe, aquí se lee entero.
+        let name = clean(name_of(row.key))
+        if columns[0].title == .Name && v.measure_text(name, t.strong(TEXT_PT)) > widths[0] {
+            fold.push(field_text(mut v, t, Field { name: tr(s.lang, .Name), value: name }, room))
+        }
+        // La que ya no existe conserva lo que decía: así las de debajo no se mueven.
+        let fields = if row.gone { s.table.last_fields.clone() } else { TableRow.fields(items[row.at.to_u64()], s) }
+        for f in fields { fold.push(field_text(mut v, t, f, room)) }
+    }
+    let spot = Spot { scroll: 0.0, height, fold: fold_height(fold) }
+    let span = s.table.span(spot)
+    spot.scroll = span.clamp(s.table.spot.scroll)
+    if s.table.follow && s.table.index_of(s.table.selected) is .Some(i) { spot.scroll = span.reveal(i, spot.scroll) }
+    let entry = if count == 0 { Msg.Focus(page_id(s.route)) } else { focus_row(s.table, entry_row(s.table, span, spot.scroll), span, spot) }
+
+    draw_table_head(s, mut v, t, area, info, items.len, more, entry)
+    if s.route == .Events { draw_events_bar(s, mut v, t, area) }
+    if !s.typing {
+        // Según el teclado, la barra se escribe con mayúsculas o sin ellas.
+        for mods in [ui.Mods {}, ui.Mods { shift: true }] { v.key(.Char { ch: '/' }, mods, Msg.Focus(filter_id())) }
+    }
+    if count == 0 {
+        draw_no_rows(s, mut v, t, area, info, items.len, more)
+        return
+    }
+    // Desde cualquier otro sitio, la flecha abajo entra en la lista.
+    v.key(.Down, ui.Mods {}, entry.clone())
+    if !s.typing { v.key(.Char { ch: 'j' }, ui.Mods {}, entry) }
+    if titled { draw_titles(s, mut v, t, columns, widths, ui.Insets { left: lead, top: 0.0, right: area.pad, bottom: 0.0 }) }
+    // Lo que ya no se actualiza sale apagado.
+    let ink = if info.error.is_some() { t.muted } else { t.ink }
+    let at = span.window(spot.scroll)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.list("rows", ui.Box { h: .Fixed(height), style: clip }, at) { mut v =>
+        for i in at.first..at.end {
+            let row = s.table.rows[i]
+            let look = RowLook {
+                lead, pad: area.pad, row_h: span.row_h, selected: row.key == s.table.selected, unfolded: span.open == .Some(i), fold: spot.fold,
+                unfolds: !row.gone && TableRow.unfolds(items[row.at.to_u64()]),
+                link: if s.route == .Events { event_link(s, s.events.shown[row.at.to_u64()], columns, widths, lead) } else { (0.0, 0.0) },
+            }
+            draw_row(mut v, t, row.key, look, Msg.OpenRow(row.key.clone(), spot, .Mouse), { mut v =>
+                if row.gone {
+                    draw_gone_cells(s, mut v, t, row.key, columns, widths)
+                } else {
+                    for c in 0..columns.len() {
+                        if widths[c] == 0.0 { continue }
+                        TableRow.draw_cell(items[row.at.to_u64()], s, mut v, "cell-$c", columns[c].title, widths[c], ink)
+                        // Sin ancho, pero con su separación: es el hueco doble de `Column.gap`.
+                        if columns[c].align == .Right { v.spacer("gap-$c", .Fixed(0.0), .Fixed(0.0)) }
+                    }
+                }
+            }, { mut v => if look.unfolded { draw_fold(mut v, t, fold, if row.gone { t.muted } else { t.ink }) } })
+            v.on_input { move e => row_input(e, s.table, i, span, spot, look) }
+        }
+    }
+}
+
+/// Las columnas con lo que piden sus textos; la ordenada, además, con sitio para su flecha.
+fn asking(s: State, mut v: ui.View<Msg>, columns: Vec<Column>) -> Vec<Column> {
+    let t = s.theme
+    let out = columns.clone()
+    for c in mut out {
+        for l in s.table.longest {
+            if l.column != c.title { continue }
+            let font = if c.title == .Object { t.font(TEXT_PT) } else { t.strong(TEXT_PT) }
+            for text in l.texts {
+                c.want = std.f32.max(c.want, std.f32.min(std.f32.ceil(v.measure_text(text, font)) + 2.0, WANT_MAX_W))
+            }
+        }
+        if s.table.sort is .Some(sort) && sort.column == c.title {
+            c.min = std.f32.max(c.min, std.f32.ceil(v.measure_text(column_title(s, c.title), t.font(TEXT_PT))) + 1.0 + ARROW_W)
+        }
+    }
+    out
+}
+
+/// Por dónde se entra en la lista: la fila del usuario si se ve y, si no, la primera entera.
+fn entry_row(t: Table, span: Span, scroll: f32) -> u64 {
+    if t.index_of(t.selected) is .Some(i) && span.top(i) >= scroll && span.top(i) + span.row_h <= scroll + span.height { return i }
+    span.first_whole(scroll)
+}
+
+/// Pasa el teclado a la fila `i`.
+fn focus_row(t: Table, i: u64, span: Span, spot: Spot) -> Msg {
+    Msg.FocusRow(t.rows[i].key.clone(), Spot { scroll: span.reveal(i, spot.scroll), ..spot })
+}
+
+/// El nombre de la sección, cuántas filas hay y el filtro.
+fn draw_table_head(s: State, mut v: ui.View<Msg>, t: Theme, area: Area, info: ListInfo, total: u64, more: bool, entry: Msg) {
+    let section = s.route.section()
+    let shown = s.table.rows.len()
+    // Cuántas hay de verdad, aunque ahora se vean las de antes.
+    for row in s.table.rows { if row.gone { shown -= 1 } }
+    shown += s.table.waiting
+    let count = if shown == total { "$total" } else { fill(tr(s.lang, .CountOf), ["$shown", "$total"]) }
+    if s.table.waiting > 0 { count = fill(tr(s.lang, .NotShownYet), [count, "${s.table.waiting}"]) }
+    if more { count = fill(tr(s.lang, .ThereAreMore), [count]) }
+    draw_title(mut v, t, area.pad, section.icon, screen_title(s)) { mut v =>
+        if info.last_ok != 0 {
+            v.spacer("count-gap", .Fixed(16.0), .Fixed(0.0))
+            v.text("count", count, v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.muted) }))
+        }
+        v.space()
+        if s.route == .Objects {
+            draw_leave(s, mut v, t)
+            v.spacer("back-gap", .Fixed(8.0), .Fixed(0.0))
+        }
+        draw_filter(s, mut v, t, entry)
+    }
+}
+
+fn draw_filter(s: State, mut v: ui.View<Msg>, t: Theme, entry: Msg) {
+    // Vacío, el campo enseña su nombre: apagado, para que no parezca escrito.
+    let ink = if s.table.filter == "" { t.muted } else { t.ink }
+    let field = v.style(ui.Style { color: .Some(ink), caret_ink: .Some(t.ink), ..control_style(t, filter_id()) })
+    let spec = ui.FieldSpec { w: .Fixed(FILTER_W), h: .Fixed(CONTROL_H), style: field }
+    v.field("filter", tr(s.lang, .Filter), s.table.filter, spec) { move text => Msg.Filter(move text) }
+    v.on_input { move e => filter_input(e, s, entry) }
+}
+
+/// Escape borra lo escrito y, si no hay nada, sale a `leave`.
+fn filter_input(e: ui.InputEvent, s: State, leave: Msg) -> ui.Reply<Msg> {
+    match e.kind {
+        .Focus => if s.typing { .Pass } else { .Send(Msg.Typing(true)) },
+        .Blur => if s.typing { .Send(Msg.Typing(false)) } else { .Pass },
+        .Key { key: .Escape, .. } => .Send(if s.table.filter == "" { leave.clone() } else { Msg.ClearFilter }),
+        _ => key_input(e, filter_id(), .None),
+    }
+}
+
+/// Por qué no hay ninguna fila, y cómo volver a verlas si es por un filtro.
+fn draw_no_rows(s: State, mut v: ui.View<Msg>, t: Theme, area: Area, info: ListInfo, total: u64, more: bool) {
+    let name = if s.route == .Operators || s.route == .Objects { screen_title(s) } else { tr(s.lang, s.route.section().title) }
+    if total == 0 && s.route == .Operators && info.last_ok != 0 { return draw_nothing_installed(s, mut v, t, area) }
+    if total == 0 {
+        draw_empty(mut v, t, area, empty_text(s, info, name))
+        return
+    }
+    let filtered = s.table.filter.trim() != ""
+    let why = if filtered && more {
+        fill(tr(s.lang, .NothingMatchesYet), ["$total"])
+    } else if filtered {
+        tr(s.lang, .NothingMatches)
+    } else {
+        fill(tr(s.lang, .NoneInThatNamespace), [name, clean(s.namespace_filter)])
+    }
+    let label = tr(s.lang, if filtered { .ClearFilter } else { .SeeAllNamespaces })
+    draw_undo(mut v, t, area, why, label, if filtered { Msg.ClearFilter } else { Msg.PickNamespace("") })
+}
+
+/// Por qué no se ve nada, y un botón que lo arregla.
+fn draw_undo(mut v: ui.View<Msg>, t: Theme, area: Area, why: str, label: str, move undo: Msg) {
+    v.col("empty", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.xy(area.pad, 4.0) }) { mut v =>
+        paragraph(mut v, "text", why, area.w - 2.0 * area.pad, t.faces.text, t.muted)
+        let button = v.style(ui.Style { text_align: .Some(.Center), ..button_style(t, undo_id()) })
+        let w = std.f32.ceil(v.measure_text(label, t.font(TEXT_PT))) + 26.0
+        v.button_box("undo", label, .Fixed(w), .Fixed(CONTROL_H), button, move undo)
+        v.on_input { move e => key_input(e, undo_id(), .None) }
+    }
+}
+
+fn undo_id() -> ui.Id { body_id().child("empty").child("undo") }
+
+/// Por qué está vacía una lista de la que no se tapa nada.
+fn empty_text(s: State, info: ListInfo, name: str) -> str {
+    if info.last_ok != 0 { return fill(tr(s.lang, if info.only == "" { .NoneInCluster } else { .NoneInNamespace }), [name.clone()]) }
+    match info.error {
+        // Eso ya lo dice el aviso de arriba.
+        .Some(e) => if is_outage(e) { tr(s.lang, .NoData) } else { message(s.lang, e) },
+        .None => fill(tr(s.lang, .Loading), [name.clone()]),
+    }
+}
+
+/// Los nombres de las columnas, que ordenan al pulsarlos.
+fn draw_titles(s: State, mut v: ui.View<Msg>, t: Theme, columns: Vec<Column>, widths: Vec<f32>, pad: ui.Insets) {
+    v.col("columns", ui.Box { h: .Fixed(COLUMNS_H), pad }) { mut v =>
+        v.row("titles", ui.Box { h: .Fixed(COLUMNS_H - 1.0), gap: COLUMN_SPACE, align: .Center }) { mut v =>
+            for i in 0..columns.len() {
+                if widths[i] == 0.0 { continue }
+                draw_column_title(s, mut v, t, columns[i], widths[i])
+                if columns[i].align == .Right { v.spacer("gap-$i", .Fixed(0.0), .Fixed(0.0)) }
+            }
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+    }
+}
+
+fn draw_column_title(s: State, mut v: ui.View<Msg>, t: Theme, c: Column, w: f32) {
+    let sorted = s.table.sort is .Some(sort) && sort.column == c.title
+    let down = if s.table.sort is .Some(sort) && sorted { !sort.down } else { c.big_first }
+    let msg = Msg.SortBy(Sort { column: c.title, down })
+    let font = t.font(TEXT_PT)
+    let title = fit(mut v, column_title(s, c.title), font, if sorted { w - ARROW_W } else { w })
+    let title_w = std.f32.ceil(v.measure_text(title, font)) + 1.0
+    let style = v.style(ui.Style { radius: 3.0, focus_for: title_id(c.title) })
+    v.row(title_key(c.title), ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center, style }) { mut v =>
+        v.on_click(msg.clone())
+        let order = if !sorted { "" } else { tr(s.lang, if down { .Ascending } else { .Descending }) }
+        v.describe(if sorted { ui.SELECTED } else { 0 }, order)
+        let arrow = if down { IconKind.ArrowUp } else { IconKind.ArrowDown }
+        if c.align == .Right {
+            v.space()
+            if sorted {
+                draw_icon(mut v, t, "arrow", arrow, 12, .Ink)
+                v.spacer("gap", .Fixed(ARROW_W - 12.0), .Fixed(0.0))
+            }
+        }
+        let ink = v.style(ui.Style { font, color: .Some(if sorted { t.ink } else { t.muted }), hover_color: .Some(t.ink), inherit_hover: true })
+        v.text_box("text", title, .Fixed(title_w), .Hug, ink)
+        if c.align != .Right && sorted {
+            v.spacer("gap", .Fixed(ARROW_W - 12.0), .Fixed(0.0))
+            draw_icon(mut v, t, "arrow", arrow, 12, .Ink)
+        }
+    }
+    v.on_input { move e => key_input(e, title_id(c.title), .Some(msg.clone())) }
+}
+
+/// Cómo sale una fila.
+@derive(Copy)
+struct RowLook {
+    /// Lo que hay delante, donde va la flecha de desplegar, y el margen de detrás.
+    lead: f32,
+    pad: f32,
+    row_h: f32,
+    selected: bool,
+    unfolded: bool,
+    /// Lo que ocupa lo desplegado, si lo está.
+    fold: f32,
+    unfolds: bool,
+    /// Entre qué puntos de la fila hay un enlace a otra pantalla. Como la flecha, no es un control aparte.
+    link: (f32, f32),
+}
+
+/// Una fila: `cells` en su renglón y, debajo, `inside`, que ocupa lo que diga `look`.
+fn draw_row(
+    mut v: ui.View<Msg>, t: Theme, key: str, look: RowLook, move open: Msg,
+    cells: |mut ui.View<Msg>| -> (), inside: |mut ui.View<Msg>| -> (),
+) {
+    let extra = if look.unfolded { look.fold } else { 0.0 }
+    v.row(key, ui.Box { h: .Fixed(look.row_h + extra) }) { mut v =>
+        v.on_click(move open)
+        v.describe((if look.selected { ui.SELECTED } else { 0 }) + if look.unfolded { ui.EXPANDED } else { 0 }, "")
+        v.row("margin", ui.Box { w: .Fixed(look.lead), h: .Fixed(look.row_h - 1.0), align: .Center, pad: ui.Insets.xy((look.lead - 10.0) / 2.0, 0.0) }) { mut v =>
+            if look.unfolds { draw_icon(mut v, t, "chevron", if look.unfolded { .ChevronDown } else { .ChevronRight }, 10, .Muted) }
+        }
+        // El margen también es de la fila, pero no se pinta.
+        let paper = ui.Style { hover_bg: .Some(t.sur), inherit_hover: true }
+        if look.selected || look.unfolded { paper.bg = .Some(t.sur) }
+        v.col("body", ui.Box { h: .Fixed(look.row_h + extra), style: v.style(paper) }) { mut v =>
+            // El marco del foco rodea esta caja, que deja sitio para él dentro de la fila. Un borde propio haría
+            // pintar cada fila entera, también sin foco.
+            let mark = v.style(ui.Style { radius: 3.0, focus_for: row_id(key) })
+            v.spacer("above", .Fill, .Fixed(ROW_SPARE))
+            v.row("cells", ui.Box { h: .Fixed(look.row_h - 1.0 - 2.0 * ROW_SPARE), gap: COLUMN_SPACE, align: .Center, style: mark }) { mut v => cells(mut v) }
+            v.spacer("below", .Fill, .Fixed(ROW_SPARE))
+            inside(mut v)
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+        }
+        v.spacer("right", .Fixed(look.pad), .Fixed(0.0))
+    }
+}
+
+/// Una que ya no existe: cuál era y que no está, en la columna del estado. Si no caben las tres, todo en la primera.
+fn draw_gone_cells(s: State, mut v: ui.View<Msg>, t: Theme, key: str, columns: Vec<Column>, widths: Vec<f32>) {
+    let gone = tr(s.lang, .GoneRow)
+    if widths.len() < 3 || widths[1] == 0.0 || widths[2] == 0.0 {
+        return cell(mut v, "cell-0", "${clean(name_of(key))}: $gone", widths[0], t.font(TEXT_PT), t.muted, .Left)
+    }
+    let said: [str; 3] = [name_of(key), std.text.split(key, "/")[0].clone(), gone]
+    // En las listas de tres o más, las primeras son el nombre, el namespace y el estado.
+    for i in 0..3u64 { cell(mut v, "cell-$i", clean(said[i]), widths[i], t.font(TEXT_PT), t.muted, .Left) }
+}
+
+/// El ratón y las teclas, sobre la fila `i`.
+fn row_input(e: ui.InputEvent, t: Table, i: u64, span: Span, spot: Spot, look: RowLook) -> ui.Reply<Msg> {
+    let key = t.rows[i].key.clone()
+    match e.kind {
+        .Wheel { dy, .. } => {
+            let y = span.clamp(spot.scroll + dy)
+            return if y == spot.scroll { .Pass } else { .Send(Msg.Scroll(Spot { scroll: y, ..spot })) }
+        },
+        // La flecha y su margen, que no son un control aparte para que el tabulador no pare dos veces en cada fila.
+        .Down { button: .Left, .. } if e.x >= look.link.0 && e.x < look.link.1 => return .Send(Msg.Events(.Open(key))),
+        .Down { button: .Left, .. } => return if look.unfolds && e.x < look.lead { .Send(Msg.Unfold(key, spot, !look.unfolded)) } else { .Pass },
+        .Move => {
+            let lately = t.pointer && std.perf.now_ns() < t.touched_ns + TOUCH_NS
+            return if lately { .Pass } else { .Send(Msg.Touch(.PointerIn, spot)) }
+        },
+        // También al pasar de una fila a otra, y entonces no ha salido.
+        .Leave => return if in_list(e, i, span, spot) { .Pass } else { .Send(Msg.Touch(.PointerOut, spot)) },
+        .Focus => return if t.keys && t.selected == key { .Pass } else { .Send(Msg.Touch(Touch.KeysIn(key), spot)) },
+        // Si el usuario ya está en otra fila, el teclado sigue en la lista.
+        .Blur => return if t.keys && t.selected == key { .Send(Msg.Touch(.KeysOut, spot)) } else { .Pass },
+        .Key { key: .Right, .. } => if look.unfolds { return .Send(Msg.Unfold(key, spot, true)) },
+        .Key { key: .Left, .. } => if look.unfolds { return .Send(Msg.Unfold(key, spot, false)) },
+        .Key { key: .Space, .. } => if look.unfolds && e.mods == (ui.Mods {}) { return .Send(Msg.Unfold(key, spot, !look.unfolded)) },
+        _ => (),
+    }
+    let kind = if e.mods == (ui.Mods {}) { letter_key(e.kind) } else { e.kind.clone() }
+    match key_target(kind, i, span.count, page_size(span.row_h, span.height)) {
+        .Some(to) => .Send(focus_row(t, to, span, spot)),
+        .None => key_input(e, row_id(key), .Some(Msg.OpenRow(key.clone(), spot, .Keys))),
+    }
+}
+
+/// El ratón, que sale de la fila `i`, sigue sobre alguna otra.
+fn in_list(e: ui.InputEvent, i: u64, span: Span, spot: Spot) -> bool {
+    let y = span.top(i) - spot.scroll + e.y
+    let end = std.f32.min(span.height, span.bottom(span.count - 1) - spot.scroll)
+    e.x >= 0.0 && e.x < e.rect.w && y >= 0.0 && y < end
+}
+
+/// `j` y `k` son abajo y arriba. En la ventana llegan como texto, y en los tests, como tecla.
+fn letter_key(kind: ui.InputKind) -> ui.InputKind {
+    let down = kind is .Text { text: "j" } || kind is .Key { key: .Char { ch: 'j' }, .. }
+    let up = kind is .Text { text: "k" } || kind is .Key { key: .Char { ch: 'k' }, .. }
+    if down { return .Key { key: .Down, repeat: false } }
+    if up { .Key { key: .Up, repeat: false } } else { kind.clone() }
+}
+
+// Una fila desplegada.
+
+/// Un dato repartido en renglones.
+struct FieldText {
+    name: str,
+    lines: Vec<str>,
+}
+
+fn field_text(mut v: ui.View<Msg>, t: Theme, f: Field, room: f32) -> FieldText {
+    let w = std.f32.min(room - FIELD_NAME_W, FIELD_MAX_W)
+    FieldText { name: f.name.clone(), lines: break_text(mut v, if f.value == "" { "-" } else { f.value }, w, t.font(TEXT_PT)) }
+}
+
+fn fold_height(fold: Vec<FieldText>) -> f32 {
+    if fold.len() == 0 { return 0.0 }
+    let lines: u64 = 0
+    for f in fold { lines += f.lines.len() }
+    lines.to_f32() * FIELD_H + FOLD_PAD
+}
+
+fn draw_fold(mut v: ui.View<Msg>, t: Theme, fold: Vec<FieldText>, ink: ui.Color) {
+    let name = v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.muted) })
+    let value = v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(ink) })
+    v.col("fold", ui.Box { h: .Fixed(fold_height(fold)) }) { mut v =>
+        for i in 0..fold.len() {
+            let f = fold[i]
+            v.row("field-$i", ui.Box { h: .Fixed(f.lines.len().to_f32() * FIELD_H) }) { mut v =>
+                let short = fit(mut v, f.name, t.font(TEXT_PT), FIELD_NAME_W - GAP)
+                v.text_box("name", short, .Fixed(FIELD_NAME_W), .Fixed(FIELD_H), name)
+                v.col("value", ui.Box {}) { mut v =>
+                    for j in 0..f.lines.len() { v.text_box("line-$j", f.lines[j], .Hug, .Fixed(FIELD_H), value) }
+                }
+            }
+        }
+    }
+}
+
+// Celdas que usan varias listas.
+
+/// Un estado: su icono y, en su color, la palabra.
+fn status_cell(mut v: ui.View<Msg>, t: Theme, key: str, h: Health, word: str, w: f32, ink: ui.Color) {
+    v.row(key, ui.Box { w: .Fixed(w), gap: 6.0, align: .Center }) { mut v =>
+        draw_status(mut v, t, "icon", h)
+        cell(mut v, "word", word, w - 22.0, t.font(TEXT_PT), if h == .Healthy { ink } else { t.status(h) }, .Left)
+    }
+}
+
+/// Un texto normal; una raya apagada si no hay nada que decir.
+fn text_cell(mut v: ui.View<Msg>, t: Theme, key: str, text: str, w: f32, ink: ui.Color, align: ui.TextAlign) {
+    let empty = text == ""
+    cell(mut v, key, if empty { "-" } else { text }, w, t.font(TEXT_PT), if empty { t.muted } else { ink }, align)
+}
+
+/// Cuándo pasó algo; vacío si no se sabe.
+fn ago_text(s: State, at: Option<i64>) -> str {
+    match at {
+        .Some(time) => if time == 0 { "" } else { ago(s.lang, time, s.now()) },
+        .None => "",
+    }
+}
+
+/// Para ordenar por antigüedad: lo más nuevo es lo más pequeño.
+fn age_key(at: Option<i64>) -> SortKey {
+    match at {
+        .Some(time) => if time == 0 { .Unknown } else { SortKey.Number(0 - time) },
+        .None => .Unknown,
+    }
+}
+
+/// Para ordenar por estado: lo roto primero y, dentro de cada uno, por lo que diga.
+fn state_key(h: Health, word: str) -> SortKey { SortKey.Words("${health_rank(h)} $word") }

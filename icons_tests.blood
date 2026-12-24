@@ -1,0 +1,112 @@
+/// Tests de los iconos: leer los trazos de SVG y pintarlos, sin ventana.
+namespace venule
+
+/// Los puntos de un camino, como `x,y x,y` y con `z` si se cierra; cada tramo, en una línea.
+fn traced(path: str) -> str {
+    let out: Vec<str> = Vec.new()
+    for c in read_path(path) {
+        let line: Vec<str> = ["${round1(p.0)},${round1(p.1)}" for p in c.points]
+        if c.closed { line.push("z") }
+        out.push(std.text.join(line, " "))
+    }
+    std.text.join(out, "\n")
+}
+
+fn round1(x: f32) -> str { let n = (x * 10.0 + 0.5).to_u32(); "${n / 10}.${n % 10}" }
+
+test "a path is read as SVG writes it" {
+    assert traced("M2 13h5l2.5-7 4 12v-1") == "2.0,13.0 7.0,13.0 9.5,6.0 13.5,18.0 13.5,17.0"
+    assert traced("M12 .8v3.4H8.6") == "12.0,0.8 12.0,4.2 8.6,4.2"
+    assert traced("M1 1L3 1 3 4zM5 5h1") == "1.0,1.0 3.0,1.0 3.0,4.0 z\n5.0,5.0 6.0,5.0"
+    // Tras cerrar, lo relativo sale del principio del tramo.
+    assert traced("m1 1h2v2zm4 0h1") == "1.0,1.0 3.0,1.0 3.0,3.0 z\n5.0,1.0 6.0,1.0"
+}
+
+test "curves and arcs end where they say and pass where they should" {
+    let curve = read_path("M0 0C0 4 4 4 4 0")[0].points
+    let last = curve[curve.len() - 1]
+    assert last.0 == 4.0 && last.1 == 0.0
+    let top: f32 = 0.0
+    for p in curve { top = std.f32.max(top, p.1) }
+    assert top > 2.9 && top <= 3.0
+
+    // El arco largo de radio 5 desde (5, 0) hasta (0, 5), con centro en el origen.
+    let arc = read_path("M5 0A5 5 0 1 0 0 5")[0].points
+    let left: f32 = 0.0
+    for p in arc {
+        let r = std.f32.sqrt(p.0 * p.0 + p.1 * p.1)
+        assert r > 4.99 && r < 5.01
+        left = std.f32.min(left, p.0)
+    }
+    assert left < -4.9
+    let end = arc[arc.len() - 1]
+    assert std.f32.abs(end.0) < 0.01 && std.f32.abs(end.1 - 5.0) < 0.01
+}
+
+/// Cuánto tapa `s` el píxel (`x`, `y`), de 0 a 100.
+fn covered(s: Shape, x: u64, y: u64) -> u64 { (coverage(s, x.to_f32() + 0.5, y.to_f32() + 0.5) * 100.0 + 0.5).to_u64() }
+
+test "a filled square covers its pixels and no others" {
+    let s = filled(rect(2.0, 2.0, 4.0, 4.0, 0.0))
+    assert covered(s, 2, 2) == 100 && covered(s, 5, 5) == 100
+    assert covered(s, 1, 3) == 0 && covered(s, 6, 3) == 0
+    let half = filled(rect(2.5, 2.0, 4.0, 4.0, 0.0))
+    assert covered(half, 2, 3) == 50
+}
+
+test "a stroke is as wide as it says and ends flat or round" {
+    let flat = Shape { width: 2.0, butt: true, ..stroked("M2 4h4", 2.0) }
+    assert covered(flat, 3, 3) == 100 && covered(flat, 3, 4) == 100
+    assert covered(flat, 3, 2) == 0 && covered(flat, 6, 3) == 0
+    assert covered(stroked("M2 4h4", 2.0), 6, 3) > 30
+}
+
+/// Los píxeles con algo pintado, y cuántos de ellos tocan el borde de la imagen.
+fn painted(rgba: Vec<u8>, w: u64, h: u64) -> (u64, u64) {
+    let count: u64 = 0
+    let edge: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            if rgba[(y * w + x) * 4 + 3] < 128 { continue }
+            count += 1
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h { edge += 1 }
+        }
+    }
+    (count, edge)
+}
+
+test "every icon draws something at every scale and none is cut" {
+    let t = Theme.of(true)
+    let scales: [f32; 3] = [1.0, 1.5, 2.0]
+    for key in icon_set() {
+        for scale in scales {
+            let (rgba, w, h) = paint_icon(t, key, scale)
+            assert rgba.len() == w * h * 4
+            let (count, edge) = painted(rgba, w, h)
+            assert count > 8
+            // Una réplica llena su sitio entero.
+            let whole_box = icon_box(key.kind, key.size).1 == REPLICA_H
+            assert whole_box || edge < w
+        }
+    }
+}
+
+test "an icon wears the colours of its kind and theme" {
+    for dark in [true, false] {
+        let t = Theme.of(dark)
+        assert tone_inks(t, .Deployments, .Own).0 == t.rust
+        assert tone_inks(t, .StatefulSets, .Own).0 == t.steel
+        assert tone_inks(t, .Check, .Ok).0 == t.ok
+        // En la sección abierta, los huecos del icono son del color de su fila.
+        assert tone_inks(t, .Pods, .Side).1 == t.side && tone_inks(t, .Pods, .SideOn).1 == t.side_on
+    }
+}
+
+test "icons are painted only once" {
+    let set = icon_set()
+    for i in 0..set.len() {
+        for j in 0..i { assert set[i] != set[j] }
+    }
+    // Es lo que cabe en `ui`.
+    assert set.len() <= 256
+}

@@ -1,0 +1,125 @@
+/// Tests de lo que se le pregunta a `kubectl` por lo instalado con Helm, con programas de mentira en su lugar.
+namespace venule
+
+test "kubectl is asked one fixed thing, tied to the cluster and without the preferences of the user" {
+    assert std.text.join(kubectl_for("mi cluster; rm -rf /").words, "\n") == "setpriv\n--pdeathsig\nTERM\nenv\nKUBERC=off\nKUBECTL_KUBERC=false\nkubectl\n--context=mi cluster; rm -rf /"
+    assert std.text.join(release_args(""), " ") == "get secrets -A -l owner=helm -L name,version,status,modifiedAt --no-headers"
+    // Un namespace no puede pasar por otra opción.
+    assert std.text.join(release_args("--raw=/api"), " ") == "get secrets --namespace=--raw=/api -l owner=helm -L name,version,status,modifiedAt --no-headers"
+}
+
+fn rows_said(text: str, ns: str) -> str {
+    std.text.join(["${r.r#namespace}/${r.name} ${r.revision} [${r.status}] ${r.at}" for r in parse_release_table(text, ns)], "|")
+}
+
+test "the table is read as the real kubectl prints it" {
+    // Copiado de kubectl 1.34, espacios incluidos.
+    let table = "default   sh.helm.release.v1.pagos.v14   helm.sh/release.v1       1     2s    pagos   14    deployed          1766500000\ndefault   sh.helm.release.v1.sin.v1      helm.sh/release.v1       1     2s    sin     1     pending-install   \ndefault   sh.helm.release.v1.solo.v2     helm.sh/release.v1       1     1s                  failed            \n"
+    assert rows_said(table, "") == "default/pagos 14 [deployed] 1766500000|default/sin 1 [pending-install] 0|default/solo 2 [] 0"
+    assert rows_said("sh.helm.release.v1.pagos.v14   helm.sh/release.v1   1   2s   pagos   14   deployed   1766500000\n", "tienda") == "tienda/pagos 14 [deployed] 1766500000"
+    assert rows_said("", "") == ""
+}
+
+test "columns that are missing, moved or made up are not believed" {
+    // Como los escriben las versiones viejas.
+    assert rows_said("a sh.helm.release.v1.x.v3 t 1 2s x 3 <none> <none>", "") == "a/x 3 [] 0"
+    assert rows_said("a sh.helm.release.v1.x.v3 t 1 2s <none> <none> deployed 5", "") == "a/x 3 [] 0"
+    // Etiquetas de otra versión: no dicen nada de esta.
+    assert rows_said("a sh.helm.release.v1.x.v3 t 1 2s y 3 deployed 5", "") == "a/x 3 [] 0"
+    // Un tipo con espacios que imita las columnas.
+    assert rows_said("a sh.helm.release.v1.x.v3 un x 3 failed 9 1 2s", "") == "a/x 3 [] 0"
+    assert rows_said("a sh.helm.release.v1.x.v3 un x 3 1 2s x 3 deployed 5", "") == "a/x 3 [deployed] 5"
+    // Lo que no es de Helm no sale, diga lo que diga su etiqueta.
+    assert rows_said("a otro t 1 2s x 3 deployed 5\na sh.helm.release.v1.x t 1 2s\na sh.helm.release.v1..v3 t 1 2s\na sh.helm.release.v1.x.vtres t 1 2s\nbasura\n   \n", "") == ""
+    // Con puntos y con una v en el nombre, y uno que se llama como otra columna.
+    assert rows_said("a sh.helm.release.v1.mi.v2.app.v7 t 1 2s mi.v2.app 7 superseded 5\na sh.helm.release.v1.1.v1 t 1 1s 1 1 deployed 1", "") == "a/mi.v2.app 7 [superseded] 5|a/1 1 [deployed] 1"
+}
+
+test "what kubectl says when it fails is told apart" {
+    // Los mensajes son los de kubectl 1.34.
+    assert kubectl_error("Error from server (Forbidden): secrets is forbidden: User \"x\" cannot list resource \"secrets\" in API group \"\" at the cluster scope\n") == KubeError.Forbidden { list: .Releases }
+    assert kubectl_error("error: You must be logged in to the server (Unauthorized)\n") == .Login
+    assert kubectl_error("Unable to connect to the server: getting credentials: exec: executable /bin/false failed with exit code 1\n") == .Login
+    assert kubectl_error("E1224 memcache.go:265] x\nThe connection to the server 127.0.0.1:1 was refused - did you specify the right host or port?\n") == .Unreachable
+    assert message(.Es, kubectl_error("algo\nerror: context \u{1b}[31mx does not exist\n")) == "kubectl ha fallado. error: context [31mx does not exist"
+}
+
+fn only_releases() -> std.sync.Mutex<Vec<ListKind>> { std.sync.Mutex.new<Vec<ListKind>>([.Releases]) }
+
+/// Un `kubectl` que es este guion de `sh`: los argumentos le llegan detrás.
+fn sh(script: str) -> Kubectl { Kubectl { words: ["/bin/sh", "-c", script.clone(), "kubectl"] } }
+
+/// Lo que da pedir las versiones a ese guion, y el namespace en el que se ha mirado.
+fn releases_told(script: str, home: str) -> str needs { std.sys.Process } {
+    let wanted = only_releases()
+    let only = ""
+    let got = try fetch_releases(sh(script), home, mut only, .Releases, wanted)
+    let _ = std.sync.Mutex.into_inner(move wanted)
+    match move got {
+        .Ok(rows) => "${std.text.join(["${r.r#namespace}/${r.name}:${r.revision}:${r.status}" for r in rows], " ")} [$only]",
+        .Err(e) => message(.Es, e),
+    }
+}
+
+test "without permission for the whole cluster it looks in the namespace of the context" {
+    provide { std.sys.Host } {
+        let table = "case \"$$*\" in *-A*) echo 'Error from server (Forbidden): secrets is forbidden' >&2; exit 1;; *--namespace=tienda*) echo 'sh.helm.release.v1.pagos.v2 t 1 2s pagos 2 deployed 5';; esac"
+        assert releases_told(table, "tienda") == "tienda/pagos:2:deployed [tienda]"
+        let never = "echo 'Error from server (Forbidden): secrets is forbidden' >&2; exit 1"
+        assert releases_told(never, "tienda") == "No tienes permiso para ver los Secrets en los que Helm guarda sus versiones."
+        assert releases_told("echo 'a sh.helm.release.v1.x.v1 t 1 2s x 1 superseded 5'; echo 'a sh.helm.release.v1.x.v2 t 1 2s x 2 failed 5'", "") == "a/x:2:failed []"
+        assert releases_told("echo 'No resources found' >&2", "") == " []"
+    }
+}
+
+test "kubectl gets its arguments whole, one by one" {
+    provide { std.sys.Host } {
+        let echo = "printf '%s_' \"$$@\" >&2; exit 1"
+        assert releases_told(echo, "x; reboot") == "kubectl ha fallado. get_secrets_-A_-l_owner=helm_-L_name,version,status,modifiedAt_--no-headers_"
+    }
+}
+
+test "an answer without end is cut, and one that floods both pipes does not get stuck" {
+    provide { std.sys.Host } {
+        let start = std.perf.now_ns()
+        assert releases_told("exec cat /dev/zero", "") == message(.Es, .BadData)
+        assert releases_told("exec cat /dev/zero >&2", "") == message(.Es, .BadData)
+        assert releases_told("head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero; echo; echo 'a sh.helm.release.v1.x.v1 t 1 2s x 1 deployed 5'", "") == "a/x:1:deployed []"
+        assert std.perf.now_ns() - start < 10_000 * MS
+    }
+}
+
+test "leaving the screen kills kubectl at once, with whatever it had started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let mark = "${std.sys.temp_dir()}/venule-helm-${std.sys.Process.pid()}"
+        let wanted = only_releases()
+        let took: u64 = 0
+        scope {
+            let work = fork {
+                let only = ""
+                let _ = try fetch_releases(sh("(sleep 2; touch $mark) & sleep 60"), "", mut only, .Releases, wanted)
+            }
+            std.time.sleep(std.time.millis(300))
+            let start = std.perf.now_ns()
+            wanted.with { mut w => w.clear() }
+            work.join_ok()
+            took = std.perf.now_ns() - start
+        }
+        assert took < 500 * MS
+        std.time.sleep(std.time.millis(2_200))
+        assert !(std.sys.Fs.exists(mark) ?? true)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}
+
+test "one that hangs is given up" {
+    provide { std.sys.Host } {
+        let wanted = only_releases()
+        let only = ""
+        let start = std.perf.now_ns()
+        let slow = Kubectl { limit_ns: 300 * MS, ..sh("sleep 60") }
+        assert (try fetch_releases(slow, "", mut only, .Releases, wanted)) is .Err(.Unreachable)
+        assert std.perf.now_ns() - start < 1_000 * MS
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}

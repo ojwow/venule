@@ -1,0 +1,341 @@
+/// Tests del detalle de una carga: su título, sus pestañas, sus avisos y cómo se llega a él y se vuelve.
+namespace venule
+
+fn detail_of(kind: Kind, ns: str, name: str) -> Route { Route.Detail { kind, r#namespace: ns.clone(), name: name.clone(), tab: .Map } }
+
+/// La carga abierta y en qué pestaña.
+fn at_place(s: State) -> str {
+    let .Detail { kind, name, tab, .. } = s.route else { return "" }
+    "${kind_word(kind)} $name ${tab_text(.Es, tab)}"
+}
+
+/// Cambia de pestaña como lo haría un clic.
+fn on_tab(mut s: State, tab: Tab) {
+    let jobs = std.sync.Channel.new<Job>(4)
+    show_tab(mut s, tab, jobs)
+    std.sync.Channel.release(move jobs)
+}
+
+// El título.
+
+test "the head says what it is, how it is and since when" {
+    let text = screen(three_pods(), WIDEST, 800.0).texts()
+    assert text.contains("Volver\npagos-api\n✗\n1 de 3 listos, CrashLoopBackOff, ImagePullBackOff\ntienda, pagos:2.4.1, cambió ")
+    // En una ventana estrecha, lo demás va debajo.
+    let y = screen(three_pods(), 700.0, 800.0)
+    let .Some(name) = y.w.rect_of(top_id().child("name")) else { assert false; return }
+    let .Some(about) = y.w.rect_of(top_id().child("more").child("about")) else { assert false; return }
+    assert about.y >= name.y + name.h && y.texts().contains("1 de 3 listos, CrashLoopBackOff, ImagePullBackOff\ntienda, pagos:2.4.1")
+}
+
+test "a pod that has crashed is told in the head while the list still says that it is rolling out" {
+    let d = Workload { health: .Rolling, ..deploy() }
+    let s = with_around(d, Around { pods: [pod("a", "CrashLoopBackOff")] })
+    assert standing_line(s, d) == (Health.Broken, "1 de 3 listos, CrashLoopBackOff")
+    // Su caja dice lo mismo que el título y el panel.
+    let x = screen(s, WIDEST, 800.0)
+    assert x.texts().contains("✗\npagos-api\n1/3 listos") && x.texts().contains("Estado\nCrashLoopBackOff") && !x.texts().contains("↻")
+    // El que vuelve a arrancar después de fallar no está roto, pero se dice cómo se cerró.
+    let again = restarted(1, 1, AT - 30, AT - 31)
+    again.row.name = "pagos-api-a"
+    let t = with_around(d, Around { pods: [again] })
+    assert standing_line(t, d) == (Health.Rolling, "1 de 3 listos, último cierre: Error, exit 1")
+    assert screen(t, WIDEST, 800.0).texts().contains("↻\na\ntras Error, exit 1")
+    // Con los que solo arrancan, lo que dice la lista.
+    let calm = with_around(d, Around { pods: [pod("a", "ContainerCreating")] })
+    assert standing_line(calm, d) == (Health.Rolling, "1 de 3 listos")
+    assert standing_line(opened_with(d), d) == (Health.Rolling, "1 de 3 listos")
+}
+
+test "only two reasons fit in the head, and the rest are counted" {
+    let s = with_map([pod("a", "CrashLoopBackOff"), pod("b", "ImagePullBackOff"), pod("c", "Evicted"), pod("d", "Error")], 0)
+    assert standing_line(s, deploy()).1 == "1 de 3 listos, CrashLoopBackOff, ImagePullBackOff y 2 más"
+}
+
+test "nothing of the head runs over the rest, however long" {
+    let d = Workload {
+        name: "una-carga-con-un-nombre-larguisimo-que-no-cabe-en-la-cabecera", image: "imagen-con-un-nombre-tambien-muy-largo:2024.12.23-abcdef", ..deploy()
+    }
+    for w in [640.0f32, 1081.0, 1280.0] {
+        let x = screen(with_around(d, Around { pods: [own_pod(d, "a", "CreateContainerConfigError"), own_pod(d, "b", "CrashLoopBackOff")] }), w, 600.0)
+        let right: f32 = 0.0
+        for part in ["page", "status", "ready", "about"] {
+            let .Some(r) = x.w.rect_of(top_id().child("name").child(part)) else { assert part == "about" && w == 640.0; continue }
+            assert r.x >= right && r.h <= TITLE_H
+            right = r.x + r.w
+        }
+        assert right <= w - page_pad(w)
+        assert x.misplaced(w) == ""
+    }
+}
+
+// Las pestañas.
+
+test "tabs change with the mouse and with left and right, and the map is still there" {
+    let x = screen(three_pods(), 1280.0, 800.0)
+    x.input(.Activate { id: tab_id(.Latido) })
+    assert at_place(x.log.s) == "Deployment pagos-api Latido" && x.texts().contains("Baches")
+    x.input(.Focus { id: tab_id(.Latido) })
+    x.input(.Key { key: .Left })
+    assert at_place(x.log.s) == "Deployment pagos-api Mapa" && x.w.eph.focus == tab_id(.Map)
+    assert x.texts().contains("x2k9p")
+    x.input(.Key { key: .Left })
+    assert x.w.eph.focus == tab_id(.Versions)
+    x.input(.Key { key: .Right })
+    assert x.w.eph.focus == tab_id(.Map)
+    // También desde el nombre, que es donde está el teclado al llegar.
+    x.input(.Focus { id: page_id(x.log.s.route) })
+    x.input(.Key { key: .Right })
+    assert x.w.eph.focus == tab_id(.Latido)
+}
+
+test "escape on latido goes back even if a panel was left open on the map" {
+    let x = screen(with_events(three_pods(), "pod-b", Vec.new()), 1280.0, 800.0)
+    x.input(.Activate { id: tab_id(.Latido) })
+    x.input(.Activate { id: tab_id(.Map) })
+    assert x.log.s.detail.open == .Some("pod/pod-b")
+    x.input(.Activate { id: tab_id(.Latido) })
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == Route.Workloads { kind: .Deployment }
+}
+
+test "every tab has its own text and is drawn" {
+    for lang in [Lang.Es, .En] {
+        for tab in TABS {
+            let s = three_pods()
+            s.lang = lang
+            on_tab(mut s, tab)
+            let x = screen(move s, 1280.0, 800.0)
+            assert x.has(tab_id(tab)) && x.texts().contains(tab_text(lang, tab)) && x.misplaced(1280.0) == ""
+        }
+    }
+}
+
+// Ir y volver.
+
+test "escape closes the panel, then the workload, and the list is as it was" {
+    let s = with_events(three_pods(), "pod-b", Vec.new())
+    s.table.filter = "a"
+    s.table.selected = "tienda/pagos-api"
+    s.table.spot = Spot { scroll: 0.0, height: 400.0 }
+    arrange(mut s, false)
+    let x = screen(move s, 1280.0, 800.0)
+    x.input(.Key { key: .Escape })
+    assert x.log.sent[0] == Msg.Back
+    assert x.log.s.detail.open is .None && x.w.eph.focus == pod_box("pod-b")
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == Route.Workloads { kind: .Deployment } && x.log.s.detail.selected is .None
+    assert x.log.s.table.filter == "a" && x.w.eph.focus == row_id("tienda/pagos-api")
+}
+
+test "volver leaves the workload even with a panel open, and cerrar only closes the panel" {
+    let x = screen(with_events(three_pods(), "pod-b", Vec.new()), 1280.0, 800.0)
+    x.input(.Activate { id: close_id() })
+    assert x.log.s.detail.open is .None && x.log.s.detail.selected is .Some(_)
+    let y = screen(with_events(three_pods(), "pod-b", Vec.new()), 1280.0, 800.0)
+    y.input(.Activate { id: back_id() })
+    assert y.log.s.detail.selected is .None && y.log.s.route == Route.Workloads { kind: .Deployment }
+}
+
+/// Va a una carga con el buscador.
+fn Screen.finds(mut x: Screen, name: str) {
+    x.open_finder()
+    x.log.s.finder_text = name.clone()
+    x.show()
+    x.input(.Key { key: .Enter })
+}
+
+test "the three kinds open from their list, from the finder and from latido, and back returns there" {
+    let all: Vec<(Kind, str, str)> = [(.Deployment, "tienda", "pagos-api"), (.StatefulSet, "datos", "redis"), (.DaemonSet, "interno", "registro")]
+    for c in all {
+        let row = "${c.1}/${c.2}"
+        let from_list = screen(on_route(cluster(), Route.Workloads { kind: c.0 }), 1280.0, 800.0)
+        from_list.input(.Focus { id: row_id(row) })
+        from_list.input(.Key { key: .Enter })
+        assert at_place(from_list.log.s) == "${kind_word(c.0)} ${c.2} Mapa" && from_list.log.s.detail.graph_pending
+        from_list.input(.Key { key: .Escape })
+        assert from_list.log.s.route == Route.Workloads { kind: c.0 } && from_list.w.eph.focus == row_id(row)
+
+        let found = screen(on_route(cluster(), .Jobs), 1280.0, 800.0)
+        found.finds(c.2)
+        assert at_place(found.log.s) == "${kind_word(c.0)} ${c.2} Mapa"
+        found.input(.Key { key: .Escape })
+        assert found.log.s.route == .Jobs
+
+        let beat = screen(cluster(), 1280.0, 800.0)
+        let strip = strip_key(list_for(c.0), c.1, c.2)
+        beat.input(.Focus { id: row_id(strip) })
+        beat.input(.Key { key: .Enter })
+        assert at_place(beat.log.s) == "${kind_word(c.0)} ${c.2} Mapa"
+        beat.input(.Key { key: .Escape })
+        assert beat.log.s.route == .Latido && beat.w.eph.focus == row_id(strip)
+    }
+}
+
+test "from one workload to another with the finder, back goes one by one" {
+    let x = screen(on_route(cluster(), .CronJobs), 1280.0, 800.0)
+    x.finds("pagos-api")
+    x.finds("redis")
+    x.input(.Activate { id: tab_id(.Latido) })
+    x.finds("registro")
+    assert at_place(x.log.s) == "DaemonSet registro Mapa"
+    x.input(.Key { key: .Escape })
+    assert at_place(x.log.s) == "StatefulSet redis Latido" && x.log.s.detail.graph_pending
+    assert x.w.eph.focus == page_id(x.log.s.route)
+    x.input(.Key { key: .Escape })
+    assert at_place(x.log.s) == "Deployment pagos-api Mapa"
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .CronJobs
+}
+
+test "coming back to a workload that was deleted meanwhile leaves the keyboard on the way out" {
+    let x = screen(on_route(cluster(), .CronJobs), 1280.0, 800.0)
+    x.finds("pagos-api")
+    x.finds("redis")
+    apply_reply(mut x.log.s, deploys_listed(Vec.new(), AT + 5, ""))
+    x.show()
+    x.input(.Key { key: .Escape })
+    assert x.texts().contains("Esta carga ya no existe.") && x.w.eph.focus == back_id() && x.has(back_id())
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == .CronJobs
+}
+
+test "going to the workload that is already open only changes the tab" {
+    let x = screen(three_pods(), 1280.0, 800.0)
+    x.input(.Activate { id: tab_id(.Latido) })
+    x.finds("pagos-api")
+    assert at_place(x.log.s) == "Deployment pagos-api Mapa" && x.log.s.detail.graph.is_some() && x.log.s.detail.trail.len() == 0
+}
+
+test "a pod of the pods list opens its workload with that pod open, and back returns to its row" {
+    let x = screen(with_pod_rows(), 1280.0, 800.0)
+    let name = "pagos-api-abc-1"
+    let row = "tienda/$name"
+    x.input(.Focus { id: row_id(row) })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.detail.open == .Some(pod_key(name)) && x.log.s.detail.events_request == 1
+    x.input(.Key { key: .Escape })
+    assert x.log.s.detail.open is .None && x.log.s.route is .Detail { .. }
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route == .Pods && x.w.eph.focus == row_id(row)
+}
+
+// Una carga que ya no existe.
+
+test "a workload of any kind that is deleted while open says so, and its last map stays" {
+    for kind in [Kind.Deployment, .StatefulSet, .DaemonSet] {
+        let d = Workload { kind, ..deploy() }
+        let x = screen(with_around(d, Around { pods: [own_pod(d, "pagos-api-x-a", "")] }), 1280.0, 800.0)
+        x.gets(Reply.Listed { rows: Rows.Workloads { kind, items: Vec.new() }, at: AT + 5, only: "" })
+        assert x.log.s.detail.gone && x.texts().contains("Esta carga ya no existe.")
+        assert x.has(pod_box("pagos-api-x-a"))
+        // Tampoco se dice cómo está lo que no está, en ninguna pestaña.
+        assert !x.has(top_id().child("name").child("status").child("icon")) && !x.texts().contains("Estado\n")
+        x.input(.Activate { id: tab_id(.Latido) })
+        assert x.texts().contains("Esta carga ya no existe.") && x.texts().contains("ya no existe\n")
+        // La lista de otro tipo no la borra.
+        let y = screen(with_around(d, Around {}), 1280.0, 800.0)
+        let other: Kind = if kind == .Deployment { .StatefulSet } else { .Deployment }
+        y.gets(Reply.Listed { rows: Rows.Workloads { kind: other, items: Vec.new() }, at: AT + 5, only: "" })
+        assert !y.log.s.detail.gone
+    }
+}
+
+test "each list of its kind reads the open workload again, and the others do not" {
+    for kind in [Kind.StatefulSet, .DaemonSet] {
+        let d = Workload { kind, ..deploy() }
+        let x = screen(with_around(d, Around {}), 1280.0, 800.0)
+        x.gets(Reply.Listed { rows: Rows.Workloads { kind: .Deployment, items: Vec.new() }, at: AT + 5, only: "" })
+        assert !x.log.s.detail.graph_pending
+        x.gets(Reply.Listed { rows: Rows.Workloads { kind, items: [d] }, at: AT + 5, only: "" })
+        assert x.log.s.detail.graph_pending
+    }
+}
+
+test "a workload that is not in its list says so and can be left" {
+    let x = screen(on_route(cluster(), detail_of(.StatefulSet, "datos", "nada")), 1280.0, 800.0)
+    assert x.texts().contains("Esta carga ya no existe.") && x.texts().contains("Volver")
+    x.input(.Activate { id: back_id() })
+    assert x.log.s.route == .Latido
+}
+
+// Los avisos.
+
+test "a list that does not arrive keeps what was known, with its age, and the rest is new" {
+    let s = with_events(three_pods(), "pod-b", Vec.new())
+    s.clock_at = AT + 600
+    s.clock_ns = s.now_ns
+    // Llegan otros Services, y los pods, no.
+    let fresh = Around { services: [service("nuevo", [("app", "pagos-api")])], warnings: [unread(.Pods, .Unreachable)] }
+    apply_reply(mut s, Reply.GraphReady { request: 1, graph: build_graph(deploy(), fresh) })
+    let x = screen(s.clone(), WIDEST, 800.0)
+    let text = x.texts()
+    assert text.contains("Pods: El clúster no contesta a esta lista.\nDatos de las 19:45, sin actualizar")
+    assert text.contains("nuevo") && x.has(pod_box("pod-b")) && !text.contains("ya no existe") && s.detail.graph_error is .None
+    // Otra vez sin ellos: siguen siendo los de entonces.
+    s.clock_at = AT + 1200
+    apply_reply(mut s, Reply.GraphReady { request: 1, graph: build_graph(deploy(), fresh) })
+    assert screen(s.clone(), WIDEST, 800.0).texts().contains("Datos de las 19:45, sin actualizar")
+    // Si lo que falta es el permiso, no se sigue enseñando.
+    let shut = Around { warnings: [denied(.Pods)], ..fresh }
+    apply_reply(mut s, Reply.GraphReady { request: 1, graph: build_graph(deploy(), shut) })
+    let last = screen(move s, WIDEST, 800.0)
+    assert !last.has(pod_box("pod-b")) && last.texts().contains("sin permiso") && !last.texts().contains("Este pod ya no existe")
+}
+
+test "with nothing known of a list, its column says so and not that it is empty" {
+    let text = screen(with_around(deploy(), Around { warnings: [unread(.Services, .Unreachable)], pods: [pod("a", "")] }), WIDEST, 800.0).texts()
+    assert std.text.count(text, "sin datos") == 2 && !text.contains("sin Ingress") && !text.contains("sin Service")
+    assert text.contains("Services: El clúster no contesta a esta lista.") && text.contains("\na\nnodo-1")
+}
+
+test "the events of an open pod are asked for only while its panel is seen" {
+    let x = screen(with_events(three_pods(), "pod-b", Vec.new()), 1280.0, 800.0)
+    let asked = x.log.s.detail.events_request
+    x.input(.Activate { id: tab_id(.Latido) })
+    x.gets(deploys_listed([deploy()], AT + 5, ""))
+    assert !x.log.s.detail.events_pending && x.log.s.detail.graph_pending
+    x.input(.Activate { id: tab_id(.Map) })
+    assert x.log.s.detail.events_pending && x.log.s.detail.events_request == asked + 1
+    // Mientras llegan se ven los que había.
+    assert !x.texts().contains("Cargando eventos")
+}
+
+test "warnings, errors and why the pods cannot be created are said over every tab" {
+    let quota = "pods \"pagos-api-7d4b9c8f6d-x2k9p\" is forbidden: exceeded quota: cuota, requested: pods=1, used: pods=10, limited: pods=10"
+    for tab in TABS {
+        for w in [1280.0f32, 640.0] {
+            let s = with_around(Workload { failure: quota.clone(), ..deploy() }, Around { warnings: [denied(.Ingresses)] })
+            s.detail.graph_error = .Some(.Unreachable)
+            on_tab(mut s, tab)
+            let x = screen(move s, w, 700.0)
+            let text = x.texts().replace("\n", " ")
+            assert text.contains("Kubernetes no puede crear los pods: $quota") && text.contains("No tienes permiso para ver Ingress.")
+            assert text.contains("El clúster no responde. Datos de las 19:45, sin actualizar")
+        }
+    }
+    let dirty = screen(with_around(Workload { failure: "uno\n\u{202e}dos", ..deploy() }, Around {}), 1280.0, 800.0)
+    assert dirty.texts().contains("Kubernetes no puede crear los pods: uno dos")
+    let s = opened()
+    let long = Workload { failure: std.text.repeat("ñ ", 400), ..deploy() }
+    let prefix = "Kubernetes no puede crear los pods: "
+    assert char_start(detail_notes(s, long)[0].what, 9999).1 == prefix.len + 300
+    s.detail.gone = true
+    assert detail_notes(s, long).len() == 1
+}
+
+test "the age of a stale map is the map's, not the list's" {
+    let s = three_pods()
+    apply_reply(mut s, deploys_listed([deploy()], AT + 600, ""))
+    apply_reply(mut s, Reply.GraphFailed { request: 1, error: .Unreachable })
+    assert screen(s.clone(), 1280.0, 800.0).texts().contains("Datos de las 19:45, sin actualizar")
+    apply_reply(mut s, Reply.ListFailed { list: .Deployments, error: .Unreachable, at: AT + 86400 })
+    assert screen(move s, 1280.0, 800.0).texts().contains("Datos del 23/12 a las 19:45, sin actualizar")
+}
+
+test "text from the cluster is one clean line" {
+    assert clean("uno\n\tdos\r\u{0}tres  ") == "uno dos tres"
+    assert clean("a\u{1b}[31mb\u{85}c\u{202e}d\u{2028}e\u{feff}") == "a [31mb c d e"
+    assert clean("año ✓ …") == "año ✓ …"
+    assert clean("") == ""
+}

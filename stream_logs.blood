@@ -1,0 +1,208 @@
+/// Las tareas que traen los logs y la que los guarda. Cada contenedor va por su conexión, que se queda abierta
+/// mientras se mira; al cambiar de carga o salir se cortan todas. Con la ventana hablan por `LogDesk`.
+namespace venule
+
+/// Cada cuánto se mira si la ventana quiere otra cosa.
+const LOG_POLL_MS: i64 = 40
+/// Cada cuánto se mira qué pods hay, y lo mínimo entre dos veces aunque haya prisa.
+const LOG_PODS_MS: i64 = 2_000
+const LOG_HURRY_MS: i64 = 400
+/// Cuánto se lee de una respuesta que no es un log.
+const REFUSAL_MAX: u64 = 64 * 1024
+/// Las líneas de antes que se piden de un contenedor, como poco.
+const LOG_TAIL_MIN: u64 = 100
+
+/// Lee los logs que pida la ventana y guarda los que diga. `socket` es el del proxy. Acaba al cancelar su tarea.
+fn run_logs(socket: str, scribe: std.sync.Mutex<Scribe>)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let _ = all { follow_asks(socket, scribe), run_saves(scribe) }
+}
+
+fn follow_asks(socket: str, scribe: std.sync.Mutex<Scribe>)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    loop {
+        let wanted = scribe.with { mut s => s.logs.ask.clone() }
+        if wanted is .Some(ask) { follow_ask(socket, ask, scribe) }
+        if !nap(LOG_POLL_MS) { return }
+    }
+}
+
+/// `false` si la tarea está cancelada.
+fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.millis(ms))?; true } catch { std.tasks.Cancelled { .. } => false }
+}
+
+/// Lee lo que pide `ask` hasta que la ventana pida otra cosa: mira qué pods hay y abre una tarea por contenedor.
+fn follow_ask(socket: str, ask: LogAsk, scribe: std.sync.Mutex<Scribe>)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    // La primera que acaba corta a la otra, con todo lo que cuelgue de ella: también una petición a medias.
+    let _ = race { wait_change(ask.request, scribe), keep_streams(socket, ask, scribe) }
+}
+
+fn keep_streams(socket: str, ask: LogAsk, scribe: std.sync.Mutex<Scribe>) -> bool
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    scope {
+        let streams = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let got = try read_log_pods(ask)
+            if std.tasks.scope_cancelled() { break }
+            let opening = scribe.with { mut s => s.logs.settle(ask, move got, std.perf.now_ns()) }
+            for _ in 0..opening { streams.push_linear(fork { follow_source(socket, ask, opening, scribe) }) }
+            if !wait_look(scribe) { break }
+        }
+        Vec.drain_with(move streams) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    false
+}
+
+/// Espera a que la ventana quiera otra cosa. `false` si antes hay que acabar.
+fn wait_change(request: u64, scribe: std.sync.Mutex<Scribe>) -> bool needs { std.tasks.Tasks } {
+    while nap(LOG_POLL_MS) {
+        let same = scribe.with { mut s => s.logs.is_for(request) }
+        if !same { return true }
+    }
+    false
+}
+
+/// Espera a que toque mirar otra vez qué pods hay: antes, si alguna lectura ha acabado. `false` si hay que acabar.
+fn wait_look(scribe: std.sync.Mutex<Scribe>) -> bool needs { std.tasks.Tasks } {
+    let waited: i64 = 0
+    while waited < LOG_PODS_MS {
+        if !nap(LOG_HURRY_MS) { return false }
+        waited += LOG_HURRY_MS
+        let hurry = scribe.with { mut s => std.mem.take(mut s.logs.hurry) }
+        if hurry { return true }
+    }
+    true
+}
+
+/// Los pods de los que se piden logs, con sus contenedores.
+fn read_log_pods(ask: LogAsk) -> Vec<LogPod> needs { http.Client } fails { KubeError } {
+    let filter = match ask.subject {
+        .Workload { .. } => "&labelSelector=${encoded(ask.selector)}",
+        .Pod { name, .. } => "&fieldSelector=${encoded("metadata.name=$name")}",
+    }
+    rows_of(fetch_pages_of(.Pods, ask.subject.place(), filter, REQUEST_MS)?) { body => try parse_log_pods(body) }?
+}
+
+/// Pone al día quién se lee con lo que ha contestado el clúster. Devuelve cuántos hay que abrir.
+fn LogDesk.settle(mut d: LogDesk, ask: LogAsk, move got: Result<Vec<LogPod>, KubeError>, now_ns: u64) -> u64 {
+    if !d.is_for(ask.request) { return 0 }
+    match move got {
+        .Ok(pods) => {
+            d.board.error = .None
+            let notes = d.board.plan(ask, move pods, now_ns)
+            d.tell(notes)
+        },
+        .Err(e) => {
+            // Sin permiso para ver los pods puede haberlo para el log de uno que se conoce.
+            if e is .Forbidden { .. } && ask.subject is .Pod { name, .. } {
+                let _ = d.board.plan(ask, [LogPod { name: name.clone() }], now_ns)
+            } else {
+                d.board.error = .Some(e)
+                d.board.rev += 1
+            }
+        },
+    }
+    let n: u64 = 0
+    for s in d.board.sources { if s.state == .Opening && !s.claimed { n += 1 } }
+    n
+}
+
+/// Lee uno de los contenedores que hay que abrir, hasta que se acabe o se corte. `opening` son los que se abren a
+/// la vez, para repartir las líneas de antes.
+fn follow_source(socket: str, ask: LogAsk, opening: u64, scribe: std.sync.Mutex<Scribe>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    let request = ask.request
+    let claimed = scribe.with { mut s => s.logs.claim(request) }
+    let .Some(who) = claimed else { return }
+    let source = scribe.with { mut s => s.logs.board.sources[who].clone() }
+    let tail = std.num.max(ask.tail / std.num.max(opening, 1), LOG_TAIL_MIN)
+    let left: Vec<LogLine> = Vec.new()
+    let end = read_source(socket, log_url(ask, source, tail), source, request, who, scribe, mut left)
+    let last = left.try_pop()
+    scribe.with { mut s => s.logs.closed(request, who, end.clone(), std.perf.now_ns(), last.clone()) }
+}
+
+/// Lee un log línea a línea y las deja en la mesa. Devuelve cómo ha acabado: `Read` si el clúster ha dicho que no hay
+/// más y `Cut` si no. Una última línea sin su salto queda en `left`, si aún se va a volver a pedir.
+fn read_source(
+    socket: str, url: str, source: LogSource, request: u64, who: u64, scribe: std.sync.Mutex<Scribe>, mut left: Vec<LogLine>,
+) -> SourceState
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let ask = http.ClientRequest {
+        // Un contenedor callado puede pasar horas sin escribir nada.
+        timeout: http.ClientTimeout { connect_ms: REQUEST_MS, headers_ms: REQUEST_MS, idle_ms: 0, total_ms: 0 },
+        ..http.ClientRequest.get(url)
+    }
+    let fd = try { provide { std.sys.Unix.Live } { std.sys.Unix.connect(socket)? } } catch { std.sys.IoError { .. } => return .Cut }
+    provide { http.TlsNone } {
+        try {
+            let stream = http.HttpStream.open_fd(move fd, ask, http.StreamConfig { allow_http: true })?
+            defer http.HttpStream.close(move stream)
+            if stream.status() != 200 { return log_refusal(stream.status(), read_some(mut stream)?) }
+            scribe.with { mut s => s.logs.opened(request, who) }
+            let reader = LineReader {}
+            let resume = Resume { at: source.last_at, same: source.same }
+            loop {
+                let chunk = stream.next_chunk()?
+                let lines: Vec<LogLine> = Vec.new()
+                match chunk {
+                    .Some(bytes) => reader.feed(bytes) { raw, lost => resume.keep(mut lines, read_line(raw, lost, resume.seen)) },
+                    .None => reader.finish() { raw, lost => resume.keep(mut lines, read_line(raw, lost, resume.seen)) },
+                }
+                if chunk is .None && !source.final { left.append_move(std.mem.take(mut lines)) }
+                if lines.len() > 0 { scribe.with { mut s => s.logs.heard(request, who, move lines) } }
+                if chunk is .None { return .Read }
+            }
+            .Cut
+        } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => .Cut }
+    }
+}
+
+/// El principio del cuerpo de una respuesta.
+fn read_some(mut stream: http.HttpStream) -> str
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError }
+{
+    let out: Vec<u8> = Vec.new()
+    while out.len() < REFUSAL_MAX {
+        let .Some(bytes) = stream.next_chunk()? else { break }
+        out.append_move(move bytes)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Al volver a pedir un log se repiten las líneas del último segundo: aquí se quitan las que ya se tienen.
+struct Resume {
+    at: i64,
+    same: u32,
+    /// La hora de la última que ha llegado, para las que no la lleven.
+    seen: i64 = 0,
+}
+
+fn Resume.keep(mut r: Resume, mut out: Vec<LogLine>, move l: LogLine) {
+    r.seen = l.at
+    if l.at < r.at { return }
+    if l.at == r.at && r.same > 0 {
+        r.same -= 1
+        return
+    }
+    out.push(l)
+}
+
+// Guardar en un archivo.
+
+fn run_saves(scribe: std.sync.Mutex<Scribe>) needs { std.sys.Fs, std.tasks.Tasks } {
+    while nap(LOG_POLL_MS) {
+        let asked = scribe.with { mut s => std.mem.take(mut s.logs.save) }
+        let .Some(job) = asked else { continue }
+        let path = try { save_new(job)? } catch { std.sys.IoError { .. } => "" }
+        scribe.with { mut s => s.logs.saved = .Some(path.clone()) }
+    }
+}

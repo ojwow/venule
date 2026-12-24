@@ -1,0 +1,112 @@
+/// Las versiones que se están viendo: las de la carga abierta y lo último que ha cambiado en todas. Qué se pide y cuándo.
+/// Cómo se leen está en `revisions.blood`.
+namespace venule
+
+/// La pestaña Versiones de la carga abierta. Se guarda en `State.detail`.
+struct VersionsTab {
+    /// Sin versiones y sin `error`, están cargando.
+    history: Option<VersionHistory> = .None,
+    error: Option<KubeError> = .None,
+    pending: bool = false,
+    /// Cuánto ha subido la lista.
+    scroll: f32 = 0.0,
+}
+
+/// Pide las versiones de la carga abierta si se está en su pestaña y no están ya pedidas.
+fn ask_versions(mut s: State, jobs: std.sync.Channel<Job>) {
+    if s.detail.versions.pending || s.detail.gone || !(s.route is .Detail { tab: .Versions, .. }) { return }
+    let .Some(d) = s.detail.selected else { return }
+    let job = Job.LoadVersions { request: s.detail.request, workload: d.clone() }
+    s.detail.versions.pending = jobs.try_send(move job) is .Ok(_)
+}
+
+fn versions_ready(mut s: State, request: u64, move history: VersionHistory) {
+    if s.detail.selected is .None || request != s.detail.request { return }
+    s.detail.versions.pending = false
+    s.detail.versions.history = .Some(history)
+    s.detail.versions.error = .None
+}
+
+fn versions_failed(mut s: State, request: u64, error: KubeError) {
+    if s.detail.selected is .None || request != s.detail.request { return }
+    s.detail.versions.pending = false
+    s.detail.versions.error = .Some(s.cause(error))
+}
+
+/// Va a la pestaña Versiones de una fila de la sección.
+fn open_latest(mut s: State, i: u64, jobs: std.sync.Channel<Job>) {
+    let r = s.latest.items[i].clone()
+    open_workload(mut s, r.kind, r.r#namespace, r.name, jobs)
+    enter(mut s, Route.Detail { kind: r.kind, r#namespace: r.r#namespace.clone(), name: r.name.clone(), tab: .Versions }, .Some(.Versions))
+    ask_versions(mut s, jobs)
+}
+
+// Lo que se pide.
+
+fn versions_list(kind: Kind) -> ListKind { if kind == .Deployment { .ReplicaSets } else { .Revisions } }
+
+/// Todas las versiones de una carga. Falla con `Missing` si la carga ya no está.
+fn fetch_versions(w: Workload) -> VersionHistory needs { http.Client } fails { KubeError } {
+    let asked: Vec<Asked> = rows_of(fetch_pages_of(list_for(w.kind), w.r#namespace, "&fieldSelector=${encoded("metadata.name=${w.name}")}", REQUEST_MS)?) { body => try parse_asked(w.kind, body) }?
+    if asked.len() == 0 { return VersionHistory {} }
+    let filter = if w.selector == "" { "" } else { "&labelSelector=${encoded(w.selector)}" }
+    let all = rows_of(fetch_pages_of(versions_list(w.kind), w.r#namespace, filter, REQUEST_MS)?) { body => try parse_versions(body) }?
+    history_of(w.kind, asked[0], [v.1.clone() for v in all if v.0 == asked[0].uid], all.len())
+}
+
+/// Lo último que ha cambiado en cada carga, y lo que no se ha podido leer. Falla solo si no se puede leer nada.
+fn fetch_latest(home: str, mut only: str) -> (Vec<LatestVersion>, Vec<KubeError>) needs { http.Client } fails { KubeError } {
+    let out: Vec<LatestVersion> = Vec.new()
+    let failed: Vec<KubeError> = Vec.new()
+    let read: u64 = 0
+    let kinds: [Kind; 3] = [.Deployment, .StatefulSet, .DaemonSet]
+    for kind in kinds {
+        let got = try latest_of(kind, home, mut only)
+        match move got {
+            .Ok(rows) => {
+                out.append_move(move rows)
+                read += 1
+            },
+            // Los StatefulSets y los DaemonSets guardan las suyas en la misma lista.
+            .Err(e) => if !failed.contains(e) { failed.push(e) },
+        }
+    }
+    if read == 0 { fail failed[0].clone() }
+    (out, failed)
+}
+
+fn latest_of(kind: Kind, home: str, mut only: str) -> Vec<LatestVersion> needs { http.Client } fails { KubeError } {
+    let kept = fetch_kept(versions_list(kind), home, mut only)?
+    let out: Vec<LatestVersion> = Vec.new()
+    let asked: Vec<Asked> = rows_of(fetch_permitted(list_for(kind), home, mut only)?) { body => try parse_asked(kind, body) }?
+    for w in asked {
+        let .Some(versions) = kept.lookup_str(w.uid) else { continue }
+        let h = history_of(kind, w, move versions, 1)
+        let version = h.versions[0].clone()
+        version.template = .Null
+        out.push(LatestVersion { kind, r#namespace: w.r#namespace.clone(), name: w.name.clone(), version, marks: version_marks(h) })
+    }
+    out
+}
+
+/// Las versiones de todas las cargas, por el `uid` de su dueña. De cada una solo se guardan las plantillas de las dos más
+/// nuevas, que son las que se comparan: pueden ser miles.
+fn fetch_kept(list: ListKind, home: str, mut only: str) -> std.Map<str, Vec<Version>> needs { http.Client } fails { KubeError } {
+    let out: std.Map<str, Vec<Version>> = std.Map.new()
+    let pages = Pages.of(list, only, "")
+    while !pages.done {
+        let .Body(body) = pages.next_permitted(home, mut only)? else {
+            out.clear()
+            continue
+        }
+        let .Ok(rows) = try parse_versions(body) else { fail .BadData }
+        for r in rows {
+            let all = out.lookup_str(r.0) ?? Vec.new()
+            all.push(r.1.clone())
+            all.sort_by { (a: Version, b: Version) -> std.Ordering => b.number.cmp(a.number) }
+            for i in 2..all.len() { all[i].template = .Null }
+            out.insert(r.0.clone(), all)
+        }
+    }
+    out
+}

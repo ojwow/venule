@@ -1,0 +1,17 @@
+Venule incluye estas letras, cada una con su propia licencia:
+
+- Atkinson Hyperlegible Next, pesos 400 y 600.
+  Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors
+  (https://github.com/googlefonts/atkinson-hyperlegible-next)
+  SIL Open Font License 1.1: assets/fonts/OFL-AtkinsonHyperlegibleNext.txt
+
+- Atkinson Hyperlegible Mono, peso 400.
+  Copyright 2020-2024 The Atkinson Hyperlegible Mono Project Authors
+  (https://github.com/googlefonts/atkinson-hyperlegible-next-mono)
+  SIL Open Font License 1.1: assets/fonts/OFL-AtkinsonHyperlegibleMono.txt
+
+Los archivos .ttf son cortes de un solo peso de las letras variables que
+publica Google Fonts. Los de Atkinson Hyperlegible Next están modificados:
+sus cifras normales son las de ancho fijo que la propia letra ya trae (tnum),
+para que los números queden alineados en columnas. El de Mono no tiene más
+cambios.

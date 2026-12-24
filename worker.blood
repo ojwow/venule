@@ -1,0 +1,384 @@
+/// Las tareas que hablan con el clúster y la que vigila el proxy. Hablan por canales, así que la
+/// ventana nunca espera a la red.
+namespace venule
+
+/// Las filas de una lista que se pide cada poco.
+enum Rows {
+    Workloads { kind: Kind, items: Vec<Workload> },
+    Jobs { items: Vec<JobRow> },
+    CronJobs { items: Vec<CronRow> },
+    Hpas { items: Vec<HpaRow> },
+    /// Quedan más sin leer si `more`.
+    Pods { items: Vec<PodRow>, more: bool },
+    /// Sin su uso, que va aparte: lo da metrics-server, que puede faltar o tardar.
+    Nodes { items: Vec<NodeRow> },
+    NodeUsage { items: Vec<NodeUsage> },
+    /// Ya agrupados. `oldest` es cuándo pasó por última vez el más antiguo; 0 si no se sabe.
+    Events { items: Vec<EventGroup>, more: bool, oldest: i64 },
+    /// `failed` es lo que no se ha podido leer.
+    Versions { items: Vec<LatestVersion>, failed: Vec<KubeError> },
+    /// Las de las pantallas de operadores.
+    Own(OwnRows),
+}
+
+fn Rows.list(r: Rows) -> ListKind {
+    match r {
+        .Workloads { kind, .. } => list_for(kind),
+        .Jobs { .. } => .Jobs,
+        .CronJobs { .. } => .CronJobs,
+        .Hpas { .. } => .Hpas,
+        .Pods { .. } => .Pods,
+        .Nodes { .. } => .Nodes,
+        .NodeUsage { .. } => .NodeUsage,
+        .Events { .. } => .Events,
+        .Versions { .. } => .Versions,
+        .Own(rows) => rows.list(),
+    }
+}
+
+/// Lo que las tareas le cuentan a la ventana. `request` es el del trabajo que lo pidió.
+enum Reply {
+    /// `only` es el único namespace que hay permiso para ver en esa lista; vacío si se ven todos.
+    Listed { rows: Rows, at: i64, only: str },
+    /// Las demás listas siguen por su cuenta.
+    ListFailed { list: ListKind, error: KubeError, at: i64 },
+    /// El proxy ha acabado por su cuenta: ya no se puede pedir nada.
+    ProxyGone,
+    /// Lo que había apuntado de otras veces, leído a la hora `at`.
+    HistoryReady { history: History, at: i64 },
+    /// El historial se ha empezado a guardar en el disco o, si no `saved`, ya no se puede.
+    Keeping { saved: bool },
+    /// El sistema está en oscuro o en claro.
+    Scheme { dark: bool },
+    /// No se ha podido abrir una dirección en el navegador.
+    NotOpened { why: Text },
+    GraphReady { request: u64, graph: Graph },
+    GraphFailed { request: u64, error: KubeError },
+    EventsReady { request: u64, items: Vec<Event> },
+    EventsFailed { request: u64, error: KubeError },
+    VersionsReady { request: u64, history: VersionHistory },
+    VersionsFailed { request: u64, error: KubeError },
+}
+
+/// Lo que la ventana pide a `run_jobs`.
+enum Job {
+    LoadGraph { request: u64, workload: Workload },
+    LoadEvents { request: u64, r#namespace: str, pod: str },
+    LoadVersions { request: u64, workload: Workload },
+}
+
+/// Las que se piden siempre, porque Latido las graba esté abierta la pantalla que esté. También el uso de
+/// los nodos, que no está aquí porque puede faltar sin que falle nada.
+const LATIDO_LISTS: [ListKind; 6] = [.Deployments, .StatefulSets, .DaemonSets, .Jobs, .CronJobs, .Nodes]
+/// Las que solo se piden si las quiere la pantalla abierta.
+const SCREEN_LISTS: [ListKind; 8] = [.Hpas, .Pods, .Events, .Versions, .Operators, .Releases, .Crds, .Objects]
+
+/// Cada cuánto se pide una lista.
+fn refresh_ms(list: ListKind) -> i64 {
+    match list {
+        .Deployments | .StatefulSets | .DaemonSets | .Pods => 5_000,
+        .Nodes | .NodeUsage | .Versions | .Operators | .Releases | .Crds | .Objects => 30_000,
+        .Events => 10_000,
+        _ => 15_000,
+    }
+}
+
+/// Con más segundos entre dos lecturas de una lista no se sabe qué ha pasado en medio: han faltado tres.
+fn max_silence(list: ListKind) -> i64 { refresh_ms(list) * 7 / 2_000 }
+
+/// Cada cuánto mira una tarea en espera si tiene que acabar. `Task.cancel` no despierta
+/// a quien espera en `send` o `recv`, así que aquí no se usan.
+const POLL_MS: i64 = 100
+const DRAIN_MS: i64 = 500
+
+/// Pide las listas, cada una por su cuenta: una lenta o que falla no estorba a las demás. `wanted`
+/// son las que quiere la pantalla abierta, y las cambia la ventana. Acaba al cancelar su tarea o
+/// cerrar `out`. `home` es el namespace del contexto.
+fn run_lists(wanted: std.sync.Mutex<Vec<ListKind>>, home: str, scribe: std.sync.Mutex<Scribe>, out: std.sync.Channel<Reply>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let _ = all {
+        run_list(.Deployments, home, scribe, out),
+        run_list(.StatefulSets, home, scribe, out),
+        run_list(.DaemonSets, home, scribe, out),
+        run_list(.Jobs, home, scribe, out),
+        run_list(.CronJobs, home, scribe, out),
+        run_list(.Nodes, home, scribe, out),
+        run_list(.NodeUsage, home, scribe, out),
+        run_wanted_list(.Hpas, wanted, home, out),
+        run_wanted_list(.Versions, wanted, home, out),
+        run_pods(wanted, home, out),
+        run_events(wanted, home, out),
+    }
+}
+
+/// Pide `list` una y otra vez, empezando ya, y apunta lo que ve. A mitad de una petición, solo cancelar la corta.
+fn run_list(list: ListKind, home: str, scribe: std.sync.Mutex<Scribe>, out: std.sync.Channel<Reply>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let only = ""
+    loop {
+        let reply = read_list(list, home, mut only)
+        scribe.with { mut s => s.note(reply) }
+        if !leave_reply(out, list, move reply) { return }
+    }
+}
+
+/// Entrega `reply` y espera a que toque pedir su lista otra vez. Si para entonces la ventana no la ha recogido,
+/// porque está parada u oculta, la tira: viene otra más nueva, y mientras se sigue apuntando. `false` si hay
+/// que acabar.
+fn leave_reply(out: std.sync.Channel<Reply>, list: ListKind, move reply: Reply) -> bool needs { std.tasks.Tasks } {
+    let left: Option<Reply> = .Some(move reply)
+    for _ in 0..refresh_ms(list) / POLL_MS {
+        if std.mem.take(mut left) is .Some(r) {
+            match move out.try_send(move r) {
+                .Ok(_) => (),
+                .Err(.Closed { .. }) => return false,
+                .Err(.Full { item }) => left = .Some(item),
+            }
+        }
+        if !pause(out) { return false }
+    }
+    true
+}
+
+/// Como `run_list`, pero solo mientras `list` esté en `wanted`.
+fn run_wanted_list(
+    list: ListKind,
+    wanted: std.sync.Mutex<Vec<ListKind>>,
+    home: str,
+    out: std.sync.Channel<Reply>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let only = ""
+    loop {
+        if is_wanted(wanted, list) {
+            if !deliver(out, read_list(list, home, mut only)) { return }
+            if !wait_refresh(out, list) { return }
+        } else {
+            if !pause(out) { return }
+        }
+    }
+}
+
+fn is_wanted(wanted: std.sync.Mutex<Vec<ListKind>>, list: ListKind) -> bool { wanted.with { mut w => w.contains(list) } }
+
+/// Los pods que se leen como mucho. Con más, la lista dice que hay más.
+const POD_LIMIT: u64 = 10_000
+
+/// Como `run_wanted_list`, para los pods, que pueden ser miles: mientras la ventana no tiene ninguno enseña
+/// cada página según llega. Después, la lista solo cambia entera, para que no encoja y vuelva a crecer. Si se
+/// sale de la pantalla, deja de pedir páginas.
+fn run_pods(wanted: std.sync.Mutex<Vec<ListKind>>, home: str, out: std.sync.Channel<Reply>)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+{
+    let only = ""
+    let shown: u64 = 0
+    loop {
+        if !is_wanted(wanted, .Pods) {
+            if !pause(out) { return }
+            continue
+        }
+        let pods: Vec<PodRow> = Vec.new()
+        let pages = Pages.of(.Pods, only, "")
+        let error: Option<KubeError> = .None
+        let by_pages = shown == 0
+        while !pages.done && pods.len() < POD_LIMIT && is_wanted(wanted, .Pods) {
+            let got = try read_pods(mut pages, home, mut only)
+            match move got {
+                .Ok(.Some(rows)) => pods.append_move(move rows),
+                .Ok(.None) => pods.clear(),
+                .Err(e) => {
+                    error = .Some(e)
+                    break
+                },
+            }
+            // Si la lista ha tenido que empezar otra vez, hasta que pase de lo que ya se ve no se enseña.
+            if by_pages && !pages.done && pods.len() > shown {
+                if !deliver(out, pods_listed(pods.clone(), true, only)) { return }
+                shown = pods.len()
+            }
+        }
+        if error is .Some(e) {
+            if !deliver(out, Reply.ListFailed { list: .Pods, error: e.clone(), at: wall_seconds() }) { return }
+        } else if pages.done || pods.len() >= POD_LIMIT {
+            shown = pods.len()
+            if !deliver(out, pods_listed(move pods, !pages.done, only)) { return }
+        } else {
+            // A medias porque se ha salido de la pantalla: al volver se pide sin esperar.
+            continue
+        }
+        if !wait_refresh(out, .Pods) { return }
+    }
+}
+
+fn pods_listed(move items: Vec<PodRow>, more: bool, only: str) -> Reply needs { std.sys.Clock } {
+    Reply.Listed { rows: Rows.Pods { items, more }, at: wall_seconds(), only: only.clone() }
+}
+
+/// La página que toca, o `.None` si hay que empezar otra vez.
+fn read_pods(mut pages: Pages, home: str, mut only: str) -> Option<Vec<PodRow>> needs { http.Client } fails { KubeError } {
+    let .Body(body) = pages.next_permitted(home, mut only)? else { return .None }
+    let .Ok(rows) = try parse_pods(body) else { fail .BadData }
+    .Some(rows)
+}
+
+fn read_list(list: ListKind, home: str, mut only: str) -> Reply
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let rows = read_rows(list, home, mut only)?
+        Reply.Listed { rows, at: wall_seconds(), only: only.clone() }
+    } catch { error => Reply.ListFailed { list, error, at: wall_seconds() } }
+}
+
+fn read_rows(list: ListKind, home: str, mut only: str) -> Rows
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { KubeError }
+{
+    match list {
+        .Deployments => read_workloads(.Deployment, home, mut only)?,
+        .StatefulSets => read_workloads(.StatefulSet, home, mut only)?,
+        .DaemonSets => read_workloads(.DaemonSet, home, mut only)?,
+        .Jobs => Rows.Jobs { items: fetch_jobs(home, mut only)? },
+        .CronJobs => read_cronjobs(home, mut only)?,
+        .Hpas => Rows.Hpas { items: fetch_hpas(home, mut only)? },
+        .Nodes => Rows.Nodes { items: fetch_nodes()? },
+        .NodeUsage => Rows.NodeUsage { items: fetch_node_usage()? },
+        .Versions => {
+            let (items, failed) = fetch_latest(home, mut only)?
+            Rows.Versions { items, failed }
+        },
+        // Los pods van en `run_pods`; los eventos, en `run_events`; los operadores, en `run_operators`, y las demás no se
+        // piden cada poco.
+        .Pods | .Services | .Ingresses | .Events | .ReplicaSets | .Revisions | .Operators | .Releases | .Crds | .Objects => fail .BadData,
+    }
+}
+
+fn read_cronjobs(home: str, mut only: str) -> Rows
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { KubeError }
+{
+    let items = fetch_cronjobs(home, mut only)?
+    let now = wall_seconds()
+    for c in mut items { c.next_at = next_run(c, now) }
+    Rows.CronJobs { items }
+}
+
+fn read_workloads(kind: Kind, home: str, mut only: str) -> Rows
+    needs { http.Client, std.sys.Clock } fails { KubeError }
+{
+    let items = fetch_workloads(kind, home, mut only, wall_seconds())?
+    sort_workloads(mut items)
+    Rows.Workloads { kind, items }
+}
+
+/// Entrega `reply`, esperando si no cabe. `false` si hay que acabar.
+fn deliver(out: std.sync.Channel<Reply>, move reply: Reply) -> bool needs { std.tasks.Tasks } {
+    loop {
+        match move out.try_send(move reply) {
+            .Ok(_) => return true,
+            .Err(.Closed { .. }) => return false,
+            .Err(.Full { item }) => reply = item,
+        }
+        if !pause(out) { return false }
+    }
+}
+
+/// `false` si hay que acabar.
+fn wait_refresh(out: std.sync.Channel<Reply>, list: ListKind) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..refresh_ms(list) / POLL_MS {
+        if !pause(out) { return false }
+    }
+    true
+}
+
+/// Espera `POLL_MS`. `false` si la tarea está cancelada o `out`, cerrado.
+fn pause(out: std.sync.Channel<Reply>) -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.millis(POLL_MS))? } catch { std.tasks.Cancelled { .. } => return false }
+    !out.is_closed()
+}
+
+/// Hace los trabajos de uno en uno. Si se acumulan, solo el mapa, los eventos y las versiones
+/// más nuevos; los eventos primero, que son una sola petición, y las versiones después. Acaba al cancelar su tarea
+/// o cerrar cualquiera de los dos canales; lo que quede en `jobs` al cerrarlo sí se hace.
+fn run_jobs(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Reply>)
+    needs { http.Client, std.tasks.Tasks }
+{
+    let graph: Option<Job> = .None
+    let events: Option<Job> = .None
+    let versions: Option<Job> = .None
+    loop {
+        if std.tasks.scope_cancelled() || out.is_closed() { return }
+        if graph is .None && events is .None && versions is .None {
+            let got = jobs.recv_timeout(POLL_MS.to_u64() * 1_000_000)
+            if got is .Err(.Timeout) { continue }
+            let .Ok(job) = move got else { return }
+            keep_newest(mut graph, mut events, mut versions, move job)
+        }
+        loop {
+            let .Ok(job) = jobs.try_recv() else { break }
+            keep_newest(mut graph, mut events, mut versions, move job)
+        }
+        let next = if events.is_some() { std.mem.take(mut events) } else if versions.is_some() { std.mem.take(mut versions) } else { std.mem.take(mut graph) }
+        if next is .Some(job) {
+            if !deliver(out, run_job(job)) { return }
+        }
+    }
+}
+
+fn keep_newest(mut graph: Option<Job>, mut events: Option<Job>, mut versions: Option<Job>, move job: Job) {
+    match job {
+        .LoadGraph { .. } => graph = .Some(move job),
+        .LoadEvents { .. } => events = .Some(move job),
+        .LoadVersions { .. } => versions = .Some(move job),
+    }
+}
+
+fn run_job(job: Job) -> Reply needs { http.Client, std.tasks.Tasks } {
+    match job {
+        .LoadGraph { request, workload } => try {
+            Reply.GraphReady { request, graph: fetch_graph(workload)? }
+        } catch { error => Reply.GraphFailed { request, error } },
+        .LoadEvents { request, r#namespace, pod } => try {
+            Reply.EventsReady { request, items: fetch_events(r#namespace, pod)? }
+        } catch { error => Reply.EventsFailed { request, error } },
+        .LoadVersions { request, workload } => try {
+            Reply.VersionsReady { request, history: fetch_versions(workload)? }
+        } catch { error => Reply.VersionsFailed { request, error } },
+    }
+}
+
+/// Vacía la salida del proxy de vez en cuando y avisa si ha muerto. Acaba entonces o al
+/// cancelar su tarea. La ventana no puede hacerlo: sus cierres no modifican nada de fuera, y su
+/// estado no admite un `Proxy`. No abre otro: desde una tarea no se puede (ver `open_proxy`).
+fn keep_drained(proxy: std.sync.Mutex<Proxy>, out: std.sync.Channel<Reply>) needs { std.tasks.Tasks } {
+    loop {
+        let alive = proxy.with { mut p => p.drain() }
+        if !alive {
+            let _ = deliver(out, .ProxyGone)
+            return
+        }
+        try { std.tasks.sleep(std.time.millis(DRAIN_MS))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+/// Cada cuánto se mira si el sistema ha cambiado de claro a oscuro.
+const SCHEME_MS: i64 = 10_000
+
+/// Pregunta ya y luego cada poco si el sistema está en claro o en oscuro, avisa si no es lo que se sabía
+/// (`known`) y lo guarda en `dir`. Acaba al cancelar su tarea o cerrar `out`.
+fn follow_scheme(dir: str, known: Option<bool>, out: std.sync.Channel<Reply>)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let last = known
+    loop {
+        if system_dark() is .Some(now) && last != .Some(now) {
+            last = .Some(now)
+            if !deliver(out, Reply.Scheme { dark: now }) { return }
+            remember_scheme(dir, now)
+        }
+        for _ in 0..SCHEME_MS / POLL_MS {
+            if !pause(out) { return }
+        }
+    }
+}
+
+fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }

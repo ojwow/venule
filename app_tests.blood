@@ -1,0 +1,607 @@
+/// Tests del estado: sin ventana, sin red y con el tiempo puesto a mano.
+namespace venule
+
+const SEC: u64 = 1_000_000_000
+
+/// Tres deploys en dos namespaces, ya en el orden de la lista.
+fn sample_list() -> Vec<Workload> {
+    [
+        sample_deploy("tienda", "pagos-api", .Broken),
+        sample_deploy("blog", "pagos-web", .Healthy),
+        sample_deploy("tienda", "catalogo", .Healthy),
+    ]
+}
+
+/// Llega la lista de Deployments.
+fn deploys_listed(move items: Vec<Workload>, at: i64, only: str) -> Reply {
+    Reply.Listed { rows: Rows.Workloads { kind: .Deployment, items }, at, only: only.clone() }
+}
+
+fn listed(at: i64) -> Reply { deploys_listed(sample_list(), at, "") }
+
+/// Lo que envía pulsar un Deployment, en su lista o en el buscador.
+fn open_deploy_msg(ns: str, name: str) -> Msg { Msg.Go(deploy_route(ns, name), .Mouse) }
+
+fn deploy_route(ns: str, name: str) -> Route {
+    Route.Detail { kind: .Deployment, r#namespace: ns.clone(), name: name.clone(), tab: .Map }
+}
+
+/// Un mapa de un solo nodo, para distinguir unos de otros.
+fn small_graph(title: str) -> Graph {
+    Graph { nodes: [Node { kind: .Workload, key: WORKLOAD_KEY, title: title.clone() }] }
+}
+
+fn shown_graph(s: State) -> str {
+    match s.detail.graph {
+        .Some(g) => titles(g),
+        .None => "",
+    }
+}
+
+fn shown_events(s: State) -> str {
+    match s.detail.events {
+        .Some(items) => std.text.join([e.reason.clone() for e in items], " "),
+        .None => "-",
+    }
+}
+
+fn names(s: State) -> str {
+    std.text.join([std.text.split(r.key, "/")[1].clone() for r in s.table.rows], " ")
+}
+
+/// Los trabajos en espera, en orden: `mapa ID DEPLOY READY` o `eventos ID NAMESPACE/POD`.
+fn queued(jobs: std.sync.Channel<Job>) -> str {
+    let out: Vec<str> = Vec.new()
+    loop {
+        let .Ok(job) = jobs.try_recv() else { return std.text.join(out, "|") }
+        match job {
+            .LoadGraph { request, workload } => out.push("mapa $request ${workload.name} ${workload.ready}"),
+            .LoadVersions { request, workload } => out.push("versiones $request ${workload.name}"),
+            .LoadEvents { request, r#namespace, pod } => out.push("eventos $request ${r#namespace}/$pod"),
+        }
+    }
+}
+
+/// Un estado con los canales que usaría la ventana.
+linear struct Rig {
+    s: State,
+    replies: std.sync.Channel<Reply>,
+    jobs: std.sync.Channel<Job>,
+    wanted: std.sync.Mutex<Vec<ListKind>>,
+    scribe: std.sync.Mutex<Scribe>,
+}
+
+fn rig() -> Rig {
+    let s = State.new()
+    enter(mut s, Route.Workloads { kind: .Deployment }, .None)
+    apply_reply(mut s, listed(1000))
+    Rig {
+        s,
+        replies: std.sync.Channel.new<Reply>(8),
+        jobs: std.sync.Channel.new<Job>(8),
+        wanted: std.sync.Mutex.new<Vec<ListKind>>(Vec.new()),
+        scribe: new_scribe(),
+    }
+}
+
+fn Rig.does(mut r: Rig, move msg: Msg) { update(mut r.s, move msg, r.replies, r.jobs, 0) }
+
+/// Llega una respuesta y la ventana la recoge en el siguiente tick.
+fn Rig.gets(mut r: Rig, move reply: Reply) {
+    let _ = r.replies.try_send(move reply)
+    r.does(Msg.Tick(0))
+}
+
+fn Rig.done(move r: Rig) {
+    let Rig { replies, jobs, wanted, scribe, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move scribe)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move wanted)
+}
+
+test "late graph is dropped" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.does(open_deploy_msg("tienda", "catalogo"))
+    assert r.s.detail.request == 2
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("viejo") })
+    r.gets(Reply.GraphFailed { request: 1, error: .Unreachable })
+    assert r.s.detail.graph is .None
+    assert r.s.detail.graph_error is .None
+    assert r.s.detail.graph_pending
+    r.gets(Reply.GraphReady { request: 2, graph: small_graph("nuevo") })
+    assert shown_graph(r.s) == "nuevo"
+    assert !r.s.detail.graph_pending
+    r.done()
+}
+
+test "a graph that arrives after going back is dropped" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.does(.Back)
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("viejo") })
+    assert r.s.detail.selected is .None
+    assert r.s.detail.graph is .None
+    r.done()
+}
+
+test "error keeps last data" {
+    let s = State.new()
+    apply_reply(mut s, listed(1000))
+    apply_reply(mut s, Reply.ListFailed { list: .Deployments, error: .Unreachable, at: 0 })
+    assert s.deployments.items.len() == 3
+    assert s.deployments.last_ok == 1000
+    assert s.deployments.error == .Some(.Unreachable)
+}
+
+test "recovery clears error" {
+    let s = State.new()
+    apply_reply(mut s, Reply.ListFailed { list: .Deployments, error: .Unreachable, at: 0 })
+    apply_reply(mut s, listed(1005))
+    assert s.deployments.error is .None
+    assert s.deployments.last_ok == 1005
+}
+
+test "without the proxy, that is the error until the end" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    r.does(Msg.Detail(.Open(pod_key("p1"))))
+    r.gets(Reply.GraphFailed { request: 1, error: .Unreachable })
+    r.gets(Reply.EventsFailed { request: 1, error: .Unreachable })
+    r.gets(.ProxyGone)
+    assert r.s.deployments.error == .Some(.ProxyGone)
+    assert r.s.detail.graph_error == .Some(.ProxyGone)
+    assert r.s.detail.events_error == .Some(.ProxyGone)
+    r.gets(Reply.ListFailed { list: .Deployments, error: .Unreachable, at: 0 })
+    r.gets(Reply.GraphFailed { request: 1, error: .Unreachable })
+    r.gets(Reply.EventsFailed { request: 1, error: .Unreachable })
+    assert r.s.deployments.error == .Some(.ProxyGone)
+    assert r.s.detail.graph_error == .Some(.ProxyGone)
+    assert r.s.detail.events_error == .Some(.ProxyGone)
+    // Una lista que ya venía de camino no lo arregla.
+    r.gets(listed(1005))
+    assert r.s.deployments.last_ok == 1005
+    assert r.s.deployments.error == .Some(.ProxyGone)
+    assert shown_graph(r.s) == "mapa"
+    r.done()
+}
+
+test "it can start with an error" {
+    let s = State.failed(.NoKubectl)
+    assert s.deployments.error == .Some(.NoKubectl)
+    assert s.deployments.items.len() == 0
+    assert s.table.rows.len() == 0
+}
+
+test "filters combine" {
+    let r = rig()
+    assert names(r.s) == "pagos-api pagos-web catalogo"
+    r.does(Msg.Filter(" PAG "))
+    assert names(r.s) == "pagos-api pagos-web"
+    r.does(Msg.PickNamespace("tienda"))
+    assert names(r.s) == "pagos-api"
+    r.does(Msg.Filter(""))
+    assert names(r.s) == "pagos-api catalogo"
+    r.does(Msg.PickNamespace("tien"))
+    assert names(r.s) == ""
+    r.done()
+}
+
+test "namespaces are sorted and unique" {
+    let s = State.new()
+    apply_reply(mut s, listed(1000))
+    assert std.text.join(namespaces(s), " ") == "blog tienda"
+}
+
+test "the chosen namespace is kept when it disappears" {
+    let r = rig()
+    r.does(Msg.PickNamespace("blog"))
+    r.gets(deploys_listed([sample_deploy("tienda", "catalogo", .Healthy)], 1005, ""))
+    assert r.s.namespace_filter == "blog"
+    assert names(r.s) == ""
+    r.gets(listed(1010))
+    assert names(r.s) == "pagos-web"
+    r.done()
+}
+
+test "selected deploy deleted" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    assert !r.s.detail.gone
+    assert queued(r.jobs) == "mapa 1 pagos-api 1"
+
+    // Uno con el mismo nombre en otro namespace no cuenta.
+    r.gets(deploys_listed([sample_deploy("blog", "pagos-api", .Healthy)], 1005, ""))
+    assert r.s.detail.gone
+    assert shown_graph(r.s) == "mapa"
+    assert queued(r.jobs) == ""
+
+    r.gets(listed(1010))
+    assert !r.s.detail.gone
+    assert queued(r.jobs) == "mapa 1 pagos-api 1"
+    r.done()
+}
+
+test "a late events failure does not cover the last ones of a deleted deploy" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.does(Msg.Detail(.Open(pod_key("p1"))))
+    let last = Event { reason: "BackOff", message: "", at: 0 }
+    r.gets(Reply.EventsReady { request: 1, items: [last] })
+    r.gets(listed(1005))
+    r.gets(deploys_listed(Vec.new(), 1010, ""))
+    r.gets(Reply.EventsFailed { request: 1, error: .Unreachable })
+    assert shown_events(r.s) == "BackOff"
+    assert r.s.detail.events_error is .None
+    assert !r.s.detail.events_pending
+    r.done()
+}
+
+/// Mapa abierto, refresco en marcha y el deploy desaparece de la lista.
+fn gone_while_refreshing() -> Rig {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    r.gets(listed(1005))
+    r.gets(deploys_listed(Vec.new(), 1010, ""))
+    let _ = queued(r.jobs)
+    r
+}
+
+test "a refresh that ends after the deploy is gone keeps the map" {
+    let r = gone_while_refreshing()
+    assert r.s.detail.graph_pending
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("vacio") })
+    assert shown_graph(r.s) == "mapa"
+    assert !r.s.detail.graph_pending
+    r.gets(listed(1015))
+    assert queued(r.jobs) == "mapa 1 pagos-api 1"
+    r.done()
+}
+
+test "a refresh that fails after the deploy is gone shows no error" {
+    let r = gone_while_refreshing()
+    r.gets(Reply.GraphFailed { request: 1, error: .Unreachable })
+    assert shown_graph(r.s) == "mapa"
+    assert r.s.detail.graph_error is .None
+    assert !r.s.detail.graph_pending
+    r.done()
+}
+
+test "the first map can still arrive after the deploy is gone" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(deploys_listed(Vec.new(), 1005, ""))
+    r.gets(Reply.GraphFailed { request: 1, error: .Unreachable })
+    assert r.s.detail.graph_error == .Some(.Unreachable)
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    assert shown_graph(r.s) == "mapa"
+    assert r.s.detail.graph_error is .None
+    r.done()
+}
+
+test "opening a deploy clears the previous map" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    r.does(Msg.Detail(.Open(pod_key("p1"))))
+    r.gets(Reply.EventsFailed { request: 1, error: .Unreachable })
+    r.gets(Reply.GraphFailed { request: 1, error: .Unreachable })
+    r.does(open_deploy_msg("tienda", "catalogo"))
+    assert r.s.detail.graph is .None
+    assert r.s.detail.graph_error is .None
+    assert r.s.detail.open is .None
+    assert r.s.detail.events is .None
+    assert r.s.detail.events_error is .None
+    let .Some(d) = r.s.detail.selected else { assert false; return r.done() }
+    assert d.name == "catalogo"
+    // Un deploy que no está en la lista no abre nada.
+    r.does(open_deploy_msg("tienda", "nada"))
+    assert r.s.detail.request == 2
+    r.done()
+}
+
+test "each new list refreshes the open map with fresh numbers" {
+    let r = rig()
+    r.gets(listed(1001))
+    assert queued(r.jobs) == ""
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    assert queued(r.jobs) == "mapa 1 pagos-api 1"
+
+    // Con uno pendiente no se pide otro.
+    r.gets(listed(1005))
+    assert queued(r.jobs) == ""
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("uno") })
+    r.gets(Reply.ListFailed { list: .Deployments, error: .Unreachable, at: 0 })
+    assert queued(r.jobs) == ""
+
+    let items = sample_list()
+    items[0].ready = 3
+    r.gets(deploys_listed(items, 1010, ""))
+    assert queued(r.jobs) == "mapa 1 pagos-api 3"
+    assert shown_graph(r.s) == "uno"
+    r.gets(Reply.GraphFailed { request: 1, error: .Unreachable })
+    assert shown_graph(r.s) == "uno"
+    assert r.s.detail.graph_error == .Some(.Unreachable)
+
+    r.gets(listed(1015))
+    assert r.s.detail.graph_error == .Some(.Unreachable)
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("dos") })
+    assert shown_graph(r.s) == "dos"
+    assert r.s.detail.graph_error is .None
+    r.done()
+}
+
+test "a list and a map in the same tick still refresh" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    let _ = queued(r.jobs)
+    let _ = r.replies.try_send(listed(1005))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("uno") })
+    assert shown_graph(r.s) == "uno"
+    assert queued(r.jobs) == "mapa 1 pagos-api 1"
+    r.done()
+}
+
+test "events of another pod are dropped" {
+    let r = rig()
+    r.does(Msg.Detail(.Open(pod_key("p0"))))
+    assert r.s.detail.open is .None
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    r.does(Msg.Detail(.Open(pod_key("p1"))))
+    r.does(Msg.Detail(.Open(pod_key("p2"))))
+    assert queued(r.jobs) == "mapa 1 pagos-api 1|eventos 1 tienda/p1|eventos 2 tienda/p2"
+    assert r.s.detail.request == 1
+    assert shown_graph(r.s) == "mapa"
+    r.gets(Reply.EventsReady { request: 1, items: [Event { reason: "Viejo", message: "", at: 0 }] })
+    r.gets(Reply.EventsFailed { request: 1, error: .Unreachable })
+    assert r.s.detail.events is .None
+    assert r.s.detail.events_error is .None
+    r.gets(Reply.EventsReady { request: 2, items: [Event { reason: "BackOff", message: "", at: 0 }] })
+    assert shown_events(r.s) == "BackOff"
+    r.done()
+}
+
+test "events refresh with the map" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    r.does(Msg.Detail(.Open(pod_key("p1"))))
+    let _ = queued(r.jobs)
+    r.gets(listed(1005))
+    assert queued(r.jobs) == "mapa 1 pagos-api 1"
+    r.gets(Reply.EventsFailed { request: 1, error: KubeError.Forbidden { list: .Events } })
+    assert r.s.detail.events_error == .Some(KubeError.Forbidden { list: .Events })
+    r.gets(listed(1010))
+    assert queued(r.jobs) == "eventos 1 tienda/p1"
+    r.gets(Reply.EventsReady { request: 1, items: Vec.new() })
+    assert r.s.detail.events_error is .None
+    assert shown_events(r.s) == ""
+    r.done()
+}
+
+test "on another tab the events of the open pod are not asked for, and coming back asks at once" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    r.does(Msg.Detail(.Open(pod_key("p1"))))
+    r.gets(Reply.EventsReady { request: 1, items: Vec.new() })
+    r.does(Msg.Detail(.Show(.Latido, .Mouse)))
+    let _ = queued(r.jobs)
+    r.gets(listed(1005))
+    assert queued(r.jobs) == "mapa 1 pagos-api 1"
+    r.does(Msg.Detail(.Show(.Map, .Mouse)))
+    assert queued(r.jobs) == "eventos 2 tienda/p1"
+    r.done()
+}
+
+test "back closes the pod and then the map" {
+    let r = rig()
+    r.does(Msg.PickNamespace("tienda"))
+    r.does(Msg.Filter("pag"))
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(Reply.GraphReady { request: 1, graph: small_graph("mapa") })
+    r.does(Msg.Detail(.Open(pod_key("p1"))))
+    r.does(.Back)
+    assert r.s.detail.open is .None
+    assert shown_graph(r.s) == "mapa"
+    r.gets(Reply.EventsReady { request: 1, items: Vec.new() })
+    assert r.s.detail.events is .None
+    r.does(.Back)
+    assert r.s.detail.selected is .None
+    assert r.s.detail.graph is .None
+    r.does(.Back)
+    assert names(r.s) == "pagos-api"
+    let _ = queued(r.jobs)
+    r.gets(listed(1005))
+    assert queued(r.jobs) == ""
+    r.done()
+}
+
+test "a full job queue is retried with the next list" {
+    let s = State.new()
+    apply_reply(mut s, listed(1000))
+    let replies = std.sync.Channel.new<Reply>(8)
+    let jobs = std.sync.Channel.new<Job>(1)
+    let _ = jobs.try_send(Job.LoadEvents { request: 9, r#namespace: "x", pod: "y" })
+    update(mut s, open_deploy_msg("tienda", "pagos-api"), replies, jobs, 0)
+    assert !s.detail.graph_pending
+    assert queued(jobs) == "eventos 9 x/y"
+    let _ = replies.try_send(listed(1005))
+    update(mut s, Msg.Tick(0), replies, jobs, 0)
+    assert queued(jobs) == "mapa 1 pagos-api 1"
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move jobs)
+}
+
+test "the clock keeps going without news" {
+    let r = rig()
+    let _ = r.replies.try_send(listed(1000))
+    update(mut r.s, Msg.Tick(0), r.replies, r.jobs, 50 * SEC)
+    assert r.s.now() == 1000
+    update(mut r.s, Msg.Tick(0), r.replies, r.jobs, 290 * SEC + SEC / 2)
+    assert r.s.now() == 1240
+    // El PC ha estado un día suspendido: el reloj monótono no lo cuenta, pero la hora sí.
+    let _ = r.replies.try_send(Reply.ListFailed { list: .Deployments, error: .Unreachable, at: 87_400 })
+    update(mut r.s, Msg.Tick(0), r.replies, r.jobs, 291 * SEC)
+    assert r.s.now() == 87_400
+    assert r.s.deployments.last_ok == 1000
+    let _ = r.replies.try_send(listed(1300))
+    update(mut r.s, Msg.Tick(0), r.replies, r.jobs, 300 * SEC)
+    assert r.s.now() == 1300
+    r.done()
+}
+
+/// Los ticks que pide un mensaje: `NÚMERO en MS`, o vacío.
+fn Rig.ticks_after(mut r: Rig, move msg: Msg) -> str {
+    let cmds = on(mut r.s, move msg, r.replies, r.jobs, r.wanted, r.scribe, ui.Cmds.new<Msg>())
+    let out: Vec<str> = Vec.new()
+    cmds.drain { move effect =>
+        if effect is .After { delay_ns, msg: .Tick(n) } { out.push("$n en ${delay_ns / 1_000_000}") }
+    }
+    std.text.join(out, "|")
+}
+
+test "ticks slow down when nothing is pending" {
+    let r = rig()
+    assert r.ticks_after(Msg.Tick(0)) == "1 en 1000"
+    r.s.detail.graph_pending = true
+    assert r.ticks_after(Msg.Tick(1)) == "2 en 100"
+    r.s.detail.graph_pending = false
+    r.s.detail.events_pending = true
+    assert r.ticks_after(Msg.Tick(2)) == "3 en 100"
+    r.done()
+
+    let opening = rig()
+    opening.s = State.new()
+    assert opening.ticks_after(Msg.Tick(0)) == "1 en 100"
+    opening.s = State.failed(.NoKubectl)
+    assert opening.ticks_after(Msg.Tick(0)) == "1 en 1000"
+    opening.done()
+}
+
+test "a click that asks for something brings the next tick forward and leaves only one" {
+    let r = rig()
+    assert r.ticks_after(Msg.Tick(0)) == "1 en 1000"
+    assert r.ticks_after(open_deploy_msg("tienda", "pagos-api")) == "2 en 40"
+    assert r.ticks_after(Msg.Detail(.Open(pod_key("p1")))) == "3 en 40"
+    // Los que ya estaban en camino no piden otro.
+    assert r.ticks_after(Msg.Tick(1)) == ""
+    assert r.ticks_after(Msg.Tick(2)) == ""
+    assert r.ticks_after(Msg.Tick(3)) == "4 en 100"
+    r.done()
+}
+
+test "other messages do not ask for a tick" {
+    let r = rig()
+    assert r.ticks_after(Msg.Filter("pag")) == ""
+    assert r.s.table.filter == "pag"
+    assert r.ticks_after(open_deploy_msg("no", "existe")) == ""
+    assert r.ticks_after(.Back) == ""
+    assert r.ticks_after(Msg.Tick(0)) == "1 en 1000"
+    r.done()
+}
+
+/// Lo que hay en cada lista: `FILAS/HORA/ERROR`, con un guion si no hay error.
+fn listing_text<T>(l: Listing<T>) -> str {
+    let error = match l.error { .Some(e) => message(.Es, e), .None => "-" }
+    "${l.items.len()}/${l.last_ok}/$error"
+}
+
+fn all_listings(s: State) -> str {
+    let parts: Vec<str> = [
+        listing_text(s.deployments), listing_text(s.statefulsets), listing_text(s.daemonsets),
+        listing_text(s.jobs), listing_text(s.cronjobs), listing_text(s.hpas), listing_text(s.nodes), listing_text(s.pods),
+    ]
+    std.text.join(parts, " ")
+}
+
+test "each list keeps its own rows, time and error" {
+    let r = rig()
+    let redis = Workload { kind: .StatefulSet, ..sample_deploy("datos", "redis", .Broken) }
+    r.gets(Reply.Listed { rows: Rows.Workloads { kind: .StatefulSet, items: [redis] }, at: 1001, only: "datos" })
+    r.gets(Reply.Listed { rows: Rows.Workloads { kind: .DaemonSet, items: Vec.new() }, at: 1002, only: "" })
+    r.gets(Reply.ListFailed { list: .Jobs, error: KubeError.Forbidden { list: .Jobs }, at: 1003 })
+    r.gets(Reply.Listed { rows: Rows.Nodes { items: Vec.new() }, at: 1004, only: "" })
+    r.gets(Reply.ListFailed { list: .NodeUsage, error: KubeError.Missing { list: .NodeUsage }, at: 1004 })
+    assert all_listings(r.s) == "3/1000/- 1/1001/- 0/1002/- 0/0/No tienes permiso para ver Jobs. 0/0/- 0/0/- 0/1004/- 0/0/-"
+    assert r.s.statefulsets.only == "datos"
+    assert r.s.deployments.only == ""
+    assert r.s.usage.error == .Some(KubeError.Missing { list: .NodeUsage })
+    // Un fallo deja lo que había llegado.
+    r.gets(Reply.ListFailed { list: .StatefulSets, error: .Unreachable, at: 1010 })
+    assert listing_text(r.s.statefulsets) == "1/1001/El clúster no responde."
+    assert listing_text(r.s.deployments) == "3/1000/-"
+    r.done()
+}
+
+test "a failure of the whole cluster is told by every list" {
+    let s = State.failed(.NoKubectl)
+    let one = "0/0/${message(.Es, .NoKubectl)}"
+    assert all_listings(s) == "$one $one $one $one $one $one $one $one"
+}
+
+test "the open screen decides which other lists are asked for" {
+    let r = rig()
+    r.s.wanted = [.Hpas]
+    let _ = r.ticks_after(Msg.Filter("x"))
+    assert r.wanted.with { mut w => w.contains(.Hpas) }
+    r.s.wanted = Vec.new()
+    let _ = r.ticks_after(Msg.Filter("y"))
+    assert r.wanted.with { mut w => w.len() == 0 }
+    r.done()
+}
+
+/// Llega una página de los pods, con más por leer o no.
+fn pods_listed_of(count: u64, more: bool) -> Reply {
+    let items: Vec<PodRow> = [PodRow { r#namespace: "tienda", name: "p$i", healthy: true, reason: "" } for i in 0..count]
+    Reply.Listed { rows: Rows.Pods { items, more }, at: 1010, only: "" }
+}
+
+test "entering a list that is not known yet is watched closely until it is whole" {
+    let r = rig()
+    assert r.ticks_after(Msg.Tick(0)) == "1 en 1000"
+    assert r.ticks_after(Msg.Go(.Pods, .Mouse)) == "2 en 40"
+    assert r.ticks_after(Msg.Tick(2)) == "3 en 100"
+    let _ = r.replies.try_send(pods_listed_of(3, true))
+    assert r.ticks_after(Msg.Tick(3)) == "4 en 100"
+    let _ = r.replies.try_send(pods_listed_of(5, false))
+    assert r.ticks_after(Msg.Tick(4)) == "5 en 1000"
+    // Con lo que ya se sabe no hay prisa, y con el máximo tampoco llega más.
+    assert r.ticks_after(Msg.Go(Route.Workloads { kind: .Deployment }, .Mouse)) == ""
+    assert r.ticks_after(Msg.Go(.Pods, .Mouse)) == ""
+    r.gets(pods_listed_of(POD_LIMIT, true))
+    assert !r.s.waiting()
+    r.done()
+}
+
+test "only the list on screen, or the one behind it, is put in order" {
+    let r = rig()
+    r.does(open_deploy_msg("tienda", "pagos-api"))
+    r.gets(deploys_listed([sample_deploy("blog", "nuevo", .Broken)], 1005, ""))
+    assert names(r.s) == "nuevo"
+    r.gets(Reply.Listed { rows: Rows.Jobs { items: Vec.new() }, at: 1006, only: "" })
+    assert names(r.s) == "nuevo"
+    r.done()
+}
+
+test "nodes take their usage whichever comes first, and lose it when it is too old" {
+    let nodes: Vec<NodeRow> = parse_nodes(NODES_JSON)?
+    let usage: Vec<NodeUsage> = parse_node_usage(USAGE_JSON)?
+    let r = rig()
+    r.gets(Reply.Listed { rows: Rows.NodeUsage { items: usage }, at: 1000, only: "" })
+    r.gets(Reply.Listed { rows: Rows.Nodes { items: nodes.clone() }, at: 1001, only: "" })
+    assert r.s.nodes.items.count { n => n.memory.is_some() } == 1
+    // Una lectura que falla no lo borra; varias, sí.
+    r.gets(Reply.ListFailed { list: .NodeUsage, error: KubeError.Unavailable { list: .NodeUsage }, at: 1030 })
+    r.gets(Reply.Listed { rows: Rows.Nodes { items: nodes.clone() }, at: 1061, only: "" })
+    assert r.s.nodes.items.count { n => n.memory.is_some() } == 1
+    r.gets(Reply.Listed { rows: Rows.Nodes { items: nodes }, at: 1121, only: "" })
+    assert r.s.nodes.items.count { n => n.memory.is_some() } == 0
+    assert r.s.outage() is .None
+    r.done()
+}

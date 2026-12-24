@@ -1,0 +1,410 @@
+/// El mapa de una carga: las cajas, las venas que las unen y cómo se recorre. Qué hay y dónde va lo dice `graph.blood`, y
+/// lo que cuenta cada caja al abrirla, `view_panel.blood`.
+namespace venule
+
+/// Lo que ocupan el panel que va al lado y el hueco que lo separa del mapa.
+const PANEL_W: f32 = 320.0
+const PANEL_GAP: f32 = 24.0
+/// Lo que sobresale el marco del foco de una caja.
+const MAP_SPARE: f32 = 6.0
+/// El texto de las cajas.
+const BOX_PT: f32 = 14.0
+
+/// Un mapa colocado: lo que comparten el dibujo, el ratón y las teclas.
+struct Map {
+    g: Graph,
+    l: Layout,
+    w: f32,
+}
+
+fn draw_map(s: State, d: Workload, mut v: ui.View<Msg>, area: Area) {
+    let t = s.theme
+    // El sitio del panel se guarda siempre: así abrirlo no mueve las cajas.
+    let wide = is_wide(area)
+    let room = area.w - 2.0 * area.pad
+    let map_w = std.f32.min(if wide { room - PANEL_W - PANEL_GAP } else { room }, MAP_MAX_W)
+    let below = !wide && s.detail.open.is_some()
+    let panel_h = if below { std.f32.min(area.h * 0.55, 380.0) } else { area.h }
+    let map_h = if below { area.h - panel_h } else { area.h }
+    // Mientras no llega el mapa, la carga ya sale en su sitio.
+    let g = if s.detail.graph is .Some(known) { known.clone() } else { lone_graph(d) }
+    let want = box_wants(s, d, g, mut v)
+    let l = layout_wide(g, map_w, map_h, s.detail.map_scroll, want)
+    // Lo que se acaba de abrir tiene que verse, también si ha cambiado de sitio.
+    if g.index_of(s.detail.follow) is .Some(i) {
+        let y = l.reveal(g, i)
+        if y != l.scroll { l = layout_wide(g, map_w, map_h, y, want) }
+    }
+    let m = Map { g, l, w: map_w }
+    if wide {
+        v.row("detail", ui.Box { h: .Fixed(area.h) }) { mut v =>
+            v.spacer("left", .Fixed(area.pad - MAP_SPARE), .Fixed(0.0))
+            draw_boxes(s, d, m, mut v, t)
+            v.space()
+            draw_panel(s, d, m.g, mut v, t, PANEL_W, panel_h, true)
+            v.spacer("right", .Fixed(area.pad), .Fixed(0.0))
+        }
+        return
+    }
+    v.col("detail", ui.Box { h: .Fixed(area.h), pad: ui.Insets { left: area.pad - MAP_SPARE, top: 0.0, right: area.pad, bottom: 0.0 } }) { mut v =>
+        draw_boxes(s, d, m, mut v, t)
+        if below { draw_panel(s, d, m.g, mut v, t, room + MAP_SPARE, panel_h, false) }
+    }
+}
+
+/// Lo que mide, con sus márgenes, el texto más largo de cada columna.
+fn box_wants(s: State, d: Workload, g: Graph, mut v: ui.View<Msg>) -> [f32; 4] {
+    let t = s.theme
+    let want: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for n in g.nodes {
+        let title = if n.kind == .Pod { pod_title(d, g.pods[n.at].row) } else { node_title(s.lang, n) }
+        let text = std.f32.max(text_width(mut v, title, t.font(BOX_PT)), text_width(mut v, node_detail(s.lang, d, g, n), t.font(SMALL_PT)))
+        let c = column(n.kind)
+        want[c] = std.f32.max(want[c], text + if box_marked(n) { 40.0 } else { 21.0 })
+    }
+    for gap in gaps(s, g) { want[gap.0] = text_width(mut v, gap.1, t.font(BOX_PT)) + 2.0 }
+    want
+}
+
+fn map_view_id() -> ui.Id { body_id().child("detail").child("map") }
+
+/// La identidad en la ventana de una caja, para darle el foco.
+fn box_id(key: str) -> ui.Id { map_view_id().child("content").child(key).child("box") }
+
+/// Las cajas en una lista de un solo elemento, porque así el desplazamiento lo lleva la aplicación.
+fn draw_boxes(s: State, d: Workload, m: Map, mut v: ui.View<Msg>, t: Theme) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - m.l.scroll, sticky: .None, count: 1 }
+    v.list("map", ui.Box { w: .Fixed(m.w + 2.0 * MAP_SPARE), h: .Fixed(m.l.view), style: clip }, at) { mut v =>
+        v.stack("content", ui.Box { h: .Fixed(std.f32.max(m.l.height, m.l.view)) }) { mut v =>
+            draw_veins(s, m, mut v, t)
+            draw_gaps(s, m, mut v, t)
+            for i in 0..m.g.nodes.len() {
+                // Las cajas que no se ven no se declaran.
+                if m.shows(i, 0.0) { draw_box(s, d, m, i, mut v, t) }
+            }
+        }
+    }
+    // Desde fuera del mapa, la flecha abajo entra en los pods, que es lo que se viene a mirar.
+    let first = m.g.nodes.find_index { n => n.kind == .Pod || n.kind == .PodGroup } ?? m.g.nodes.len() - 1
+    let entry = if m.g.index_of(s.detail.follow) is .Some(i) { i } else { m.first_in_view(first) }
+    v.key(.Down, ui.Mods {}, m.focus(entry))
+}
+
+/// La caja `i` está a la vista, o a menos de `spare` de estarlo.
+fn Map.shows(m: Map, i: u64, spare: f32) -> bool {
+    let y = m.l.boxes[i].y - m.l.scroll
+    y + BOX_H >= 0.0 - spare && y <= m.l.view + spare
+}
+
+/// La primera caja desde la `from` que se ve entera, o la última si han quedado todas arriba.
+fn Map.first_in_view(m: Map, from: u64) -> u64 {
+    for i in from..m.g.nodes.len() { if m.l.boxes[i].y >= m.l.scroll { return i } }
+    m.g.nodes.len() - 1
+}
+
+/// Pasa el teclado a la caja `i`.
+fn Map.focus(m: Map, i: u64) -> Msg { Msg.Detail(.Focus(m.g.nodes[i].key.clone(), m.l.reveal(m.g, i))) }
+
+// Las venas.
+
+/// Los colores del prototipo, sin transparencia: con ella, donde un trazo pisa a otro se vería más oscuro.
+fn Theme.vein(t: Theme, flow: Flow) -> ui.Color {
+    match flow {
+        .Ready => ui.Color.mix_srgb(t.bg, t.blood, if t.dark { 0.6 } else { 0.4 }),
+        .Starting => t.mid,
+        .Broken => t.bad,
+        .Unknown => t.line,
+    }
+}
+
+/// Una curva como las del prototipo, o una recta si los dos extremos están a la misma altura.
+@derive(Copy)
+struct Curve {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    flow: Flow,
+    width: f32,
+    /// Sale de debajo de una caja y va a la de más abajo.
+    upright: bool = false,
+}
+
+fn Curve.at(c: Curve, u: f32) -> ui.canvas.Pt {
+    let w = 1.0 - u
+    let mid = (c.ax + c.bx) / 2.0
+    let (a, b, e, f) = (w * w * w, 3.0 * w * w * u, 3.0 * w * u * u, u * u * u)
+    ui.canvas.Pt.new(a * c.ax + (b + e) * mid + f * c.bx, (a + b) * c.ay + (e + f) * c.by)
+}
+
+/// Los trozos de una vena rota: 3 puntos de trazo y 6 de hueco, contando que las puntas redondas alargan el trazo.
+fn Curve.dashes(c: Curve, from: f32, to: f32) -> Vec<(ui.canvas.Pt, ui.canvas.Pt)> {
+    let out: Vec<(ui.canvas.Pt, ui.canvas.Pt)> = Vec.new()
+    let steps: u64 = 64 + (std.f32.abs(c.by - c.ay) / 1.5).to_u64()
+    let before = c.at(0.0)
+    let gone: f32 = 0.0
+    let start: Option<ui.canvas.Pt> = .Some(before)
+    for i in 1..steps + 1 {
+        let p = c.at(i.to_f32() / steps.to_f32())
+        gone += ui.canvas.Pt.dist(before, p)
+        before = p
+        if start is .Some(a) && gone >= 3.0 {
+            if p.y >= from && a.y <= to || a.y >= from && p.y <= to { out.push((a, p)) }
+            start = .None
+            gone = 0.0
+        } else if start is .None && gone >= 6.0 {
+            start = .Some(p)
+            gone = 0.0
+        }
+    }
+    out
+}
+
+/// Hasta cuántas filas fuera de la vista se dibujan las venas. Las de más allá salen pegadas a las otras.
+const FAR_ROWS: f32 = 30.0
+
+/// Dónde va cada vena, con el origen en lo que se ve: todas las que lo cruzan, estén a la vista sus cajas o no.
+fn vein_curves(m: Map) -> Vec<(u64, Curve)> {
+    let out: Vec<(u64, Curve)> = Vec.new()
+    for i in 0..m.g.veins.len() {
+        let x = m.g.veins[i]
+        if !m.shows(x.from, FAR_ROWS * STEP) || !m.shows(x.to, FAR_ROWS * STEP) { continue }
+        let a = m.l.boxes[x.from]
+        let b = m.l.boxes[x.to]
+        let up = BOX_H / 2.0 - m.l.scroll
+        // Las dos por encima o las dos por debajo: no pasa por lo que se ve.
+        if std.f32.max(a.y, b.y) + up < 0.0 - x.width || std.f32.min(a.y, b.y) + up > m.l.view + x.width { continue }
+        let c = if m.g.nodes[x.from].kind == .Hpa {
+            Curve { ax: a.x + a.w / 2.0, ay: a.y + BOX_H - m.l.scroll, bx: b.x + b.w / 2.0, by: b.y - m.l.scroll, flow: x.flow, width: x.width, upright: true }
+        } else {
+            Curve { ax: a.x + a.w, ay: a.y + up, bx: b.x, by: b.y + up, flow: x.flow, width: x.width }
+        }
+        out.push((i, c))
+    }
+    out
+}
+
+/// Los trazos en los que se parte como mucho una curva de `ui`.
+const CURVE_STROKES: u64 = 16
+
+fn draw_veins(s: State, m: Map, mut v: ui.View<Msg>, t: Theme) {
+    let curves = vein_curves(m)
+    let whole = [c for c in curves if c.1.flow != .Broken]
+    let dashes: Vec<(ui.canvas.Pt, ui.canvas.Pt, ui.Color)> = Vec.new()
+    for c in curves {
+        if c.1.flow != .Broken { continue }
+        let ink = m.vein_ink(s, t, c.0)
+        for d in c.1.dashes(0.0, m.l.view) { dashes.push((d.0, d.1, ink)) }
+    }
+    let size = ui.Size { w: m.w, h: m.l.view }
+    let place = ui.Insets { left: MAP_SPARE, top: m.l.scroll, right: 0.0, bottom: 0.0 }
+    let per = ui.canvas.CTX_STROKES / CURVE_STROKES
+    v.stack("veins", ui.Box { pad: place }) { mut v =>
+        for part in 0..(whole.len() + per - 1) / per {
+            v.canvas("whole-$part", size) { mut c, _ =>
+                for i in part * per..std.num.min((part + 1) * per, whole.len()) {
+                    let x = whole[i].1
+                    let style = ui.canvas.StrokeStyle { width: x.width, caps: ui.CAP_ROUND, ink: m.vein_ink(s, t, whole[i].0) }
+                    let a = ui.canvas.Pt.new(x.ax, x.ay)
+                    let b = ui.canvas.Pt.new(x.bx, x.by)
+                    let mid = (x.ax + x.bx) / 2.0
+                    if x.upright || x.ay == x.by { c.line(a, b, style) } else { c.cubic_bezier(a, ui.canvas.Pt.new(mid, x.ay), ui.canvas.Pt.new(mid, x.by), b, style) }
+                }
+            }
+        }
+        for part in 0..(dashes.len() + ui.canvas.CTX_STROKES - 1) / ui.canvas.CTX_STROKES {
+            v.canvas("broken-$part", size) { mut c, _ =>
+                for i in part * ui.canvas.CTX_STROKES..std.num.min((part + 1) * ui.canvas.CTX_STROKES, dashes.len()) {
+                    c.line(dashes[i].0, dashes[i].1, ui.canvas.StrokeStyle { width: THIN, caps: ui.CAP_ROUND, ink: dashes[i].2 })
+                }
+            }
+        }
+        // El aspa va en la caja del pod roto o del Service que no elige ninguno. Si no, en medio de la vena.
+        for c in curves {
+            let x = m.g.veins[c.0]
+            if c.1.flow != .Broken || m.g.nodes[x.to].kind == .Pod || m.g.nodes[x.from].reach == .Nothing { continue }
+            let p = c.1.at(0.5)
+            v.col("cross-${c.0}", ui.Box { pad: ui.Insets { left: p.x - 10.0, top: p.y - 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("mark", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(2.0, 0.0), style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
+                    draw_status(mut v, t, "icon", .Broken)
+                }
+            }
+        }
+        v.decorative()
+    }
+}
+
+/// Con el ratón sobre un pod se apagan las venas de los demás.
+fn Map.vein_ink(m: Map, s: State, t: Theme, i: u64) -> ui.Color {
+    let x = m.g.veins[i]
+    let lit = m.g.index_of(s.detail.lit) is .None || m.g.nodes[x.from].kind != .Workload || m.g.nodes[x.to].key == s.detail.lit
+    if lit { t.vein(x.flow) } else { t.line }
+}
+
+/// Las columnas sin cajas y lo que se dice en cada una.
+fn gaps(s: State, g: Graph) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.new()
+    let columns: [(u64, ListKind, Text); 3] = [(0, .Ingresses, .NoIngress), (1, .Services, .NoService), (3, .Pods, .NoPods)]
+    for c in columns {
+        let used = g.nodes.any { n => column(n.kind) == c.0 }
+        if used { continue }
+        let text = if s.detail.graph is .None {
+            if s.detail.graph_error.is_some() { tr(s.lang, .GapNoData) } else { tr(s.lang, .GapLoading) }
+        } else {
+            // De quién es un Ingress se sabe por los Services.
+            let why = g.blind(c.1)
+            if why is .None && c.0 == 0 { why = g.blind(.Services) }
+            match why {
+                .Some(e) => tr(s.lang, if e is .Forbidden { .. } { .GapDenied } else { .GapNoData }),
+                .None => tr(s.lang, c.2),
+            }
+        }
+        out.push((c.0, text))
+    }
+    out
+}
+
+/// Lo que se dice donde no hay cajas, a la altura de la carga.
+fn draw_gaps(s: State, m: Map, mut v: ui.View<Msg>, t: Theme) {
+    let center = m.g.index_of(WORKLOAD_KEY) ?? 0
+    let y = m.l.boxes[center].y
+    for c in gaps(s, m.g) {
+        let text = c.1.clone()
+        v.col("gap-${c.0}", ui.Box { pad: ui.Insets { left: MAP_SPARE + m.l.x[c.0], top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("box", ui.Box { h: .Fixed(BOX_H), align: .Center }) { mut v =>
+                cell(mut v, "text", text, m.l.widths[c.0], t.font(BOX_PT), t.muted, .Left)
+            }
+        }
+    }
+}
+
+// Las cajas.
+
+/// La caja `i`, en su sitio.
+fn draw_box(s: State, d: Workload, m: Map, i: u64, mut v: ui.View<Msg>, t: Theme) {
+    let n = m.g.nodes[i]
+    let b = m.l.boxes[i]
+    let chosen = s.detail.open.is_some() && s.panel_box() == n.key
+    let look = ui.Style {
+        bg: .Some(t.sur), radius: 4.0, border_w: if chosen { 1.5 } else { 1.0 }, border: .Some(if chosen { t.ink } else { t.line }),
+        hover_border: .Some(t.ink), focus_for: box_id(n.key),
+    }
+    v.col(n.key, ui.Box { pad: ui.Insets { left: MAP_SPARE + b.x, top: b.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(b.w), h: .Fixed(BOX_H), align: .Center, style: v.style(look) }) { mut v =>
+            v.on_click(Msg.Detail(.Open(n.key.clone())))
+            v.describe(if chosen { ui.SELECTED } else { 0 }, box_words(s, d, m.g, n))
+            let marked = draw_box_icon(d, m.g, n, mut v, t)
+            if !marked { v.spacer("left", .Fixed(11.0), .Fixed(0.0)) }
+            let w = b.w - if marked { 38.0 } else { 19.0 }
+            let title = if n.kind == .Pod { pod_title(d, m.g.pods[n.at].row) } else { node_title(s.lang, n) }
+            let detail = node_detail(s.lang, d, m.g, n)
+            v.col("text", ui.Box { w: .Fixed(w) }) { mut v =>
+                box_line(mut v, "title", title, w, 17.0, t.font(BOX_PT), t.ink)
+                if detail != "" { box_line(mut v, "detail", detail, w, 16.0, t.font(SMALL_PT), t.muted) }
+            }
+        }
+        v.on_input { move e => box_input(e, s, m, i) }
+    }
+}
+
+fn box_line(mut v: ui.View<Msg>, key: str, text: str, w: f32, h: f32, font: ui.Font, ink: ui.Color) {
+    let shown = fit(mut v, text, font, w)
+    v.text_box(key, shown, .Fixed(w), .Fixed(h), v.style(ui.Style { font, color: .Some(ink) }))
+}
+
+/// Lo que distingue a un pod de los demás de su carga.
+fn pod_title(d: Workload, p: PodRow) -> str {
+    match d.kind {
+        .Deployment => clean(last_part(p.name)),
+        .StatefulSet => clean(p.name),
+        .DaemonSet => clean(if p.node == "" { p.name } else { p.node }),
+    }
+}
+
+/// Lo que lee un lector de pantalla además del texto de la caja.
+fn box_words(s: State, d: Workload, g: Graph, n: Node) -> str {
+    match n.kind {
+        .Ingress => tr(s.lang, .Ingress),
+        .Service | .Hpa => node_detail(s.lang, d, g, n),
+        .Workload => "${kind_word(d.kind)}, ${health_word(s.lang, workload_health(d, g))}",
+        .Pod => if n.class == .Ready { "Pod, Running" } else { "Pod, ${clean(n.detail)}" },
+        .PodGroup | .Missing => tr(s.lang, .Pods),
+    }
+}
+
+/// La caja lleva icono.
+fn box_marked(n: Node) -> bool {
+    !(n.kind == .Ingress || (n.kind == .Service && n.reach != .Nothing) || (n.kind == .Hpa && n.health == .Healthy))
+}
+
+/// El icono de la caja, con sus márgenes. `false` si no lleva.
+fn draw_box_icon(d: Workload, g: Graph, n: Node, mut v: ui.View<Msg>, t: Theme) -> bool {
+    if !box_marked(n) { return false }
+    v.row("mark", ui.Box { w: .Fixed(30.0), align: .Center }) { mut v =>
+        match n.kind {
+            .Pod | .PodGroup if n.health == .Healthy => {
+                v.spacer("left", .Fixed(7.0), .Fixed(0.0))
+                // Uno que ha terminado sale apagado: no es una réplica.
+                draw_icon(mut v, t, "status", .Pods, 18, if n.class == .Finished { .Muted } else { .Own })
+            },
+            // Como en Autoescalado: en el máximo no está roto ni se mueve.
+            .Hpa if g.hpas[n.at].standing() == .AtMax => {
+                v.spacer("left", .Fixed(10.0), .Fixed(0.0))
+                draw_icon(mut v, t, "status", .ArrowUp, 12, .Mid)
+            },
+            .Missing => {
+                v.spacer("left", .Fixed(8.0), .Fixed(0.0))
+                draw_icon(mut v, t, "status", .MissingReplica, REPLICA_W, .Bad)
+            },
+            _ => {
+                v.spacer("left", .Fixed(8.0), .Fixed(0.0))
+                // De la carga vale lo mismo que se dice arriba.
+                draw_status(mut v, t, "status", if n.kind == .Service { .Broken } else if n.kind == .Workload { workload_health(d, g) } else { n.health })
+            },
+        }
+    }
+    true
+}
+
+/// El ratón y las teclas, sobre la caja `i`. Arriba y abajo van por orden de lectura, y a los lados, por columnas.
+fn box_input(e: ui.InputEvent, s: State, m: Map, i: u64) -> ui.Reply<Msg> {
+    let key = m.g.nodes[i].key.clone()
+    let pod = m.g.nodes[i].kind == .Pod || m.g.nodes[i].kind == .PodGroup
+    match e.kind {
+        .Wheel { dy, .. } => {
+            let y = std.f32.clamp(m.l.scroll + dy, 0.0, std.f32.max(m.l.height - m.l.view, 0.0))
+            return if y == m.l.scroll { .Pass } else { .Send(Msg.Detail(.ScrollMap(y))) }
+        },
+        .Move => return if !pod || s.detail.lit == key { .Pass } else { .Send(Msg.Detail(.Light(key))) },
+        .Leave => return if s.detail.lit == "" { .Pass } else { .Send(Msg.Detail(.Light(""))) },
+        .Focus => return if s.detail.at == key { .Pass } else { .Send(Msg.Detail(.KeysAt(key))) },
+        .Blur => return if s.detail.at == key { .Send(Msg.Detail(.KeysAt(""))) } else { .Pass },
+        .Key { key: .Left, .. } if e.mods == (ui.Mods {}) => return .Send(m.focus(m.neighbour(i, false))),
+        .Key { key: .Right, .. } if e.mods == (ui.Mods {}) => {
+            let to = m.neighbour(i, true)
+            // Más a la derecha está el panel.
+            return .Send(if to == i && s.detail.open.is_some() { Msg.Detail(.FocusPanel) } else { m.focus(to) })
+        },
+        _ => (),
+    }
+    match key_target(e.kind, i, m.g.nodes.len(), page_size(STEP, m.l.view)) {
+        .Some(to) => .Send(m.focus(to)),
+        .None => key_input(e, box_id(key), .Some(Msg.Detail(.Open(key.clone())))),
+    }
+}
+
+/// La caja más cercana a la `i` de la columna con cajas que hay a su lado; ella misma si no hay ninguna.
+fn Map.neighbour(m: Map, i: u64, after: bool) -> u64 {
+    let from = column(m.g.nodes[i].kind)
+    let best = i
+    for k in 0..m.g.nodes.len() {
+        let c = column(m.g.nodes[k].kind)
+        if (if after { c <= from } else { c >= from }) { continue }
+        let known = column(m.g.nodes[best].kind)
+        let nearer = if after { c < known } else { c > known }
+        let closer = std.f32.abs(m.l.boxes[k].y - m.l.boxes[i].y) < std.f32.abs(m.l.boxes[best].y - m.l.boxes[i].y)
+        if best == i || nearer || (c == known && closer) { best = k }
+    }
+    best
+}

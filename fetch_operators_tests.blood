@@ -1,0 +1,252 @@
+/// Tests de lo que se le pide al clúster para las pantallas de operadores, mirando la petición que sale de verdad.
+namespace venule
+
+const OPERATORS_URL: str = "http://localhost/apis/operators.coreos.com/v1alpha1"
+const CRDS_URL: str = "http://localhost/apis/apiextensions.k8s.io/v1/customresourcedefinitions"
+const METADATA_ONLY: str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+
+/// Resume lo que llega a las pantallas de operadores.
+fn own_text(rows: OwnRows) -> str {
+    match rows {
+        .Installed { items, looked } => "Operadores ${std.text.join([operator_text(o) for o in items], ", ")} [${look_word(looked.olm)} ${look_word(looked.olm_v1)} ${look_word(looked.helm)} ${look_word(looked.crds)}]",
+        .Releases { items } => "Helm ${std.text.join(["${r.name}:${r.revision}" for r in items], " ")}",
+        .Crds { items, more } => "Recursos ${if more { "hay más " } else { "" }}${std.text.join(["${c.name}:${number_or_dash(c.count)}:${c.owner}" for c in items], ", ")}",
+        .Objects { crd, items, more } => "Objetos $crd ${items.len()}${if more { ", hay más" } else { "" }}",
+    }
+}
+
+fn operator_text(o: OperatorRow) -> str {
+    let owned = std.text.join(["${x.crd.plural}=${number_or_dash(x.count)}" for x in o.owned], " ")
+    "${o.name} $owned ${panel_said(o.panel)}"
+}
+
+fn number_or_dash(n: Option<u64>) -> str { if n is .Some(x) { "$x" } else { "-" } }
+
+fn look_word(l: Look) -> str {
+    match l {
+        .Unread => "sin mirar",
+        .Absent => "falta",
+        .Denied => "sin permiso",
+        .Failed(_) => "falla",
+        .Found(n) => "$n",
+    }
+}
+
+/// Todas las formas de pedir algo que hay para estas pantallas.
+fn every_ask() -> Vec<Ask> {
+    let kafka = CrdRef { name: "kafkas.kafka.strimzi.io", group: "kafka.strimzi.io", version: "v1beta2", plural: "kafkas", kind: "Kafka" }
+    [.Csvs, .Extensions, .CrdMarks, .Crds, Ask.OneCrd("kafkas.kafka.strimzi.io"), .Routes, Ask.Count(kafka.clone()), Ask.Objects(kafka), .PodOwners, .SetOwners]
+}
+
+test "no list of Venule asks the proxy for secrets" {
+    for ask in every_ask() { for ns in ["", "tienda"] { assert !ask.request(ns, "")?.url.contains("secrets") } }
+    let all: Vec<ListKind> = [.Deployments, .StatefulSets, .DaemonSets, .Jobs, .CronJobs, .Hpas, .Nodes, .NodeUsage, .Pods, .Services, .Ingresses, .Events,
+                              .Operators, .Releases, .Crds, .Objects]
+    for list in all { for ns in ["", "tienda"] { assert !list_url(list, ns).contains("secrets") } }
+}
+
+test "a definition cannot send a request out of its group" {
+    let good = CrdRef { name: "", group: "kafka.strimzi.io", version: "v1", plural: "kafkas", kind: "" }
+    assert good.api_group()? == "apis/kafka.strimzi.io/v1"
+    for (group, version, plural) in [("", "v1", "secrets"), ("apps", "v1", "deployments"), ("a.b/../../api", "v1", "secrets"), ("a.b", "v1/../../../api/v1", "secrets"),
+                                     ("a.b", "v1", "x/../secrets"), ("a..b", "v1", "x"), ("a.b", "", "x"), ("a.b", "v1", ""), ("a.b", "v1", "x?limit=1"), ("A.b", "v1", "x"), (".", "v1", "x")] {
+        let odd = CrdRef { name: "", group: group.clone(), version: version.clone(), plural: plural.clone(), kind: "" }
+        assert (try Ask.Objects(odd.clone()).request("", "")) is .Err(.BadData)
+        assert (try Ask.Count(odd).request("", "")) is .Err(.BadData)
+    }
+}
+
+/// Las respuestas de un clúster con un operador de OLM, uno de Helm y un Ingress para cada uno.
+fn serve_operators() needs { http.ClientStubCtrl } {
+    let copies = "$OPERATORS_URL/clusterserviceversions?limit=50&labelSelector=%21olm.copiedFrom"
+    serve(copies, 200, list_json([CSV_ARGO]))
+    let crds: Vec<str> = [crd_json("certificates", "cert-manager.io", "Certificate", BY_HELM), crd_json("applications", "argoproj.io", "Application", "")]
+    serve("$CRDS_URL?limit=500", 200, list_json(crds.view_of()))
+    serve("$CRDS_URL?limit=20", 200, list_json(crds.view_of()))
+    serve("$CRDS_URL?limit=20&fieldSelector=metadata.name%3Dcertificates.cert-manager.io", 200, list_json([crds[0].clone()]))
+    serve("http://localhost/apis/argoproj.io/v1alpha1/applications?limit=1", 200, r#"{"metadata":{"continue":"x","remainingItemCount":13},"items":[{}]}"#)
+    serve("http://localhost/apis/argoproj.io/v1/applications?limit=1", 200, r#"{"metadata":{"continue":"x","remainingItemCount":13},"items":[{}]}"#)
+    serve("http://localhost/apis/argoproj.io/v1alpha1/appprojects?limit=1", 403, DENIED_JSON)
+    serve("http://localhost/apis/cert-manager.io/v1/certificates?limit=1", 200, r#"{"metadata":{},"items":[]}"#)
+    serve("http://localhost/api/v1/namespaces/argocd/services?limit=500", 200, list_json([r#"{"metadata":{"name":"argocd-server"},"spec":{"selector":{"app":"argocd-server"}}}"#]))
+    serve("http://localhost/apis/networking.k8s.io/v1/namespaces/argocd/ingresses?limit=500", 200, list_json([FRONT]))
+    serve("http://localhost/api/v1/namespaces/cert-manager/services?limit=500", 200, list_json(["{}"]))
+    serve("http://localhost/apis/networking.k8s.io/v1/namespaces/cert-manager/ingresses?limit=500", 403, DENIED_JSON)
+    let webhook = marked_json("cert-manager", "webhook", r#","annotations":{"meta.helm.sh/release-name":"cert-manager","meta.helm.sh/release-namespace":"cert-manager"}"#, "webhook")
+    for kind in ["deployments", "statefulsets", "daemonsets"] { serve("http://localhost/apis/apps/v1/$kind?limit=500", 200, if kind == "deployments" { list_json([webhook.clone()]) } else { r#"{"items":[]}"# }) }
+    http.ClientStubCtrl.on(.Get, .Any, 404, "{}")
+}
+
+/// Lo que contesta `kubectl` en ese clúster, y lo que dice cuando no deja.
+const HELM_SAYS: str = "echo 'cert-manager sh.helm.release.v1.cert-manager.v3 t 1 2s cert-manager 3 deployed 5'; echo 'tienda sh.helm.release.v1.pagos.v1 t 1 2s pagos 1 deployed 5'"
+const HELM_DENIES: str = "echo 'Error from server (Forbidden): secrets is forbidden' >&2; exit 1"
+const HELM_EMPTY: str = "echo 'No resources found' >&2"
+
+/// Lo primero que cuenta `run_operators` con la pantalla de `list` abierta, `count` respuestas.
+fn operators_told(helm: str, list: ListKind, crd: Option<CrdRow>, count: u64) -> str needs { http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let out = std.sync.Channel.new<Reply>(64)
+    let wanted = no_lists()
+    wanted.with { mut w => w.push(list) }
+    let scribe = new_scribe()
+    scribe.with { mut w => w.errands.crd = crd.clone() }
+    let got: Vec<str> = Vec.new()
+    scope {
+        let worker = fork { run_operators(scribe, wanted, sh(helm), "tienda", out) }
+        for _ in 0..count { got.push(next_reply(out)) }
+        worker.cancel()
+    }
+    std.sync.Channel.release(move out)
+    let _ = std.sync.Mutex.into_inner(move wanted)
+    let _ = std.sync.Mutex.into_inner(move scribe)
+    std.text.join(got, "|")
+}
+
+/// Como `requested`.
+fn asked() -> Vec<str> needs { http.ClientStubCtrl, std.test.Asserts } {
+    let urls: Vec<str> = Vec.new()
+    for r in http.ClientStubCtrl.requests() {
+        assert r.method == .Get && r.timeout.total_ms <= 10_000 && r.max_response_bytes == 67_108_864
+        assert !r.url.contains("secrets")
+        urls.push(r.url.clone())
+    }
+    urls
+}
+
+fn times(urls: Vec<str>, wanted: str) -> u64 {
+    let n: u64 = 0
+    for u in urls { if u == wanted { n += 1 } }
+    n
+}
+
+test "the operators come first, and then their numbers and their panel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_operators()
+        let told = std.text.split(operators_told(HELM_SAYS, .Operators, .None, 3), "|")
+        // Los que no son de Helm no esperan a `kubectl`.
+        assert told[0] == "Operadores Argo CD applications=- appprojects=- sin leer [1 falta sin mirar 2]"
+        assert told[1] == "Operadores Argo CD applications=- appprojects=- sin leer, cert-manager certificates=- sin leer [1 falta 2 2]"
+        // Sin permiso para contar o para ver los Ingress no se sabe, y no es lo mismo que ninguno.
+        assert told[2] == "Operadores Argo CD applications=14 appprojects=- Ingress argocd https://argocd.tienda.com/, cert-manager certificates=0 No tienes permiso para ver Ingress. [1 falta 2 2]"
+        let urls = asked()
+        // Contar no trae el contenido de nada, y las Routes que no hay no se piden dos veces.
+        for r in http.ClientStubCtrl.requests() { if r.url.ends_with("?limit=1") { assert r.headers.get_all("Accept") == [METADATA_ONLY] } }
+        assert std.text.count(std.text.join(urls, " "), "route.openshift.io") == 1
+        // Las cargas se leen una vez para todos, y cada namespace también.
+        assert times(urls, "http://localhost/apis/apps/v1/deployments?limit=500") == 1 && times(urls, "http://localhost/api/v1/namespaces/argocd/services?limit=500") == 1
+    }
+}
+
+test "a cluster without olm nor helm says it of each" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve("$CRDS_URL?limit=500", 200, r#"{"items":[]}"#)
+        http.ClientStubCtrl.on(.Get, .Any, 404, "{}")
+        assert operators_told(HELM_EMPTY, .Operators, .None, 1) == "Operadores  [falta falta 0 0]"
+    }
+}
+
+test "without permission each place says so, and without connection it is the whole list that fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Any, 403, DENIED_JSON)
+        assert operators_told(HELM_DENIES, .Operators, .None, 1) == "Operadores  [sin permiso sin permiso sin permiso sin permiso]"
+        // Donde se puede mirar en uno solo, se mira en el del contexto.
+        assert asked().contains("$OPERATORS_URL/namespaces/tienda/clusterserviceversions?limit=50")
+        http.ClientStubCtrl.clear_routes()
+        assert operators_told(HELM_SAYS, .Operators, .None, 1) == "El clúster no responde."
+    }
+}
+
+test "when only kubectl fails, the operators that are not of helm are still seen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_operators()
+        assert operators_told("echo 'Unable to connect to the server: x' >&2; exit 1", .Operators, .None, 2).ends_with("|Operadores Argo CD applications=- appprojects=- sin leer [1 falta falla 2]")
+    }
+}
+
+test "each screen asks only for its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_operators()
+        assert operators_told(HELM_SAYS, .Releases, .None, 1) == "Helm cert-manager:3 pagos:1"
+        assert operators_told(HELM_SAYS, .Pods, .None, 0) == ""
+        assert asked().len() == 0
+        assert operators_told(HELM_SAYS, .Crds, .None, 2) == "Recursos certificates.cert-manager.io:-:cert-manager (Helm), applications.argoproj.io:-:Argo CD (OLM)|Recursos certificates.cert-manager.io:0:cert-manager (Helm), applications.argoproj.io:14:Argo CD (OLM)"
+        let _ = asked()
+    }
+}
+
+test "changing from one of these screens to another asks at once, and leaving them stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_operators()
+        let out = std.sync.Channel.new<Reply>(64)
+        let wanted = no_lists()
+        wanted.with { mut w => w.push(.Releases) }
+        let scribe = new_scribe()
+        let got: Vec<str> = Vec.new()
+        let took: u64 = 0
+        let quiet: u64 = 0
+        scope {
+            let worker = fork { run_operators(scribe, wanted, sh(HELM_SAYS), "tienda", out) }
+            got.push(next_reply(out))
+            let start = std.perf.now_ns()
+            wanted.with { mut w => w[0] = .Crds }
+            got.push(next_reply(out))
+            took = std.perf.now_ns() - start
+            wanted.with { mut w => w.clear() }
+            std.time.sleep(std.time.millis(400))
+            let before = http.ClientStubCtrl.requests().len()
+            std.time.sleep(std.time.millis(600))
+            quiet = http.ClientStubCtrl.requests().len() - before
+            worker.cancel()
+        }
+        assert got[0].starts_with("Helm ") && got[1].starts_with("Recursos ") && took < 1_000 * MS && quiet == 0
+        std.sync.Channel.release(move out)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+    }
+}
+
+test "the first page of a long list of definitions is shown as it comes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (one, two) = (crd_json("uno", "a.io", "Uno", ""), crd_json("dos", "a.io", "Dos", ""))
+        serve("$CRDS_URL?limit=500", 200, list_json([one.clone(), two.clone()]))
+        serve("$CRDS_URL?limit=20", 200, r#"{"metadata":{"continue":"a"},"items":[ITEM]}"#.replace("ITEM", one))
+        serve("$CRDS_URL?limit=20&continue=a", 200, list_json([two]))
+        http.ClientStubCtrl.on(.Get, .Any, 404, "{}")
+        assert operators_told(HELM_SAYS, .Crds, .None, 2) == "Recursos hay más uno.a.io:-:|Recursos uno.a.io:-:, dos.a.io:-:"
+    }
+}
+
+test "the definitions are read whole again only when one changes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve_operators()
+        let known = Known {}
+        assert refresh_crds(mut known) { _ => () }?.len() == 2 && refresh_crds(mut known) { _ => () }?.len() == 2
+        assert times(asked(), "$CRDS_URL?limit=20") == 1
+        http.ClientStubCtrl.clear_routes()
+        for size in ["500", "20"] { serve("$CRDS_URL?limit=$size", 200, list_json([crd_json("certificates", "cert-manager.io", "Certificate", "").replace("\"7\"", "\"8\"")])) }
+        assert refresh_crds(mut known) { _ => () }?.len() == 1
+        assert times(asked(), "$CRDS_URL?limit=20") == 2
+    }
+}
+
+test "the objects of a definition are read by pages, up to a limit, and a cluster one has no namespace" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let crd = parse_crds(list_json([crd_json("kafkas", "kafka.strimzi.io", "Kafka", "")]))?[0].clone()
+        let url = "http://localhost/apis/kafka.strimzi.io/v1/kafkas?limit=200"
+        serve(url, 200, page("uno", "a"))
+        serve("$url&continue=a", 200, page("dos", ""))
+        assert operators_told(HELM_SAYS, .Objects, .Some(crd.clone()), 1) == "Objetos kafkas.kafka.strimzi.io 2"
+        http.ClientStubCtrl.clear_routes()
+        let many = std.text.join(["{}" for _ in 0..200u64], ",")
+        for i in 0..11u64 {
+            serve(if i == 0 { url.clone() } else { "$url&continue=t$i" }, 200, r#"{"metadata":{"continue":"NEXT"},"items":[ITEMS]}"#.replace("NEXT", "t${i + 1}").replace("ITEMS", many))
+        }
+        assert operators_told(HELM_SAYS, .Objects, .Some(crd.clone()), 1) == "Objetos kafkas.kafka.strimzi.io 2000, hay más"
+        // Uno de todo el clúster no se busca en un namespace aunque no haya permiso.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(.Get, .Any, 403, DENIED_JSON)
+        crd.namespaced = false
+        assert operators_told(HELM_SAYS, .Objects, .Some(crd), 1) == "No tienes permiso para ver Objetos."
+        for u in asked() { assert !u.contains("/namespaces/") }
+    }
+}

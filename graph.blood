@@ -1,0 +1,587 @@
+/// Lo que rodea a una carga y dónde va cada cosa en su mapa. Funciones puras, sin red ni ventana.
+namespace venule
+
+@derive(Copy, Eq)
+enum NodeKind { Ingress, Service, Hpa, Workload, Pod, PodGroup, Missing }
+
+/// Una caja del mapa.
+struct Node {
+    kind: NodeKind,
+    /// Con qué se la reconoce de un mapa al siguiente.
+    key: str,
+    /// Vacío en un grupo de pods y en los que faltan.
+    title: str = "",
+    /// En un pod, por qué no está bien; en un Ingress, la ruta.
+    detail: str = "",
+    health: Health = .Healthy,
+    /// Su sitio en la lista de `Graph` que toca a su tipo.
+    at: u64 = 0,
+    /// En un Ingress, los hosts que lleva además del título, y en `more_paths`, las rutas además de la del detalle; en un
+    /// grupo y en los que faltan, cuántos pods son.
+    more: u64 = 0,
+    more_paths: u64 = 0,
+    /// Solo en un Service.
+    reach: Reach = .Own,
+    /// En un pod o en un grupo, cómo cuentan.
+    class: PodClass = .Ready,
+    /// En un pod que arranca después de haber fallado, cómo se cerró.
+    crash: str = "",
+}
+
+/// Qué tiene que ver un Service con los pods de la carga.
+@derive(Copy, Eq)
+enum Reach {
+    /// Los elige.
+    Own,
+    /// Su selector no elige ningún pod: se ha preguntado al clúster.
+    Nothing,
+    /// Elige otros: se ha preguntado al clúster.
+    Others,
+    /// No elige estos, y no se ha podido saber si elige alguno.
+    Unsure,
+    /// No tiene selector.
+    Blind,
+}
+
+/// Lo que pasa por una vena.
+@derive(Copy, Eq)
+enum Flow {
+    /// Llega a algún pod listo.
+    Ready,
+    /// Aún no: los pods arrancan.
+    Starting,
+    /// No llega, y los datos lo demuestran.
+    Broken,
+    /// Nada que decir de ella.
+    Unknown,
+}
+
+/// Une dos cajas, por su sitio en `nodes`, de izquierda a derecha.
+@derive(Copy, Eq)
+struct Vein {
+    from: u64,
+    to: u64,
+    flow: Flow,
+    /// Más gruesa cuantas más réplicas listas haya al otro lado.
+    width: f32,
+}
+
+/// Por qué un mapa no está entero.
+@derive(Eq)
+enum Warning {
+    NoSelector,
+    /// Esa lista no ha llegado, y por qué. Lo que se enseña de ella es de la hora `at`; 0 si no hay nada.
+    Unread { list: ListKind, error: KubeError, at: i64 },
+}
+
+/// Lo que se ha leído alrededor de una carga: sus pods y todo lo demás de su namespace.
+struct Around {
+    pods: Vec<PodDetail> = Vec.new(),
+    services: Vec<Service> = Vec.new(),
+    ingresses: Vec<Ingress> = Vec.new(),
+    hpas: Vec<HpaRow> = Vec.new(),
+    /// Lo que ha contestado el clúster de los Services de `doubtful`: `.Nothing` u `.Others`.
+    answers: Vec<(str, Reach)> = Vec.new(),
+    warnings: Vec<Warning> = Vec.new(),
+}
+
+/// Las cajas van en orden de lectura: por columnas y, en cada una, de arriba abajo.
+struct Graph {
+    nodes: Vec<Node> = Vec.new(),
+    veins: Vec<Vein> = Vec.new(),
+    warnings: Vec<Warning> = Vec.new(),
+    /// Todos los pods, también los que van en un grupo, por el orden del mapa.
+    pods: Vec<PodDetail> = Vec.new(),
+    services: Vec<Service> = Vec.new(),
+    ingresses: Vec<Ingress> = Vec.new(),
+    hpas: Vec<HpaRow> = Vec.new(),
+    /// Con lo que se ha hecho, hasta que llega a la ventana, que se lo queda (`graph_ready`).
+    around: Around = Around {},
+}
+
+/// Por qué no se sabe nada de una lista. `.None` si se sabe, aunque sea lo de antes.
+fn Graph.blind(g: Graph, list: ListKind) -> Option<KubeError> {
+    for w in g.warnings {
+        if w is .Unread { list: l, error, at } && l == list && at == 0 { return .Some(error.clone()) }
+    }
+    .None
+}
+
+/// Pone en `fresh` lo que ya se sabía de las listas que esta vez no han llegado, que es de la hora `at` o, si tampoco llegaron
+/// entonces, de la suya. Lo que ya no se tiene permiso para ver no se guarda. `true` si ha puesto algo.
+fn keep_unread(mut fresh: Around, old: Around, at: i64) -> bool {
+    let kept = false
+    for i in 0..fresh.warnings.len() {
+        let .Unread { list, error, .. } = fresh.warnings[i].clone() else { continue }
+        if error is .Forbidden { .. } || at == 0 { continue }
+        let from = at
+        for w in old.warnings { if w is .Unread { list: l, at: before, .. } && l == list { from = before } }
+        if from == 0 { continue }
+        match list {
+            .Pods => fresh.pods = old.pods.clone(),
+            .Services => {
+                fresh.services = old.services.clone()
+                fresh.answers = old.answers.clone()
+            },
+            .Ingresses => fresh.ingresses = old.ingresses.clone(),
+            .Hpas => fresh.hpas = old.hpas.clone(),
+            _ => continue,
+        }
+        fresh.warnings[i] = Warning.Unread { list, error, at: from }
+        kept = true
+    }
+    kept
+}
+
+fn Graph.index_of(g: Graph, key: str) -> Option<u64> {
+    if key == "" { return .None }
+    g.nodes.find_index { n => n.key == key }
+}
+
+fn Graph.pod(g: Graph, name: str) -> Option<PodDetail> {
+    for p in g.pods { if p.row.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+/// Con más pods, los que están bien van juntos en una caja y, si aun así no caben, los que arrancan, en otra. Los rotos
+/// salen siempre uno a uno.
+const MAX_PODS: u64 = 60
+
+const WORKLOAD_KEY: str = "carga"
+
+fn pod_key(name: str) -> str { "pod/$name" }
+
+/// El nombre del pod de una caja, si es la de un pod.
+fn pod_of_key(key: str) -> Option<str> { if key.starts_with("pod/") { .Some(key[4..key.len].clone()) } else { .None } }
+
+/// `around.services` e `ingresses` son todos los del namespace, y `pods`, los que elige el selector de la carga.
+fn build_graph(d: Workload, around: Around) -> Graph {
+    let g = Graph { warnings: around.warnings.clone() }
+    g.pods = [p.clone() for p in around.pods if is_own(p, d)]
+    order_pods(mut g.pods, d.kind)
+
+    for x in shown_services(d, g.pods, around.services) {
+        let service = around.services[x.0].clone()
+        let reach = x.1
+        for a in around.answers { if reach == .Unsure && a.0 == service.name { reach = a.1 } }
+        g.nodes.push(Node { kind: .Service, key: "service/${service.name}", title: service.name.clone(), at: g.services.len(), reach })
+        g.services.push(service)
+    }
+    let services = std.mem.take(mut g.nodes)
+    for i in around.ingresses {
+        // El que lleva a un Service de otros pods no tiene que ver con esta carga.
+        let reached = [n.title.clone() for n in services if n.reach is .Own | .Nothing | .Blind]
+        let own = [b.clone() for b in i.backends if reached.contains(b.service)]
+        if own.len() == 0 { continue }
+        let hosts = distinct([b.host.clone() for b in own])
+        let paths = distinct([b.path.clone() for b in own if b.host == hosts[0]])
+        g.nodes.push(Node {
+            kind: .Ingress, key: "ingress/${i.name}", title: hosts[0].clone(), detail: paths[0].clone(), at: g.ingresses.len(),
+            more: hosts.len() - 1, more_paths: paths.len() - 1,
+        })
+        g.ingresses.push(i.clone())
+    }
+    let first_service = g.nodes.len()
+    g.nodes.append_move(move services)
+    for h in around.hpas {
+        if h.target != d.name || h.target_kind != kind_word(d.kind) { continue }
+        g.nodes.push(Node { kind: .Hpa, key: "hpa/${h.name}", title: h.name.clone(), health: TableRow.state(h), at: g.hpas.len() })
+        g.hpas.push(h.clone())
+    }
+    let center = g.nodes.len()
+    g.nodes.push(Node { kind: .Workload, key: WORKLOAD_KEY, title: d.name.clone(), health: d.health })
+
+    for k in 0..g.services.len() {
+        let (flow, ready) = service_flow(d, g, g.nodes[first_service + k])
+        let width = if flow == .Ready { trunk_width(ready) } else { THIN }
+        for i in 0..first_service {
+            let leads = g.ingresses[i].backends.any { b => b.service == g.services[k].name }
+            if !leads { continue }
+            // De un Service sin pods listos no se sabe si los tiene de otra carga: hasta él no se puede decir que se corte.
+            g.veins.push(Vein { from: i, to: first_service + k, flow: if flow == .Ready { .Ready } else { .Unknown }, width })
+        }
+        if g.nodes[first_service + k].reach is .Own | .Nothing | .Blind { g.veins.push(Vein { from: first_service + k, to: center, flow, width }) }
+    }
+    for i in first_service + g.services.len()..center { g.veins.push(Vein { from: i, to: center, flow: .Unknown, width: THIN }) }
+    add_pods(mut g, d, center)
+    g.around = around.clone()
+    g
+}
+
+/// El mapa de una carga de la que aún no ha llegado nada más.
+fn lone_graph(d: Workload) -> Graph { build_graph(Workload { desired: 0, ..d.clone() }, Around {}) }
+
+fn distinct(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in all { if !out.contains(x) { out.push(x.clone()) } }
+    out
+}
+
+/// Dos cargas con el mismo selector es un error, pero se puede hacer: cada pod es de quien lo mantiene. Si no se sabe de quién
+/// es, o es de un ReplicaSet que no dice de qué Deployment, se queda.
+fn is_own(p: PodDetail, d: Workload) -> bool {
+    if p.row.owner == "" || (d.kind == .Deployment && p.row.owner_kind == "ReplicaSet") { return true }
+    p.row.owner == d.name && p.row.owner_kind == kind_word(d.kind)
+}
+
+/// Un Service sin selector no elige ningún pod.
+fn selects(selector: [Label], labels: [Label]) -> bool {
+    if selector.len == 0 { return false }
+    for wanted in selector {
+        let found = false
+        for l in labels {
+            if l.key == wanted.key && l.value == wanted.value { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Los Services que salen en el mapa: los que eligen sus pods, el que da nombre a los de un StatefulSet y, si no la elige
+/// ninguno, el que se llama como ella.
+fn shown_services(d: Workload, pods: Vec<PodDetail>, services: Vec<Service>) -> Vec<(u64, Reach)> {
+    let out: Vec<(u64, Reach)> = Vec.new()
+    for i in 0..services.len() {
+        let s = services[i].selector.view_of()
+        // La plantilla puede haber cambiado y los pods, no: valen las etiquetas de cualquiera de los dos.
+        let own = selects(s, d.pod_labels.view_of()) || pods.any { p => selects(s, p.labels.view_of()) }
+        if own { out.push((i, Reach.Own)) }
+    }
+    let alone = out.len() == 0
+    for i in 0..services.len() {
+        let s = services[i]
+        if s.name != d.service && !(alone && s.name == d.name) { continue }
+        let known = out.any { x => x.0 == i }
+        if known { continue }
+        if s.selector.len() > 0 { out.push((i, Reach.Unsure)) } else if s.name == d.service { out.push((i, Reach.Blind)) }
+    }
+    out
+}
+
+/// Los que salen sin elegir sus pods: hay que preguntar si eligen alguno.
+fn doubtful(d: Workload, around: Around) -> Vec<Service> {
+    let own = [p.clone() for p in around.pods if is_own(p, d)]
+    [around.services[x.0].clone() for x in shown_services(d, own, around.services) if x.1 == .Unsure]
+}
+
+/// Lo que llega a la carga por un Service, y a cuántos pods listos. Solo se miran los de esta carga: con `.Broken`, el Service
+/// puede seguir respondiendo con los de otra.
+fn service_flow(d: Workload, g: Graph, n: Node) -> (Flow, u64) {
+    if n.reach == .Nothing { return (.Broken, 0) }
+    if n.reach != .Own { return (.Unknown, 0) }
+    let s = g.services[n.at]
+    if g.blind(.Pods) is .Some(_) {
+        // Sin ver los pods queda lo que dice la propia carga.
+        if d.ready > 0 { return (.Ready, d.ready.to_u64()) }
+        return (if d.desired == 0 || s.unready_too { .Unknown } else if d.health == .Broken { .Broken } else { .Starting }, 0)
+    }
+    let ready: u64 = 0
+    let broken = false
+    let any = false
+    for p in g.pods {
+        // Uno que ha terminado no es una réplica: ni responde ni está roto.
+        if p.class() == .Finished || !selects(s.selector.view_of(), p.labels.view_of()) { continue }
+        any = true
+        if p.class() == .Ready { ready += 1 }
+        if p.class() == .Broken { broken = true }
+    }
+    if ready > 0 { return (.Ready, ready) }
+    if s.unready_too && any { return (.Unknown, 0) }
+    if !any && d.desired == 0 { return (.Unknown, 0) }
+    (if broken || (!any && d.failure != "") { .Broken } else { .Starting }, 0)
+}
+
+/// Los gruesos del prototipo: el tronco crece con las réplicas listas.
+const THIN: f32 = 2.5
+const POD_VEIN: f32 = 6.0
+
+fn trunk_width(ready: u64) -> f32 { std.f32.min(4.0 + 2.0 * ready.to_f32(), 18.0) }
+
+/// Un pod que espera un nodo, arranca, se cierra o aún no supera su comprobación no está roto: es lo normal
+/// en cualquier despliegue.
+fn pod_health(p: PodRow) -> Health {
+    if p.healthy { return .Healthy }
+    match p.reason {
+        "ContainerCreating" | "PodInitializing" | "NotReady" | "Terminating" | "Pending" => .Rolling,
+        _ => .Broken,
+    }
+}
+
+/// Los que ya terminaron, detrás de todos.
+fn class_rank(c: PodClass) -> u8 {
+    match c {
+        .Broken => 0,
+        .Waiting => 1,
+        .Ready => 2,
+        .Finished => 3,
+    }
+}
+
+/// Los de un StatefulSet, por su número; los de un DaemonSet, por su nodo, y los de un Deployment, primero los rotos y
+/// luego los que se mueven.
+fn order_pods(mut pods: Vec<PodDetail>, kind: Kind) {
+    pods.sort_by { (a: PodDetail, b: PodDetail) -> std.Ordering => match kind {
+        .StatefulSet => by_number(a.row.name, b.row.name),
+        .DaemonSet => by_number(a.row.node, b.row.node).then(a.row.name.cmp(b.row.name)),
+        .Deployment => class_rank(a.class()).cmp(class_rank(b.class())).then(a.row.name.cmp(b.row.name)),
+    } }
+}
+
+/// `nodo-2` va antes que `nodo-10`.
+fn by_number(a: str, b: str) -> std.Ordering {
+    let (x, n) = split_number(a)
+    let (y, m) = split_number(b)
+    x.cmp(y).then(n.cmp(m)).then(a.cmp(b))
+}
+
+/// Lo que hay delante del número en el que acaba un nombre, y el número; -1 si no acaba en ninguno.
+fn split_number(name: str) -> (str, i64) {
+    let from = name.len
+    while from > 0 && name.len - from < 15 && std.text.byte(name, from - 1) >= '0' && std.text.byte(name, from - 1) <= '9' { from -= 1 }
+    let n: i64 = if from == name.len { -1 } else { 0 }
+    for i in from..name.len { n = n * 10 + (std.text.byte(name, i) - '0').to_i64() }
+    (name[0..from].clone(), n)
+}
+
+/// El grupo de cada clase, por su clave. Los rotos no tienen.
+fn group_key(c: PodClass) -> str {
+    match c {
+        .Waiting => "grupo/arrancando",
+        .Ready => "grupo/listos",
+        .Finished => "grupo/terminados",
+        .Broken => "",
+    }
+}
+
+fn class_health(c: PodClass) -> Health {
+    match c {
+        .Broken => .Broken,
+        .Waiting => .Rolling,
+        .Ready | .Finished => .Healthy,
+    }
+}
+
+/// Lo que pasa hasta un pod o, si son `count`, hasta un grupo de ellos. Uno que ha terminado no recibe nada, y es lo normal.
+fn pod_vein(c: PodClass, count: u64) -> (Flow, f32) {
+    match c {
+        .Broken => (.Broken, THIN),
+        .Waiting => (.Starting, THIN),
+        .Ready => (.Ready, if count == 1 { POD_VEIN } else { trunk_width(count) }),
+        .Finished => (.Unknown, THIN),
+    }
+}
+
+/// Pone los pods y sus venas.
+fn add_pods(mut g: Graph, d: Workload, center: u64) {
+    let all = [p.class() for p in g.pods]
+    let crowded = all.len() > MAX_PODS
+    let waiting_fit = all.count { c => c is .Broken | .Waiting } <= MAX_PODS
+    for i in 0..all.len() {
+        let class = all[i]
+        if crowded && class != .Broken && !(class == .Waiting && waiting_fit) { continue }
+        let name = g.pods[i].row.name.clone()
+        let crash = if g.pods[i].crash() is .Some(end) { ending_words(end) } else { "" }
+        let (flow, width) = pod_vein(class, 1)
+        g.veins.push(Vein { from: center, to: g.nodes.len(), flow, width })
+        g.nodes.push(Node { kind: .Pod, key: pod_key(name), title: name, detail: g.pods[i].standing().1, health: class_health(class), at: i, class, crash })
+    }
+    for class in [PodClass.Waiting, .Ready, .Finished] {
+        let count = all.count { c => c == class }
+        if !crowded || count == 0 || (class == .Waiting && waiting_fit) { continue }
+        let (flow, width) = pod_vein(class, count)
+        g.veins.push(Vein { from: center, to: g.nodes.len(), flow, width })
+        g.nodes.push(Node { kind: .PodGroup, key: group_key(class), health: class_health(class), class, more: count })
+    }
+    let missing = missing_pods(d, g)
+    if missing > 0 {
+        g.nodes.push(Node { kind: .Missing, key: "faltan", health: if d.failure == "" { .Rolling } else { .Broken }, more: missing })
+    }
+}
+
+/// Los que la carga pide y nadie ha creado. Los que se cierran o ya acabaron no cuentan: les toca un sustituto.
+/// Con los pods de otra lectura no se sabe: la carga es la de ahora.
+fn missing_pods(d: Workload, g: Graph) -> u64 {
+    if d.selector == "" || (g.warnings.any { w => w is .Unread { list: .Pods, .. } }) { return 0 }
+    let alive = g.pods.count { p => p.row.reason != "Terminating" && p.phase != "Failed" && p.phase != "Succeeded" }
+    if d.desired.to_u64() > alive { d.desired.to_u64() - alive } else { 0 }
+}
+
+/// Los motivos, sin repetir, de los pods rotos de una carga que no está estable. Los de un pod que se quedó atrás no
+/// cuentan: la carga ya tiene los que pide.
+fn broken_words(d: Workload, g: Graph) -> Vec<str> {
+    if d.health == .Healthy { return Vec.new() }
+    let words: Vec<str> = Vec.new()
+    for p in g.pods { if p.class() == .Broken { words.push(p.standing().1.clone()) } }
+    distinct(words)
+}
+
+/// Cómo está la carga, sabiendo lo de sus pods: rota si lo está alguno, aunque la lista, que no los ve, la dé por
+/// «Desplegando».
+fn workload_health(d: Workload, g: Graph) -> Health { if broken_words(d, g).len() > 0 { .Broken } else { d.health } }
+
+/// Los últimos cierres, sin repetir, de los pods que arrancan después de haber fallado.
+fn crash_words(d: Workload, g: Graph) -> Vec<str> {
+    if d.health == .Healthy { return Vec.new() }
+    distinct([ending_words(end) for end in [p.crash() ?? Ending { reason: "", exit: 0, message: "", at: .None } for p in g.pods] if end.exit != 0])
+}
+
+// Dónde va cada caja. Los números son los del prototipo.
+
+const BOX_H: f32 = 48.0
+const STEP: f32 = 70.0
+/// Con más de siete pods van más juntos.
+const TIGHT_STEP: f32 = 56.0
+const MAP_MAX_W: f32 = 1100.0
+const MAP_MIN_H: f32 = 340.0
+
+/// La caja de un nodo, en puntos desde arriba a la izquierda de todo el mapa.
+@derive(Copy, Eq)
+struct Placed {
+    node: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+}
+
+struct Layout {
+    /// Una por nodo y en el mismo orden.
+    boxes: Vec<Placed>,
+    /// Lo que mide el mapa entero, lo que se ve de él y cuánto está subido.
+    height: f32,
+    view: f32,
+    scroll: f32,
+    /// De cada columna, lo que mide de alto y de ancho y dónde empieza.
+    columns: [f32; 4],
+    widths: [f32; 4],
+    x: [f32; 4],
+}
+
+/// Lo más ancha que se hace una caja por sus textos, lo menos que queda entre dos columnas y lo menos que se
+/// queda una columna que cede sitio.
+const BOX_MAX_W: f32 = 220.0
+const MIN_GAP: f32 = 32.0
+const BOX_LEAST_W: f32 = 90.0
+
+/// Los anchos de las columnas: los de siempre, salvo que alguna pida más (`want`, lo que mide su texto más largo;
+/// 0 si no se sabe). Toman del hueco que sobra y, después, de las columnas con textos cortos.
+fn box_widths(base: [f32; 4], want: [f32; 4], width: f32) -> [f32; 4] {
+    let need: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let give: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let (needed, given, used): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for c in 0..4u64 {
+        need[c] = std.f32.max(std.f32.min(want[c], BOX_MAX_W) - base[c], 0.0)
+        if want[c] > 0.0 { give[c] = std.f32.max(base[c] - std.f32.max(want[c], BOX_LEAST_W), 0.0) }
+        needed += need[c]
+        given += give[c]
+        used += base[c]
+    }
+    if needed == 0.0 { return base }
+    let free = std.f32.max(width - used - 2.0 - 3.0 * MIN_GAP, 0.0)
+    let granted = std.f32.min(needed, free + given)
+    let taken = std.f32.max(granted - free, 0.0)
+    let out = base
+    for c in 0..4u64 {
+        out[c] += std.f32.floor(granted * need[c] / needed)
+        if given > 0.0 { out[c] -= std.f32.floor(taken * give[c] / given) }
+    }
+    out
+}
+
+/// Reparte las cajas en cuatro columnas en `width`, con `view` de alto a la vista. Los pods pueden no caber y se mueven
+/// con `scroll`; las otras columnas se quedan centradas en lo que se ve o, si tampoco caben, se mueven lo justo para que
+/// el final de todas llegue a la vez.
+fn layout(g: Graph, width: f32, view: f32, scroll: f32) -> Layout {
+    let unmeasured: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    layout_wide(g, width, view, scroll, unmeasured)
+}
+
+/// Como `layout`, con lo que piden los textos de cada columna.
+fn layout_wide(g: Graph, width: f32, view: f32, scroll: f32, want: [f32; 4]) -> Layout {
+    let pod_w: f32 = if width > 900.0 { 230.0 } else { 192.0 }
+    let box_w = std.f32.min((width - pod_w - 134.0) / 3.0, 170.0)
+    let base: [f32; 4] = [box_w, box_w, box_w, pod_w]
+    let w = box_widths(base, want, width)
+    let gap = (width - w[0] - w[1] - w[2] - w[3] - 2.0) / 3.0
+    let x: [f32; 4] = [1.0, 1.0 + w[0] + gap, 1.0 + w[0] + w[1] + 2.0 * gap, width - w[3] - 1.0]
+
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    for n in g.nodes { counts[column(n.kind)] += 1 }
+    // Lo que hay encima de la carga se repite debajo, vacío, para que ella quede en el centro.
+    counts[2] = 2 * counts[2] - 1
+    let step = if counts[3] > 7 { TIGHT_STEP } else { STEP }
+    let steps: [f32; 4] = [step, step, STEP, step]
+    let height = std.f32.min(MAP_MIN_H, view)
+    let heights: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for c in 0..4u64 {
+        heights[c] = counts[c].to_f32() * steps[c] + 16.0
+        height = std.f32.max(height, heights[c])
+    }
+    let seen = std.f32.min(height, view)
+    let up = std.f32.clamp(scroll, 0.0, height - seen)
+    let next: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for c in 0..4u64 { next[c] = column_top(heights[c], height, seen, up) + 8.0 + (steps[c] - BOX_H) / 2.0 }
+
+    let boxes: Vec<Placed> = Vec.new()
+    for i in 0..g.nodes.len() {
+        let c = column(g.nodes[i].kind)
+        boxes.push(Placed { node: i, x: x[c], y: next[c], w: w[c] })
+        next[c] += steps[c]
+    }
+    Layout { boxes, height, view, scroll: up, columns: heights, widths: w, x }
+}
+
+fn column_top(own: f32, height: f32, seen: f32, scroll: f32) -> f32 {
+    if own <= seen { return scroll + (seen - own) / 2.0 }
+    if height <= seen { 0.0 } else { scroll * (height - own) / (height - seen) }
+}
+
+fn column(kind: NodeKind) -> u64 {
+    match kind {
+        .Ingress => 0,
+        .Service => 1,
+        .Hpa | .Workload => 2,
+        .Pod | .PodGroup | .Missing => 3,
+    }
+}
+
+/// Cuánto subir el mapa, moviéndolo lo justo, para que se vea la caja `i`.
+fn Layout.reveal(l: Layout, g: Graph, i: u64) -> f32 {
+    let seen = std.f32.min(l.height, l.view)
+    let own = l.columns[column(g.nodes[i].kind)]
+    if l.height <= seen || own <= seen { return l.scroll }
+    // De lo que se sube el mapa, esa columna sube solo una parte.
+    let part = (own - seen) / (l.height - seen)
+    let y = l.boxes[i].y - l.scroll
+    let miss = if y < 16.0 { y - 16.0 } else { std.f32.max(y + BOX_H + 16.0 - seen, 0.0) }
+    std.f32.clamp(l.scroll + miss / part, 0.0, l.height - seen)
+}
+
+/// Recorta por el medio con un "…" para que no pase de `max_chars` caracteres.
+fn shorten(s: str, max_chars: u32) -> str {
+    let max = max_chars.to_u64()
+    let count = char_start(s, s.len).1
+    if count <= max { return s.clone() }
+    if max == 0 { return "" }
+    let head = max / 2
+    let tail = max - 1 - head
+    let head_end = char_start(s, head).0
+    let tail_start = char_start(s, count - tail).0
+    let front = s[0..head_end].clone()
+    let back = s[tail_start..s.len].clone()
+    "$front…$back"
+}
+
+/// El byte donde empieza el carácter número `n` (desde 0) y cuántos caracteres
+/// hay antes; si `s` tiene menos, su longitud en bytes y en caracteres.
+fn char_start(s: str, n: u64) -> (u64, u64) {
+    let seen: u64 = 0
+    for i in 0..s.len {
+        // Los bytes 10xxxxxx continúan un carácter de UTF-8.
+        let b = std.text.byte(s, i)
+        if b < 128 || b >= 192 {
+            if seen == n { return (i, seen) }
+            seen += 1
+        }
+    }
+    (s.len, seen)
+}

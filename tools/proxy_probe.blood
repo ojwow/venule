@@ -1,0 +1,153 @@
+/// Programa mínimo para `tools/test_proxy.sh`: abre el proxy, pide datos y se queda
+/// abierto con `--hold`, para poder matarlo. No forma parte de la aplicación.
+namespace venule.probe
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+fn run(hold: bool)
+    needs {
+        std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random,
+        std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks,
+    }
+    fails { venule.KubeError }
+{
+    let proxy = venule.open_proxy()?
+    defer venule.Proxy.close(move proxy)
+    say("proxy ${std.sys.IoChild.pid(proxy.child)}")
+    say("base ${proxy.base()}")
+    say("context ${proxy.context}")
+    say("namespace ${proxy.r#namespace}")
+    provide { venule.UnixClient(proxy.base()) } { show_lists(proxy.r#namespace, proxy.context)? }
+    say("listo")
+    let turns: u64 = if hold { 600 } else { 0 }
+    for _ in 0..turns {
+        proxy.drain()
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+/// Pide lo mismo que Venule y lo resume.
+fn show_lists(home: str, context: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } fails { venule.KubeError } {
+    let all: Vec<venule.ListKind> = [.StatefulSets, .DaemonSets, .Jobs, .CronJobs, .Hpas]
+    for list in all {
+        let seen = ""
+        say("lista ${venule.list_name(.Es, list)} ${summary(venule.read_list(list, home, mut seen))}")
+    }
+    show_nodes(home)
+    show_observe(home)?
+    let where = ""
+    let wanted = std.sync.Mutex.new<Vec<venule.ListKind>>([.Releases])
+    let helm = try venule.fetch_releases(venule.kubectl_for(context), home, mut where, .Releases, wanted)
+    let _ = std.sync.Mutex.into_inner(move wanted)
+    match move helm {
+        .Ok(rows) => say("lista Helm $where ${std.text.join(["${r.name}:${r.revision}:${r.status}" for r in rows], " ")}"),
+        .Err(e) => say("lista Helm ${venule.message(.Es, e)}"),
+    }
+    let only = ""
+    let deploys = venule.fetch_workloads(.Deployment, home, mut only, std.time.wall_ns() / 1_000_000_000)?
+    if only != "" { say("solo $only") }
+    say("deploys ${deploys.len()}")
+    for d in deploys {
+        if d.failure != "" { say("fallo ${d.name} ${d.failure}") }
+        if d.name != "pagos-api" && d.name != "catalogo" { continue }
+        let graph = venule.fetch_graph(d)?
+        for w in graph.warnings { say("aviso ${venule.warning_text(.Es, w)}") }
+        let nodes: Vec<str> = Vec.new()
+        let broken: Option<str> = .None
+        for n in graph.nodes {
+            if n.title != "" { nodes.push(n.title.clone()) }
+            if n.kind == .Pod && n.health == .Broken && broken.is_none() { broken = .Some(n.title.clone()) }
+        }
+        say("mapa ${std.text.join(nodes, " ")}")
+        if broken is .Some(pod) {
+            let said: Vec<str> = Vec.new()
+            for e in venule.fetch_events(d.r#namespace, pod)? { said.push("x${e.count}") }
+            say("eventos ${std.text.join(said, " ")}".trim())
+        }
+    }
+}
+
+/// Los eventos de todo, si se sabe de quién es alguno, y las versiones de unas cuantas cargas: número y cuántos cambios.
+fn show_observe(home: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks } fails { venule.KubeError } {
+    let only = ""
+    let events = venule.read_events(mut venule.Pages.of(.Events, "", ""), home, mut only) ?? .None
+    if events is .Some(all) {
+        let owners = venule.Owners {}
+        venule.learn_owners(mut owners, all, only)
+        let groups = venule.group_cluster_events(all, owners)
+        let owned = groups.any { g => g.owner is .Some(o) && o.name != "" }
+        say("todos los eventos ${groups.len()}${if owned { " con dueño" } else { "" }}")
+    }
+    for kind in [venule.Kind.Deployment, .StatefulSet, .DaemonSet] {
+        let seen = ""
+        let found = try venule.fetch_workloads(kind, home, mut seen, 0)
+        let .Ok(all) = move found else { continue }
+        for w in all {
+            if w.name != "pagos-api" && w.name != "vueltas" && w.name != "redis" && w.name != "agente" { continue }
+            let h = venule.fetch_versions(w) ?? venule.VersionHistory {}
+            say("versiones ${venule.kind_word(kind)} ${w.name} ${std.text.join(["${v.number}:${v.changes.len()}" for v in h.versions], " ")}")
+        }
+    }
+}
+
+/// Los nodos con su uso, que son dos listas.
+fn show_nodes(home: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let seen = ""
+    let nodes = venule.read_list(.Nodes, home, mut seen)
+    if nodes is .ListFailed { .. } { return say("lista Nodos ${summary(nodes)}") }
+    let .Listed { rows: .Nodes { items }, .. } = move nodes else { return }
+    let said: Vec<str> = Vec.new()
+    let why = ""
+    match venule.read_list(.NodeUsage, home, mut seen) {
+        .Listed { rows: .NodeUsage { items: usage }, .. } => venule.add_usage(mut items, usage.view_of()),
+        r => why = summary(r),
+    }
+    for n in items {
+        let cpu = match n.cpu { .Some(u) => "${u.percent()}", .None => "-" }
+        let memory = match n.memory { .Some(u) => "${u.percent()}", .None => "-" }
+        said.push("${n.name}:$cpu/$memory")
+    }
+    if why != "" { said.push(why) }
+    say("lista Nodos ${items.len()} ${std.text.join(said, " ")}".trim())
+}
+
+/// Cuántas filas, con lo que no esté bien, o por qué no ha llegado.
+fn summary(r: venule.Reply) -> str {
+    let bad: Vec<str> = Vec.new()
+    let count: u64 = 0
+    match r {
+        .ListFailed { error, .. } => return venule.message(.Es, error),
+        .Listed { rows: .Workloads { items, .. }, .. } => {
+            count = items.len()
+            for w in items { if w.health != .Healthy { bad.push(w.name.clone()) } }
+        },
+        .Listed { rows: .Jobs { items }, .. } => {
+            count = items.len()
+            for j in items { if j.health != .Healthy { bad.push(j.name.clone()) } }
+        },
+        .Listed { rows: .CronJobs { items }, .. } => {
+            count = items.len()
+            for c in items { if c.health != .Healthy { bad.push(c.name.clone()) } }
+        },
+        .Listed { rows: .Hpas { items }, .. } => {
+            count = items.len()
+            for h in items { if h.health != .Healthy { bad.push(h.name.clone()) } }
+        },
+        _ => (),
+    }
+    "$count ${std.text.join(bad, " ")}".trim()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run(std.os.args().contains("--hold"))?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error ${venule.message(.Es, e)}")
+                1
+            },
+        }
+    }
+}

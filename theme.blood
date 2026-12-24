@@ -1,0 +1,213 @@
+/// El aspecto: los colores del prototipo, en claro y en oscuro, y la letra.
+namespace venule
+
+/// Texto normal, el de los detalles y el de los títulos.
+const TEXT_PT: f32 = 15.0
+const SMALL_PT: f32 = 13.5
+const TITLE_PT: f32 = 23.0
+/// Las esquinas de botones, campos y cajas.
+const RADIUS: f32 = 5.0
+
+/// Lo que necesita cualquier pantalla para dibujarse.
+struct Theme {
+    dark: bool,
+    /// El fondo, y el de lo que va encima: filas señaladas, cajas y avisos.
+    bg: ui.Color,
+    sur: ui.Color,
+    line: ui.Color,
+    ink: ui.Color,
+    muted: ui.Color,
+
+    /// El menú, la sección señalada con el ratón y la abierta.
+    side: ui.Color,
+    side_hover: ui.Color,
+    side_on: ui.Color,
+    side_line: ui.Color,
+    side_ink: ui.Color,
+    side_muted: ui.Color,
+    /// La marca de la pestaña o del campo activos.
+    blood: ui.Color,
+    /// Lo que tapa la ventana debajo de un diálogo: el negro a la mitad del prototipo. `ui` mezcla en
+    /// lineal y el navegador no, así que los números son otros.
+    veil: ui.Color,
+
+    /// Los de estado. El color nunca va solo: siempre lleva un icono o una palabra.
+    bad: ui.Color,
+    mid: ui.Color,
+    ok: ui.Color,
+
+    /// El trazo de lo que está bien, y el relleno de lo que falta.
+    beat: ui.Color,
+    loss: ui.Color,
+
+    /// Los de cada tipo de recurso, solo para iconos.
+    rust: ui.Color,
+    ochre: ui.Color,
+    teal: ui.Color,
+    steel: ui.Color,
+    plum: ui.Color,
+    sage: ui.Color,
+
+    faces: Faces = Faces.system(),
+    /// Vacío hasta que hay ventana.
+    icons: Vec<Icon> = Vec.new(),
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn Theme.of(dark: bool) -> Theme {
+    let black = rgb(0)
+    if dark {
+        let side = rgb(0x3f0e17)
+        let side_on = rgb(0x651a27)
+        return Theme {
+            dark,
+            bg: rgb(0x1d1c1e), sur: rgb(0x262527), line: rgb(0x3a383c), ink: rgb(0xf2f0f1), muted: rgb(0xbab5b8),
+            side, side_on, side_hover: ui.Color.mix_srgb(side, side_on, 0.28), side_line: ui.Color.mix_srgb(side, black, 0.27),
+            side_ink: rgb(0xf7e9eb), side_muted: rgb(0xd9aab1),
+            blood: rgb(0xc5364a), veil: ui.Color.from_rgb(0, 0.64),
+            bad: rgb(0xff7a70), mid: rgb(0xe9b154), ok: rgb(0x6cc592),
+            beat: rgb(0xb3adb1), loss: ui.Color.mix_srgb(rgb(0x1d1c1e), rgb(0xff7a70), 0.22),
+            rust: rgb(0xd9795a), ochre: rgb(0xe0ab52), teal: rgb(0x62b0ab), steel: rgb(0x83a9ca), plum: rgb(0xc090ae), sage: rgb(0xa0ba80),
+        }
+    }
+    let side = rgb(0x5c121f)
+    let side_on = rgb(0x7b1c2c)
+    Theme {
+        dark,
+        bg: rgb(0xffffff), sur: rgb(0xf5f4f5), line: rgb(0xdddadc), ink: rgb(0x1d1a1c), muted: rgb(0x5b5559),
+        side, side_on, side_hover: ui.Color.mix_srgb(side, side_on, 0.28), side_line: ui.Color.mix_srgb(side, black, 0.27),
+        side_ink: rgb(0xf7e9eb), side_muted: rgb(0xd9aab1),
+        blood: rgb(0xa01c2d), veil: ui.Color.from_rgb(0, 0.8),
+        bad: rgb(0xc4212e), mid: rgb(0x8f5a00), ok: rgb(0x1b7a4a),
+        beat: rgb(0x6d666a), loss: ui.Color.mix_srgb(rgb(0xffffff), rgb(0xc4212e), 0.18),
+        rust: rgb(0xb9512f), ochre: rgb(0xb57a16), teal: rgb(0x2f7d7a), steel: rgb(0x4c7396), plum: rgb(0x865473), sage: rgb(0x5f7a45),
+    }
+}
+
+fn Theme.status(t: Theme, h: Health) -> ui.Color {
+    match h {
+        .Broken => t.bad,
+        .Rolling => t.mid,
+        .Healthy => t.ok,
+    }
+}
+
+fn Theme.font(t: Theme, size: f32) -> ui.Font { ui.Font.sized(size, t.faces.text) }
+
+fn Theme.strong(t: Theme, size: f32) -> ui.Font { ui.Font.sized(size, t.faces.strong) }
+
+fn Theme.mono(t: Theme, size: f32) -> ui.Font { ui.Font.sized(size, t.faces.mono) }
+
+// Claro u oscuro.
+
+/// Si hay un bus de sesión al que preguntar. Sin él, `gdbus` arrancaría uno y lo dejaría suelto.
+fn has_session_bus() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "") != "" { return true }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    dir != "" && (std.sys.Fs.exists("$dir/bus") ?? false)
+}
+
+/// Si el escritorio está en oscuro, según su portal, que es donde lo ponen GNOME, KDE y los demás.
+/// `.None` si no hay a quien preguntar.
+fn system_dark() -> Option<bool> needs { std.sys.Process } {
+    let cmd = std.sys.command("gdbus")
+    cmd.args = [
+        "call", "--session", "--timeout", "1",
+        "--dest", "org.freedesktop.portal.Desktop",
+        "--object-path", "/org/freedesktop/portal/desktop",
+        "--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme",
+    ]
+    cmd.stderr = .Null
+    // Solo lo espera su tarea. Al salir hay que dejarlo acabar, así que tampoco puede ser mucho.
+    cmd.timeout_ns = 1_500_000_000
+    let said = try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None,
+    }
+    scheme_of(said)
+}
+
+/// Lee `(<<uint32 1>>,)`: 1 es oscuro, y 2 o ninguna preferencia, claro.
+fn scheme_of(said: str) -> Option<bool> {
+    if !said.contains("uint32 ") { return .None }
+    .Some(said.contains("uint32 1>"))
+}
+
+/// Dónde guarda Venule lo suyo: `XDG_STATE_HOME` o, si no vale, `~/.local/state`. Vacía si no hay dónde.
+fn state_dir() -> str needs { std.sys.Env } {
+    state_dir_of(std.sys.Env.var("XDG_STATE_HOME") ?? "", std.sys.Env.var("HOME") ?? "")
+}
+
+fn state_dir_of(state_home: str, home: str) -> str {
+    if state_home.starts_with("/") { return "$state_home/$APP_ID" }
+    if home.starts_with("/") { "$home/.local/state/$APP_ID" } else { "" }
+}
+
+const SCHEME_FILE: str = "tema"
+
+/// Cómo estaba el sistema la última vez. Venule abre así y no espera a que el portal conteste.
+fn last_scheme(dir: str) -> Option<bool> needs { std.sys.Fs } {
+    if dir == "" { return .None }
+    match (std.sys.Fs.read_text("$dir/$SCHEME_FILE") ?? "").trim() {
+        "oscuro" => .Some(true),
+        "claro" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Si no se puede guardar, la próxima vez abrirá en oscuro.
+fn remember_scheme(dir: str, dark: bool) needs { std.sys.Fs } {
+    if dir == "" { return }
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/") ?? ()
+    std.sys.Fs.create_dir_mode(dir, PRIVATE_MODE) ?? ()
+    std.sys.Fs.write_atomic("$dir/$SCHEME_FILE", if dark { "oscuro" } else { "claro" }) ?? ()
+}
+
+// La letra.
+
+const FONT_FILES: [str; 3] =
+    ["AtkinsonHyperlegibleNext-400.ttf", "AtkinsonHyperlegibleNext-600.ttf", "AtkinsonHyperlegibleMono-400.ttf"]
+
+/// La letra normal, la de los títulos y la de ancho fijo, como números de letra de `ui`.
+@derive(Copy, Eq)
+struct Faces {
+    text: u8,
+    strong: u8,
+    mono: u8,
+}
+
+fn Faces.system() -> Faces { Faces { text: ui.FACE_REGULAR, strong: ui.FACE_SEMIBOLD, mono: ui.FACE_MONO } }
+
+/// Dónde puede estar la letra: con el programa instalado en `X/bin`, en `X/share`; si no, donde la
+/// deja el repositorio.
+fn font_dirs(program: str) -> Vec<str> {
+    let dirs: Vec<str> = Vec.new()
+    let parts = std.text.split(program, "/")
+    if parts.len() > 2 {
+        parts.truncate(parts.len() - 2)
+        dirs.push("${std.text.join(parts, "/")}/share/$APP_ID/fonts")
+    }
+    dirs.push("assets/fonts")
+    dirs
+}
+
+fn find_font(dirs: Vec<str>, file: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in dirs {
+        let path = "$dir/$file"
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    .None
+}
+
+/// Registra la letra incluida. La que falte o no se pueda leer es la del sistema.
+fn load_faces(mut sh: ui.Window) -> Faces needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let program = std.sys.Process.self_path() ?? ""
+    let dirs = font_dirs(program)
+    let faces = Faces.system()
+    let out: [u8; 3] = [faces.text, faces.strong, faces.mono]
+    for i in 0..FONT_FILES.len {
+        let face = ui.FACE_USER + i.to_u8()
+        if find_font(dirs, FONT_FILES[i]) is .Some(path) && sh.font(face, path, 0) { out[i] = face }
+    }
+    Faces { text: out[0], strong: out[1], mono: out[2] }
+}

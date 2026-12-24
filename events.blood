@@ -1,0 +1,231 @@
+/// La sección Eventos sin dibujarla: qué se lee, qué se enseña y adónde lleva cada fila. Se guarda en `State.events`.
+namespace venule
+
+/// Los que se leen como mucho. Con más, se dice.
+const EVENT_LIMIT: u64 = 5_000
+
+/// De qué tipo se enseñan.
+@derive(Copy, Eq)
+enum EventKind { All, Warning, Normal }
+
+const EVENT_KINDS: [EventKind; 3] = [.All, .Warning, .Normal]
+
+struct Events {
+    /// Todos los leídos, ya agrupados.
+    all: Listing<EventGroup> = Listing {},
+    /// El clúster tiene más.
+    more: bool = false,
+    /// Cuándo pasó por última vez el más antiguo que guarda; 0 si no se sabe.
+    oldest: i64 = 0,
+    /// Lo que se enseña: los del tipo elegido y, si es de una sola carga, los suyos.
+    shown: Vec<EventGroup> = Vec.new(),
+    kind: EventKind = .All,
+    only: Option<Workload> = .None,
+    /// Cuántos hay de cada tipo en lo que se está viendo, en el orden de `EVENT_KINDS`.
+    counts: [u64; 3] = [0, 0, 0],
+    /// Con una sola carga, los pods de su namespace que tienen eventos y no se sabe de quién son.
+    unowned: u64 = 0,
+}
+
+@derive(Eq)
+enum EventMsg {
+    Kind(EventKind),
+    /// Solo los de la carga abierta. Con el teclado, el foco pasa a la pantalla.
+    OfWorkload(Hand),
+    /// Vuelve a enseñar los de todo.
+    OfAll,
+    /// Va al objeto de esta fila.
+    Open(str),
+}
+
+fn update_events(mut s: State, move msg: EventMsg, jobs: std.sync.Channel<Job>) {
+    match move msg {
+        .Kind(kind) => {
+            s.events.kind = kind
+            from_the_top(mut s)
+        },
+        .OfWorkload(_) => {
+            let only = s.detail.selected.clone()
+            go(mut s, .Events, jobs)
+            s.events.only = only
+            // Los filtros pueden ser de hace rato y no dejar ver los suyos.
+            s.events.kind = .All
+            set_filter(mut s, "")
+        },
+        .OfAll => {
+            s.events.only = .None
+            from_the_top(mut s)
+        },
+        .Open(key) => { let _ = open_event(mut s, key, jobs) },
+    }
+}
+
+/// Es de esta carga: de ella misma o de un pod o un ReplicaSet que el clúster dice que es suyo.
+fn EventGroup.is_of(g: EventGroup, w: Workload) -> bool {
+    if g.r#namespace != w.r#namespace { return false }
+    if g.object_kind == kind_word(w.kind) { return g.object == w.name }
+    g.owner is .Some(o) && o.kind == kind_word(w.kind) && o.name == w.name
+}
+
+/// Elige qué se enseña. Con `held` alguien está usando la lista: los que el clúster ya ha borrado se quedan, marcados,
+/// para que no se muevan los demás.
+fn choose_events(mut s: State, held: bool) {
+    let shown: Vec<EventGroup> = Vec.new()
+    let counts: [u64; 3] = [0, 0, 0]
+    let unowned: std.Map<str, bool> = std.Map.new()
+    let e = s.events
+    for g in e.all.items {
+        if e.only is .Some(w) && !g.is_of(w) {
+            if g.object_kind == "Pod" && g.owner is .None && g.r#namespace == w.r#namespace { unowned.insert(g.object.clone(), true) }
+            continue
+        }
+        if s.namespace_filter == "" || g.r#namespace == s.namespace_filter {
+            counts[0] += 1
+            counts[if g.is_warning() { 1 } else { 2 }] += 1
+        }
+        if e.kind == .All || (e.kind == .Warning) == g.is_warning() { shown.push(g.clone()) }
+    }
+    if held {
+        let known: std.Map<str, bool> = std.Map.new()
+        for g in shown { known.insert(g.key.clone(), true) }
+        for g in e.shown { if !known.contains_str(g.key) { shown.push(EventGroup { gone: true, ..g.clone() }) } }
+    }
+    s.events.shown = shown
+    s.events.counts = counts
+    s.events.unowned = unowned.len()
+}
+
+/// Adónde lleva el objeto de una fila, si Venule tiene pantalla para él.
+fn event_route(s: State, g: EventGroup) -> Option<Route> {
+    let kind = g.object_kind
+    let (word, name) = match kind {
+        "Pod" | "ReplicaSet" => match g.owner { .Some(o) => (o.kind.clone(), o.name.clone()), .None => ("", "") },
+        _ => (kind.clone(), g.object.clone()),
+    }
+    if kind_named(word) is .Some(k) {
+        if find_workload(s, k, g.object_ns, name) is .None { return .None }
+        return .Some(Route.Detail { kind: k, r#namespace: g.object_ns.clone(), name, tab: .Map })
+    }
+    match kind {
+        // Uno del que se sabe algo está entre los pods del clúster.
+        "Pod" => if g.owner is .Some(_) { .Some(.Pods) } else { .None },
+        "Job" => if (s.jobs.items.any { j => j.name == g.object && j.r#namespace == g.object_ns }) { .Some(.Jobs) } else { .None },
+        "CronJob" => if (s.cronjobs.items.any { c => c.name == g.object && c.r#namespace == g.object_ns }) { .Some(.CronJobs) } else { .None },
+        "HorizontalPodAutoscaler" => .Some(.Hpas),
+        _ => .None,
+    }
+}
+
+/// Abre el objeto de una fila: su carga, con el panel del pod si es de uno solo, o su fila en su lista. `false` si no
+/// tiene dónde.
+fn open_event(mut s: State, key: str, jobs: std.sync.Channel<Job>) -> bool {
+    let .Some(i) = s.table.index_of(key) else { return false }
+    let g = s.events.shown[s.table.rows[i].at.to_u64()].clone()
+    let .Some(route) = event_route(s, g) else { return false }
+    s.table.selected = key.clone()
+    if route is .Detail { kind, r#namespace, name, .. } {
+        open_workload(mut s, kind, r#namespace, name, jobs)
+        enter(mut s, route.clone(), .Some(.Events))
+        if g.object_kind == "Pod" && g.names.len() == 1 { open_box(mut s, pod_key(g.object), jobs) }
+        return true
+    }
+    enter(mut s, move route, .None)
+    show_row(mut s, row_key(g.object_ns, g.object))
+    true
+}
+
+/// Deja a la vista y desplegada una fila de la lista abierta, también si aún no ha llegado.
+fn show_row(mut s: State, row: str) {
+    // El filtro de esa lista puede ser de hace rato y no dejar verla.
+    if s.table.index_of(row) is .None { set_filter(mut s, "") }
+    s.table.selected = row.clone()
+    s.table.unfolded = row.clone()
+    s.table.follow = true
+}
+
+// Lo que se pide.
+
+/// Pide los eventos mientras su pantalla esté abierta. Mientras la ventana no tiene ninguno, enseña la primera página en
+/// cuanto llega; después, la lista solo cambia entera.
+fn run_events(wanted: std.sync.Mutex<Vec<ListKind>>, home: str, out: std.sync.Channel<Reply>)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+{
+    let only = ""
+    let owners = Owners {}
+    let shown = false
+    loop {
+        if !is_wanted(wanted, .Events) {
+            if !pause(out) { return }
+            continue
+        }
+        let all: Vec<ClusterEvent> = Vec.new()
+        let pages = Pages.of(.Events, only, "")
+        let error: Option<KubeError> = .None
+        while !pages.done && all.len() < EVENT_LIMIT && is_wanted(wanted, .Events) {
+            let got = try read_events(mut pages, home, mut only)
+            match move got {
+                .Ok(.Some(rows)) => all.append_move(move rows),
+                .Ok(.None) => all.clear(),
+                .Err(e) => {
+                    error = .Some(e)
+                    break
+                },
+            }
+            if !shown && !pages.done && all.len() > 0 {
+                shown = true
+                if !deliver(out, events_listed(all, owners, true, only)) { return }
+            }
+        }
+        if error is .Some(e) {
+            if !deliver(out, Reply.ListFailed { list: .Events, error: e.clone(), at: wall_seconds() }) { return }
+        } else if pages.done || all.len() >= EVENT_LIMIT {
+            shown = true
+            learn_owners(mut owners, all, only)
+            if !deliver(out, events_listed(all, owners, !pages.done, only)) { return }
+        } else {
+            // A medias porque se ha salido de la pantalla: al volver se pide sin esperar.
+            continue
+        }
+        if !wait_refresh(out, .Events) { return }
+    }
+}
+
+fn events_listed(all: Vec<ClusterEvent>, owners: Owners, more: bool, only: str) -> Reply needs { std.sys.Clock } {
+    let rows = Rows.Events { items: group_cluster_events(all, owners), more, oldest: oldest_event(all) }
+    Reply.Listed { rows, at: wall_seconds(), only: only.clone() }
+}
+
+/// La página que toca, o `.None` si hay que empezar otra vez.
+fn read_events(mut pages: Pages, home: str, mut only: str) -> Option<Vec<ClusterEvent>> needs { http.Client } fails { KubeError } {
+    let .Body(body) = pages.next_permitted(home, mut only)? else { return .None }
+    let .Ok(rows) = try parse_cluster_events(body) else { fail .BadData }
+    .Some(rows)
+}
+
+/// Averigua de quién son los pods y los ReplicaSets que no se conocían. Solo pregunta si hay alguno nuevo, y de los que ya
+/// no están no vuelve a preguntar. Si no se puede saber, sus eventos salen igual, cada uno por su cuenta.
+fn learn_owners(mut o: Owners, events: Vec<ClusterEvent>, only: str) needs { http.Client } {
+    if o.lacks(events, "Pod") && fetch_owners(.PodOwners, .Pods, only) is .Some(found) { o.learn(events, "Pod", found) }
+    if o.lacks(events, "ReplicaSet") && fetch_owners(.SetOwners, .ReplicaSets, only) is .Some(found) { o.learn(events, "ReplicaSet", found) }
+}
+
+/// De quién es cada uno de los que hay en `ns`, o en todo el clúster si va vacío. De cada uno solo se piden los metadatos,
+/// que ocupan mucho menos. Sin permiso no se sabe de ninguno; `.None` si no ha contestado y vale la pena volver a probar.
+fn fetch_owners(ask: Ask, list: ListKind, ns: str) -> Option<Vec<(str, Owner)>> needs { http.Client } {
+    let out: Vec<(str, Owner)> = Vec.new()
+    let pages = Pages { ask: .Some(ask.clone()), ..Pages.of(list, ns, "") }
+    while !pages.done {
+        let got = try pages.next()
+        match move got {
+            .Ok(.Body(body)) => {
+                let read = try parse_owners(body)
+                let .Ok(rows) = move read else { return .None }
+                out.append_move(move rows)
+            },
+            .Ok(.Restart) => out.clear(),
+            .Err(.Forbidden { .. }) | .Err(.Missing { .. }) => return .Some(Vec.new()),
+            .Err(_) => return .None,
+        }
+    }
+    .Some(out)
+}

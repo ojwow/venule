@@ -1,0 +1,154 @@
+/// Lo instalado con Helm. Helm guarda cada versión en un Secret, y a los Secrets Venule no llega: el proxy no los
+/// deja pasar. Se le pregunta a `kubectl`, que pide al clúster una tabla con los nombres y las etiquetas, sin contenido.
+namespace venule
+
+/// Lo que se espera a `kubectl`, que la primera vez pregunta también qué listas tiene el clúster.
+const HELM_NS: u64 = 15_000_000_000
+/// Lo que se le lee como mucho: unas 40.000 revisiones.
+const HELM_MAX: u64 = 8 * 1024 * 1024
+/// Cada cuánto se mira si hay que dejarlo.
+const HELM_POLL_NS: u64 = 50_000_000
+
+/// Con qué se le pregunta y cuánto se le espera.
+struct Kubectl {
+    /// El programa y sus primeros argumentos.
+    words: Vec<str>,
+    limit_ns: u64 = HELM_NS,
+}
+
+/// El de verdad, atado al clúster del proxy. Como el proxy, muere si Venule muere.
+///
+/// Tampoco mira las preferencias del usuario: ver `KUBECTL`.
+fn kubectl_for(context: str) -> Kubectl {
+    Kubectl { words: ["setpriv", "--pdeathsig", "TERM", "env", "KUBERC=off", "KUBECTL_KUBERC=false", "kubectl", "--context=$context"] }
+}
+
+/// Lo único que se le pregunta por los Secrets. Vacío `ns`: en todo el clúster.
+fn release_args(ns: str) -> Vec<str> {
+    ["get", "secrets", if ns == "" { "-A" } else { "--namespace=$ns" }, "-l", "owner=helm", "-L", "name,version,status,modifiedAt", "--no-headers"]
+}
+
+/// La última revisión de cada versión de Helm. Como en las listas: si no hay permiso para todo el clúster se mira en
+/// `home`, y `only` lo dice. Se corta si se sale de la pantalla de `list`.
+fn fetch_releases(kubectl: Kubectl, home: str, mut only: str, list: ListKind, wanted: std.sync.Mutex<Vec<ListKind>>) -> Vec<ReleaseRow>
+    needs { std.sys.Process } fails { KubeError }
+{
+    let text = try { ask_kubectl(kubectl, only, list, wanted)? } catch {
+        KubeError.Forbidden { list: denied } => {
+            if only != "" || home == "" {
+                only = ""
+                fail KubeError.Forbidden { list: denied }
+            }
+            let here = ask_kubectl(kubectl, home, list, wanted)?
+            only = home.clone()
+            here
+        },
+        _ => ?,
+    }
+    last_revisions(parse_release_table(text, only))
+}
+
+/// La tabla que imprime `kubectl`.
+fn ask_kubectl(kubectl: Kubectl, ns: str, list: ListKind, wanted: std.sync.Mutex<Vec<ListKind>>) -> str
+    needs { std.sys.Process } fails { KubeError }
+{
+    let cmd = std.sys.command(kubectl.words[0])
+    for i in 1..kubectl.words.len() { cmd.args.push(kubectl.words[i].clone()) }
+    cmd.args.append_move(release_args(ns))
+    let child = try { std.sys.spawn_io(cmd, proxy_streams())? } catch {
+        std.sys.IoError { kind, .. } => fail if kind == .NotFound { KubeError.NoSetpriv } else { KubeError.Unreachable },
+    }
+    let got = try read_table(mut child, kubectl.limit_ns, list, wanted)
+    // Si aún no ha acabado, lo mata.
+    std.sys.IoChild.abort(move child)
+    match move got {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+fn read_table(mut child: std.sys.IoChild, limit_ns: u64, list: ListKind, wanted: std.sync.Mutex<Vec<ListKind>>) -> str fails { KubeError } {
+    let deadline = std.perf.now_ns() + limit_ns
+    let table = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    loop {
+        if !still(wanted, list) || std.perf.now_ns() > deadline { fail .Unreachable }
+        let ended = try { child.try_wait()? } catch { std.sys.IoError { .. } => fail .Unreachable }
+        // Después de acabar queda por leer lo que haya en las tuberías.
+        let more = read_pipes(mut child, mut table, mut errors, if ended.is_some() { 0 } else { HELM_POLL_NS })
+        if table.len() > HELM_MAX || errors.len() > HELM_MAX { fail .BadData }
+        if more { continue }
+        if ended is .Some(exit) {
+            let good = exit == std.sys.Exit.Code { code: 0 }
+            if !good { fail kubectl_error(std.text.from_utf8_lossy(errors.view_of())) }
+            return std.text.from_utf8_lossy(table.view_of())
+        }
+    }
+    ""
+}
+
+/// Un trozo de cada tubería. `false` si no había nada.
+fn read_pipes(mut child: std.sys.IoChild, mut table: std.bytes.Bytes, mut errors: std.bytes.Bytes, wait_ns: u64) -> bool {
+    let before = table.len() + errors.len()
+    try { let _ = child.read_stdout_within(mut table, wait_ns)? } catch { std.sys.IoError { .. } => () }
+    try { let _ = child.read_stderr_within(mut errors, 0)? } catch { std.sys.IoError { .. } => () }
+    table.len() + errors.len() > before
+}
+
+/// Por qué ha fallado, según lo que ha escrito. Lo que dice la API no se traduce.
+fn kubectl_error(said: str) -> KubeError {
+    if said.contains("(Forbidden)") { return .Forbidden { list: .Releases } }
+    if said.contains("(Unauthorized)") || said.contains("getting credentials") { return .Login }
+    for sign in ["Unable to connect to the server", "The connection to the server", "i/o timeout", "context deadline exceeded"] {
+        if said.contains(sign) { return .Unreachable }
+    }
+    KubeError.Kubectl { detail: last_line(said) }
+}
+
+/// Las filas de la tabla. `ns` es el namespace en el que se ha mirado; vacío, y entonces va delante de cada fila.
+///
+/// Una etiqueta que falta sale en blanco (en versiones viejas, `<none>`), y el tipo de un Secret puede llevar espacios:
+/// contar columnas engañaría. El nombre y la revisión salen del nombre del Secret, que lo pone Helm con los dos dentro,
+/// y las etiquetas solo se creen si acaban la línea diciendo lo mismo.
+fn parse_release_table(text: str, ns: str) -> Vec<ReleaseRow> {
+    let out: Vec<ReleaseRow> = Vec.new()
+    for line in std.text.split(text, "\n") {
+        let words: Vec<str> = [w.clone() for w in std.text.split(line.trim(), " ") if w != ""]
+        let first: u64 = if ns == "" { 1 } else { 0 }
+        if words.len() <= first { continue }
+        let .Some((name, revision)) = secret_release(words[first]) else { continue }
+        let (status, at) = label_tail(words, first + 1, name, revision)
+        out.push(ReleaseRow {
+            r#namespace: if ns == "" { words[0].clone() } else { ns.clone() }, name: tidy(.Some(name)), revision: whole_number(revision).to_u64(),
+            at, health: release_health(status), status: tidy(.Some(status)),
+        })
+    }
+    out
+}
+
+/// `sh.helm.release.v1.pagos.v14` es la revisión 14 de `pagos`.
+fn secret_release(secret: str) -> Option<(str, str)> {
+    let prefix = "sh.helm.release.v1."
+    if !secret.starts_with(prefix) { return .None }
+    let rest = secret[prefix.len..secret.len].clone()
+    let at = std.text.rfind(rest, ".v") ?? return .None
+    let revision = rest[at + 2..rest.len].clone()
+    if at == 0 || !is_digits(revision) { return .None }
+    .Some((rest[0..at].clone(), revision))
+}
+
+fn is_digits(text: str) -> bool {
+    for i in 0..text.len { if !std.text.is_ascii_digit(std.text.byte(text, i)) { return false } }
+    text != ""
+}
+
+/// El estado y la fecha, que son lo último de la línea detrás del nombre y la revisión; vacío y 0 si no se saben.
+fn label_tail(words: Vec<str>, from: u64, name: str, revision: str) -> (str, i64) {
+    let n = words.len()
+    if n >= from + 4 && words[n - 4] == name && words[n - 3] == revision && (is_digits(words[n - 1]) || words[n - 1] == "<none>") {
+        return (if words[n - 2] == "<none>" { "" } else { words[n - 2].clone() }, whole_number(words[n - 1]))
+    }
+    // Recién creada, aún no tiene fecha de cambio.
+    if n >= from + 3 && words[n - 3] == name && words[n - 2] == revision && !is_digits(words[n - 1]) { return (words[n - 1].clone(), 0) }
+    ("", 0)
+}

@@ -1,0 +1,174 @@
+/// Tests de la pestaña Latido de una carga y de su lista de baches.
+namespace venule
+
+const KEY: str = "D tienda pagos-api"
+
+/// Un historial de los Deployments leído sin parar entre cada pareja de horas, contadas hacia atrás desde `AT`.
+fn history_with(read: [(i64, i64)], marks: [(i64, u32)]) -> History {
+    let h = History {}
+    for r in read { h.apply(Entry.Read { track: 0, since: AT - r.0, at: AT - r.1 }) }
+    for m in marks {
+        let health: Health = if m.1 == 3 { .Healthy } else { .Broken }
+        h.apply(Entry.Marked { key: KEY, mark: Mark { at: AT - m.0, seen: Seen.Replicas { ready: m.1, desired: 3, health } } })
+    }
+    h
+}
+
+/// Un rato por parte: de cuándo a cuándo, contado hacia atrás, y cómo estuvo. `*`: puede haber durado más; `+`: sigue.
+fn spells_text(h: History, range: i64) -> str {
+    let out: Vec<str> = Vec.new()
+    for x in h.spells(KEY, AT - range, AT) {
+        let how = if x.worst is .Some(.Replicas { ready, desired, .. }) { "$ready/$desired" } else { "-" }
+        out.push("${AT - x.from}>${AT - x.to} $how${if x.cut { "*" } else { "" }}${if x.open { "+" } else { "" }}")
+    }
+    std.text.join(out, " ")
+}
+
+test "each fall has its start, its end and how low it got" {
+    let h = history_with([(5000, 0)], [(5000, 3), (3000, 2), (2700, 0), (2500, 2), (2400, 3), (600, 2)])
+    // La segunda cae dentro de la primera, y cada una acaba cuando vuelve a lo que había.
+    assert spells_text(h, 21_600) == "600>0 2/3+ 2700>2500 0/3 3000>2400 2/3"
+    // Solo las que acaban dentro del periodo, enteras aunque empezaran antes.
+    assert spells_text(h, 2_450) == "600>0 2/3+ 3000>2400 2/3"
+    assert spells_text(h, 900) == "600>0 2/3+"
+    assert spells_text(history_with([(5000, 0)], [(5000, 3)]), 21_600) == ""
+}
+
+test "pods that fall one after another are one dip" {
+    let h = history_with([(5000, 0)], [(5000, 3), (3000, 2), (2995, 1), (2990, 0), (2900, 1), (2890, 3)])
+    assert spells_text(h, 21_600) == "3000>2890 0/3"
+    // La misma réplica que cae y vuelve son varios.
+    let flapping = history_with([(5000, 0)], [(5000, 3), (3000, 2), (2990, 3), (2980, 2), (2970, 3)])
+    assert spells_text(flapping, 21_600) == "2980>2970 2/3 3000>2990 2/3"
+}
+
+test "what has just been seen counts, even if it has not lasted" {
+    assert spells_text(history_with([(5000, 0)], [(5000, 3), (0, 1)]), 21_600) == "0>0 1/3+"
+}
+
+test "a stretch without data is told as such, and a dip next to it may have been longer" {
+    let h = history_with([(9000, 6000), (4000, 0)], [(9000, 3), (6100, 1), (4000, 1), (3900, 3)])
+    assert spells_text(h, 21_600) == "4000>3900 1/3* 6000>4000 - 6100>6000 1/3*"
+    // Lo de antes de empezar a grabar no es un hueco de esta carga.
+    assert spells_text(history_with([(9000, 0)], [(500, 3)]), 21_600) == ""
+    // Venule ha dejado de leer hace rato.
+    assert spells_text(history_with([(9000, 1000)], [(9000, 3)]), 21_600) == "1000>0 -+"
+}
+
+test "while it was deleted nothing is known of it" {
+    let h = history_with([(9000, 0)], [(9000, 3)])
+    h.apply(Entry.Marked { key: KEY, mark: Mark { at: AT - 5000, seen: .Gone } })
+    h.apply(Entry.Marked { key: KEY, mark: Mark { at: AT - 4000, seen: Seen.Replicas { ready: 3, desired: 3, health: .Healthy } } })
+    assert spells_text(h, 21_600) == "5000>4000 -"
+    assert history_with([], []).spells(KEY, 0, AT).len() == 0
+}
+
+fn with_history(h: History) -> State {
+    let s = three_pods()
+    s.history = h.clone()
+    s.history_read = true
+    on_tab(mut s, .Latido)
+    s
+}
+
+fn dipping() -> State { with_history(history_with([(20_000, 9_000), (7_000, 0)], [(20_000, 3), (16_000, 2), (15_748, 3), (3_600, 1)])) }
+
+test "the tab has the trace in large, the value now and the dips below" {
+    let x = screen(dipping(), 1280.0, 800.0)
+    let text = x.texts()
+    assert text.contains("15 min\n1 h\n6 h\n24 h\nhace 6 h\nahora") && text.contains("1 de 3\nfaltan 2")
+    let .Some(r) = x.w.rect_of(big_trace_id()) else { assert false; return }
+    assert r.h == 110.0 && r.w == 1280.0 - SIDE_W - 40.0
+    assert text.contains("Baches\n18:45 a ahora\n1 de 3 listos\n1 h\n17:15 a 17:48\nsin datos\n33 min 20 s\n15:18 a 15:22\n2 de 3 listos\n4 min 12 s")
+}
+
+fn when_of(from: i64, to: i64, open: bool) -> str {
+    let s = dipping()
+    s.utc_offset = 3600
+    spell_words(s, Spell { from: AT - from, to: AT - to, worst: .None, open }).0
+}
+
+test "a dip says its hours, and the day only when it helps" {
+    // Ahora son las 19:45.
+    assert when_of(7200, 3600, false) == "17:45 a 18:45"
+    assert when_of(7200, 7180, false) == "17:45"
+    assert when_of(7200, 0, true) == "17:45 a ahora"
+    assert when_of(80_000, 76_400, false) == "22/12 21:31 a 22:31"
+    assert when_of(80_000, 79_990, false) == "22/12 21:31"
+    assert when_of(80_000, 7200, false) == "22/12 21:31 a 17:45"
+}
+
+test "a calm workload says that there were none in the period" {
+    let s = with_history(history_with([(20_000, 0)], [(20_000, 3)]))
+    assert screen(s.clone(), 1280.0, 800.0).texts().contains("Baches\nNinguno en los últimos 6 h.")
+    s.history_read = false
+    s.history = History {}
+    assert screen(move s, 1280.0, 800.0).texts().contains("Cargando…")
+}
+
+test "the period is the one of latido, and the cursor moves with the mouse and the keyboard" {
+    let x = screen(dipping(), 1280.0, 800.0)
+    x.input(.Activate { id: beats_id().child("ranges").child("range-1") })
+    assert x.log.s.latido.range == 3_600 && x.texts().contains("hace 1 h\nahora")
+    x.input(.Activate { id: beats_id().child("ranges").child("range-2") })
+    let .Some(r) = x.w.rect_of(big_trace_id()) else { assert false; return }
+    x.input(.Move { x: r.x + 200.0, y: r.y + 50.0 })
+    assert x.texts().contains("A las ") && x.log.s.latido.cursor is .Some(_)
+    x.input(.Move { x: r.x + 200.0, y: r.y + 300.0 })
+    assert x.log.s.latido.cursor is .None
+    x.input(.Focus { id: big_trace_id() })
+    x.input(.Key { key: .Left })
+    assert x.log.s.latido.cursor is .Some(_) && x.log.s.route is .Detail { tab: .Latido, .. }
+    // Escape quita primero el instante señalado.
+    x.input(.Key { key: .Escape })
+    assert x.log.s.latido.cursor is .None && x.log.s.route is .Detail { .. }
+    x.input(.Key { key: .Left })
+    x.input(.Activate { id: tab_id(.Map) })
+    assert x.log.s.latido.cursor is .None
+}
+
+test "at an instant without data it says so" {
+    let s = dipping()
+    // Hace 8.000 s, en medio del hueco.
+    s.latido.cursor = .Some(1.0 - 8_000.0 / 21_600.0)
+    assert screen(move s, 1280.0, 800.0).texts().contains("A las 17:32\nsin datos")
+}
+
+test "many dips scroll with the wheel and the keyboard, and only those in sight are drawn" {
+    let h = History {}
+    h.apply(Entry.Read { track: 0, since: AT - 20_000, at: AT })
+    for i in 0..300u32 {
+        let at = AT - 20_000 + i.to_i64() * 60
+        h.apply(Entry.Marked { key: KEY, mark: Mark { at, seen: Seen.Replicas { ready: 3 - i % 2, desired: 3, health: .Healthy } } })
+    }
+    let x = screen(with_history(h), 1280.0, 800.0)
+    assert x.texts().contains("Baches\n") && x.log.s.history.spells(KEY, 0, AT).len() == 150 && x.w.slab.v.decl.len() < 500
+    x.input(.Focus { id: dips_id() })
+    x.input(.Key { key: .PageDown })
+    assert x.log.s.detail.dips_scroll > 200.0
+    x.input(.Key { key: .End })
+    let end = x.log.s.detail.dips_scroll
+    x.input(.Key { key: .Down })
+    assert x.log.s.detail.dips_scroll == end && end > 4000.0
+    assert x.log.s.route is .Detail { .. }
+}
+
+test "everything of the tab fits at any width and in both languages" {
+    for w in [640.0f32, 760.0, 1081.0, 1440.0] {
+        for lang in [Lang.Es, .En] {
+            let s = dipping()
+            s.lang = lang
+            s.history.apply(Entry.Marked { key: KEY, mark: Mark { at: AT - 100, seen: Seen.Replicas { ready: 0, desired: 1000, health: .Broken } } })
+            assert screen(move s, w, 700.0).misplaced(w) == ""
+        }
+    }
+}
+
+test "the name column of the pulse grows to the longest name only while the trace keeps enough" {
+    let p = strip_plan(Area { w: 1048.0, h: 700.0, pad: 20.0 })
+    assert p.widen(100.0).name == p.name
+    let grown = p.widen(400.0)
+    assert grown.name == 260.0 && grown.trace == p.trace - 60.0 && grown.trace >= 420.0
+    let narrow = strip_plan(Area { w: 640.0, h: 700.0, pad: 20.0 })
+    assert narrow.widen(400.0).name == narrow.name
+}

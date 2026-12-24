@@ -1,0 +1,486 @@
+/// La barra de los logs, sus desplegables y la lista para elegir de qué se leen.
+namespace venule
+
+/// Entre dos controles, y lo que ocupa cada línea de ellos.
+const TOOL_GAP: f32 = 16.0
+const TOOL_LINE: f32 = CONTROL_H + 8.0
+const LOG_SEARCH_W: f32 = 270.0
+/// Lo que ocupan las coincidencias dentro del campo: `120 de 3.400`.
+const LOG_HITS_W: f32 = 100.0
+/// Los resultados que se ofrecen como mucho al elegir.
+const LOG_CHOICES: u64 = 100
+
+@derive(Copy, Eq)
+enum LogControl { From, Containers, Search, Hits, OnlyHits, OnlyErrors, Follow, Wrap, Previous, Times, Copy, Save }
+
+fn LogControl.key(c: LogControl) -> str {
+    match c {
+        .From => "from",
+        .Containers => "containers",
+        .Search => "search",
+        .Hits => "hits",
+        .OnlyHits => "only-hits",
+        .OnlyErrors => "only-errors",
+        .Follow => "follow",
+        .Wrap => "wrap",
+        .Previous => "previous",
+        .Times => "times",
+        .Copy => "copy",
+        .Save => "save",
+    }
+}
+
+fn LogMenu.control(m: LogMenu) -> LogControl {
+    match m {
+        .Containers => .Containers,
+        .Times => .Times,
+    }
+}
+
+fn logs_id() -> ui.Id { body_id().child("logs") }
+
+/// Lo que se pulsa de un control.
+fn log_control_id(c: LogControl) -> ui.Id { logs_id().child("page").child("tools").child(c.key()).child("in").child("button") }
+
+fn log_hit_id(back: bool) -> ui.Id { logs_id().child("page").child("tools").child(LogControl.Hits.key()).child("in").child(if back { "back" } else { "next" }) }
+
+/// Un control en su sitio dentro de la barra.
+struct Tool {
+    control: LogControl,
+    x: f32,
+    y: f32,
+    w: f32,
+}
+
+/// Reparte los controles en líneas de `room` de ancho. Cada uno está siempre en el mismo orden.
+fn place_tools(widths: Vec<(LogControl, f32)>, room: f32) -> Vec<Tool> {
+    let out: Vec<Tool> = Vec.new()
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for item in widths {
+        if x > 0.0 && x + item.1 > room {
+            x = 0.0
+            y += TOOL_LINE
+        }
+        out.push(Tool { control: item.0, x, y, w: std.f32.min(item.1, room) })
+        // Los botones de ir de una coincidencia a otra van pegados a lo que se busca.
+        x += item.1 + if item.0 == .Search { 8.0 } else { TOOL_GAP }
+    }
+    out
+}
+
+/// Lo que ocupan todos.
+fn tools_height(tools: Vec<Tool>) -> f32 { if tools.len() == 0 { 0.0 } else { tools[tools.len() - 1].y + CONTROL_H } }
+
+fn tool_widths(mut v: ui.View<Msg>, s: State, subject: LogSubject) -> Vec<(LogControl, f32)> {
+    let font = s.theme.font(TEXT_PT)
+    let l = s.logs
+    let arrow: f32 = 42.0
+    let out: Vec<(LogControl, f32)> = Vec.new()
+    if s.route == .Logs {
+        let name = std.f32.min(text_width(mut v, clean(subject.name()), font) + arrow, 230.0)
+        out.push((.From, from_label_w(mut v, s) + name))
+    }
+    out.push((.Containers, std.f32.clamp(text_width(mut v, container_text(s), font) + arrow, 90.0, 230.0)))
+    out.push((.Search, LOG_SEARCH_W))
+    out.push((.Hits, 2.0 * CONTROL_H + 4.0))
+    for c in [LogControl.OnlyHits, .OnlyErrors, .Follow, .Wrap, .Previous] {
+        if c == .Previous && !l.previous && !has_previous(l.board) { continue }
+        out.push((c, text_width(mut v, check_text(s.lang, c), font) + 26.0))
+    }
+    out.push((.Times, text_width(mut v, times_text(s.lang, l.times), font) + arrow))
+    out.push((.Copy, text_width(mut v, say(s.lang, .Copy), font) + 24.0))
+    out.push((.Save, text_width(mut v, say(s.lang, .Save), font) + 24.0))
+    out
+}
+
+fn from_label_w(mut v: ui.View<Msg>, s: State) -> f32 { text_width(mut v, say(s.lang, .From), s.theme.font(TEXT_PT)) + 8.0 }
+
+/// Algún contenedor guarda el log de su intento anterior.
+fn has_previous(b: LogBoard) -> bool {
+    for p in b.pods {
+        for c in p.containers { if c.last.is_some() { return true } }
+    }
+    false
+}
+
+fn check_text(lang: Lang, c: LogControl) -> str {
+    say(lang, match c {
+        .OnlyHits => LogText.OnlyHits,
+        .OnlyErrors => .OnlyErrors,
+        .Follow => .Follow,
+        .Previous => .Previous,
+        _ => .Wrap,
+    })
+}
+
+fn times_text(lang: Lang, times: LogTimes) -> str {
+    say(lang, match times {
+        .Local => LogText.TimeLocal,
+        .Utc => .TimeUtc,
+        .Hidden => .TimeHidden,
+    })
+}
+
+/// El contenedor elegido, por su nombre si ya se sabe.
+fn container_text(s: State) -> str {
+    match s.logs.container {
+        .All => say(s.lang, .AllContainers),
+        .Named(name) => clean(name),
+        .Main => {
+            let pods = s.logs.board.pods
+            if pods.len() > 0 && pods[0].main != "" { clean(pods[0].main) } else { say(s.lang, .Container) }
+        },
+    }
+}
+
+/// Los contenedores que tienen los pods, sin repetir: los normales, los que acompañan, los de arranque y, si hay
+/// más de uno, todos.
+fn container_choices(s: State) -> Vec<(LogPick, str)> {
+    let out: Vec<(LogPick, str)> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for role in [ContainerRole.Main, .Sidecar, .Init] {
+        for p in s.logs.board.pods {
+            for c in p.containers {
+                if c.role != role || seen.contains(c.name) { continue }
+                seen.push(c.name.clone())
+                let name = clean(c.name)
+                let text = match role {
+                    .Main => if c.name == p.main && p.containers.len() > 1 { fill(say(s.lang, .MainContainer), [name]) } else { name },
+                    .Sidecar => fill(say(s.lang, .SidecarOf), [name]),
+                    .Init => fill(say(s.lang, .InitOf), [name]),
+                }
+                out.push((if c.name == p.main { .Main } else { LogPick.Named(c.name.clone()) }, text))
+            }
+        }
+    }
+    if out.len() > 1 { out.push((.All, say(s.lang, .AllContainers))) }
+    out
+}
+
+const LOG_TIMES: [LogTimes; 3] = [.Local, .Utc, .Hidden]
+
+/// Lo que ofrece un desplegable y lo que hace cada opción.
+fn log_options(s: State, menu: LogMenu) -> Vec<(str, LogsMsg)> {
+    match menu {
+        .Containers => [(c.1.clone(), LogsMsg.Container(c.0.clone())) for c in container_choices(s)],
+        .Times => [(times_text(s.lang, x), LogsMsg.Times(x)) for x in LOG_TIMES],
+    }
+}
+
+/// El puesto de la opción que está puesta.
+fn chosen_option(s: State, menu: LogMenu) -> u64 {
+    let now = match menu {
+        .Containers => LogsMsg.Container(s.logs.container.clone()),
+        .Times => LogsMsg.Times(s.logs.times),
+    }
+    log_options(s, menu).find_index { o => o.1 == now } ?? 0
+}
+
+fn draw_tools(s: State, mut v: ui.View<Msg>, t: Theme, tools: Vec<Tool>, fit: LogFit, subject: LogSubject) {
+    v.stack("tools", ui.Box { h: .Fixed(tools_height(tools)) }) { mut v =>
+        for tool in tools {
+            let place = ui.Insets { left: tool.x, top: tool.y, right: 0.0, bottom: 0.0 }
+            v.row(tool.control.key(), ui.Box { w: .Fixed(tool.x + tool.w), h: .Fixed(tool.y + CONTROL_H), align: .Center, pad: place }) { mut v =>
+                draw_tool(s, mut v, t, tool, fit, subject)
+            }
+        }
+    }
+}
+
+fn draw_tool(s: State, mut v: ui.View<Msg>, t: Theme, tool: Tool, fit: LogFit, subject: LogSubject) {
+    let id = log_control_id(tool.control)
+    let l = s.logs
+    match tool.control {
+        .From => {
+            let label_w = from_label_w(mut v, s)
+            cell(mut v, "label", say(s.lang, .From), label_w, t.font(TEXT_PT), t.ink, .Left)
+            arrow_button(mut v, t, id, clean(subject.name()), tool.w - label_w, false, Msg.Logs(.Choose(true)))
+        },
+        .Containers => arrow_button(mut v, t, id, container_text(s), tool.w, l.menu == .Some(.Containers), Msg.Logs(.Menu(.Some(.Containers)))),
+        .Times => arrow_button(mut v, t, id, times_text(s.lang, l.times), tool.w, l.menu == .Some(.Times), Msg.Logs(.Menu(.Some(.Times)))),
+        .Search => draw_log_search(s, mut v, t, id, fit),
+        .Hits => draw_hits(s, mut v, t, fit),
+        .Copy => plain_button(mut v, t, id, say(s.lang, .Copy), tool.w, Msg.Logs(.Copy(fit))),
+        .Save => plain_button(mut v, t, id, say(s.lang, .Save), tool.w, Msg.Logs(.Save)),
+        .OnlyHits | .OnlyErrors | .Follow | .Wrap | .Previous => {
+            let (on, msg) = match tool.control {
+                .OnlyHits => (l.only_hits, LogsMsg.Sift(l.only_errors, !l.only_hits, fit)),
+                .OnlyErrors => (l.only_errors, LogsMsg.Sift(!l.only_errors, l.only_hits, fit)),
+                .Follow => (l.follow, LogsMsg.Follow(!l.follow, fit)),
+                .Previous => (l.previous, LogsMsg.Previous(!l.previous)),
+                _ => (l.wrap, LogsMsg.Wrap(!l.wrap, fit)),
+            }
+            check(mut v, t, id, check_text(s.lang, tool.control), on, Msg.Logs(msg))
+        },
+    }
+}
+
+fn plain_button(mut v: ui.View<Msg>, t: Theme, id: ui.Id, text: str, w: f32, move msg: Msg) {
+    let style = v.style(ui.Style { text_align: .Some(.Center), ..button_style(t, id) })
+    v.row("in", ui.Box { w: .Fixed(w), h: .Fixed(CONTROL_H) }) { mut v =>
+        v.button_box("button", text, .Fill, .Fill, style, move msg)
+        v.on_input { move e => key_input(e, id, .None) }
+    }
+}
+
+/// Un botón que abre algo debajo.
+fn arrow_button(mut v: ui.View<Msg>, t: Theme, id: ui.Id, text: str, w: f32, open: bool, move msg: Msg) {
+    let shown = fit(mut v, text, t.font(TEXT_PT), w - 38.0)
+    decorated_button(mut v, t, "in", id, shown, t.ink, w, if open { ui.EXPANDED } else { 0 }, move msg) { mut v =>
+        draw_icon(mut v, t, "chevron", .ChevronDown, 10, .Ink)
+    }
+}
+
+/// Una casilla con su texto.
+fn check(mut v: ui.View<Msg>, t: Theme, id: ui.Id, text: str, on: bool, move msg: Msg) {
+    let look = v.style(ui.Style { radius: 3.0, focus_for: id })
+    v.row("in", ui.Box { h: .Fixed(CONTROL_H), align: .Center }) { mut v =>
+        v.row("button", ui.Box { h: .Fixed(24.0), align: .Center, style: look }) { mut v =>
+            v.on_click(msg.clone())
+            v.describe_switch(on)
+            let ink = if on { t.blood } else { t.muted }
+            let box = v.style(ui.Style { radius: 3.0, border_w: 1.0, border: .Some(ink), bg: .Some(if on { t.blood } else { t.bg }) })
+            v.row("box", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), pad: ui.Insets.all(2.0), style: box }) { mut v =>
+                if on { draw_icon(mut v, t, "tick", .Check, 12, .Side) }
+            }
+            v.spacer("gap", .Fixed(8.0), .Fixed(0.0))
+            v.text("text", text, v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.ink) }))
+        }
+        v.on_input { move e => key_input(e, id, .Some(msg.clone())) }
+    }
+}
+
+// Buscar.
+
+fn draw_log_search(s: State, mut v: ui.View<Msg>, t: Theme, id: ui.Id, fit: LogFit) {
+    let ink = if s.logs.query == "" { t.muted } else { t.ink }
+    // Con algo escrito, a la derecha se dice cuántas líneas coinciden y en cuál se está.
+    let count = hits_text(s)
+    let pad = ui.Insets { left: 10.0, top: 6.0, right: if count == "" { 10.0 } else { LOG_HITS_W }, bottom: 6.0 }
+    let field = v.style(ui.Style { color: .Some(ink), caret_ink: .Some(t.ink), pad, ..control_style(t, id) })
+    let spec = ui.FieldSpec { w: .Fixed(LOG_SEARCH_W), h: .Fixed(CONTROL_H), style: field }
+    v.stack("in", ui.Box { w: .Fixed(LOG_SEARCH_W), h: .Fixed(CONTROL_H) }) { mut v =>
+        v.field("button", say(s.lang, .Search), s.logs.query, spec) { move text => Msg.Logs(.Query(move text)) }
+        v.on_input { move e => log_search_input(e, s, fit) }
+        v.row("hits", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: LOG_SEARCH_W - LOG_HITS_W + 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            cell(mut v, "count", count, LOG_HITS_W - 14.0, t.font(SMALL_PT), if s.logs.hits.len() == 0 { t.bad } else { t.muted }, .Right)
+        }
+    }
+}
+
+/// Intro va a la coincidencia siguiente y con mayúsculas, a la anterior. Escape borra lo escrito y, si no hay nada,
+/// sale al log.
+fn log_search_input(e: ui.InputEvent, s: State, fit: LogFit) -> ui.Reply<Msg> {
+    match e.kind {
+        .Focus => if s.typing { .Pass } else { .Send(Msg.Typing(true)) },
+        .Blur => if s.typing { .Send(Msg.Typing(false)) } else { .Pass },
+        .Key { key: .Enter, .. } => .Send(Msg.Logs(.Next(e.mods.shift, fit))),
+        .Key { key: .Escape, .. } => .Send(if s.logs.query == "" { Msg.Focus(log_text_id()) } else { Msg.Logs(.Query("")) }),
+        .Key { key: .Down, .. } => .Send(Msg.Focus(log_text_id())),
+        _ => key_input(e, log_control_id(.Search), .None),
+    }
+}
+
+/// Cuántas líneas coinciden y en cuál se está; vacío si no se busca nada.
+fn hits_text(s: State) -> str {
+    let l = s.logs
+    let n = l.hits.len()
+    if l.query == "" { return "" }
+    if n == 0 { return say(s.lang, .NoHits) }
+    let at = l.hit_number()
+    if at > 0 { fill(say(s.lang, .HitOf), [thousands(s.lang, at), thousands(s.lang, n)]) } else { lines_text(s.lang, n) }
+}
+
+/// Dos botones para ir a la coincidencia anterior y a la siguiente.
+fn draw_hits(s: State, mut v: ui.View<Msg>, t: Theme, fit: LogFit) {
+    v.row("in", ui.Box { h: .Fixed(CONTROL_H), align: .Center, gap: 4.0 }) { mut v =>
+        for back in [true, false] {
+            let id = log_hit_id(back)
+            let key = if back { "back" } else { "next" }
+            let msg = Msg.Logs(.Next(back, fit))
+            let look = v.style(ui.Style { pad: ui.Insets.all(9.0), ..button_style(t, id) })
+            v.row(key, ui.Box { w: .Fixed(CONTROL_H), h: .Fixed(CONTROL_H), align: .Center, style: look }) { mut v =>
+                v.on_click(msg.clone())
+                v.describe(0, say(s.lang, if back { .PreviousHit } else { .NextHit }))
+                draw_icon(mut v, t, "arrow", if back { .ArrowUp } else { .ArrowDown }, 12, .Ink)
+            }
+            v.on_input { move e => key_input(e, id, .Some(msg.clone())) }
+        }
+    }
+}
+
+fn lines_text(lang: Lang, n: u64) -> str { if n == 1 { say(lang, .OneLine) } else { fill(say(lang, .ManyLines), [thousands(lang, n)]) } }
+
+// Los desplegables.
+
+fn log_option_id(i: u64) -> ui.Id { logs_id().child("menu").child("place").child("panel").child("option-$i") }
+
+/// Las opciones, debajo de su botón, que está en (`x`, `y`) dentro de la pantalla de los logs.
+fn draw_log_menu(s: State, mut v: ui.View<Msg>, t: Theme, menu: LogMenu, x: f32, y: f32, area: Area) {
+    let options = log_options(s, menu)
+    let chosen = chosen_option(s, menu)
+    let font = t.font(TEXT_PT)
+    let w: f32 = 120.0
+    for o in options { w = std.f32.max(w, text_width(mut v, o.0, t.strong(TEXT_PT)) + 28.0) }
+    w = std.f32.min(w, area.w - 2.0 * area.pad)
+    let left = std.f32.max(std.f32.min(x, area.w - area.pad - w), area.pad)
+    let height = std.f32.min(options.len().to_f32() * OPTION_H + 2.0 * MENU_PAD, area.h - y - CONTROL_H - 12.0)
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.Logs(.Menu(.None)))
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(Msg.Logs(.Menu(.None)))
+        v.decorative()
+        let place = ui.Insets { left, top: y + CONTROL_H + 4.0, right: 0.0, bottom: 0.0 }
+        let panel = v.style(ui.Style { radius: RADIUS, pad: ui.Insets.all(MENU_PAD), clip_children: true, ..floating(t) })
+        v.col("place", ui.Box { pad: place }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(height), style: panel }) { mut v =>
+                for i in 0..options.len() {
+                    let on = i == chosen
+                    let face = if on { t.strong(TEXT_PT) } else { font }
+                    let item = v.style(ui.Style {
+                        font: face, pad: ui.Insets.xy(8.0, 5.0), radius: 3.0, bg: .Some(if on { t.sur } else { t.bg }), hover_bg: .Some(t.sur),
+                        color: .Some(t.ink), border_w: 2.0, border: .Some(ui.Color.clear()), pressed_border: .Some(t.muted),
+                    })
+                    v.button_box("option-$i", fit(mut v, options[i].0, face, w - 28.0), .Fill, .Fixed(OPTION_H), item, Msg.Logs(options[i].1.clone()))
+                    v.describe(if on { ui.SELECTED } else { 0 }, "")
+                    v.on_input { move e => log_option_input(e, menu, i, options.len()) }
+                }
+            }
+        }
+    }
+}
+
+/// Las flechas y el tabulador dan la vuelta entre las opciones.
+fn log_option_input(e: ui.InputEvent, menu: LogMenu, i: u64, n: u64) -> ui.Reply<Msg> {
+    let next = Msg.Logs(.MenuAt(menu, (i + 1) % n))
+    let previous = Msg.Logs(.MenuAt(menu, (i + n - 1) % n))
+    match e.kind {
+        .Key { key: .Down, .. } => .Send(next),
+        .Key { key: .Up, .. } => .Send(previous),
+        .Key { key: .Tab, .. } => .Send(if e.mods.shift { previous } else { next }),
+        _ => .Pass,
+    }
+}
+
+// Elegir de qué se leen.
+
+struct LogChoice {
+    title: str,
+    place: str,
+    subject: LogSubject,
+    health: Health,
+}
+
+/// Las cargas y los pods que llevan lo escrito en el nombre o en el sitio, como en el buscador, y si hay más de los
+/// que se devuelven. Con un namespace elegido, solo los suyos.
+fn log_choices(s: State) -> (Vec<LogChoice>, bool) {
+    let out: Vec<LogChoice> = Vec.new()
+    let wanted = std.text.lower(s.logs.choice_text.trim())
+    let only = s.namespace_filter
+    for kind in [Kind.Deployment, Kind.StatefulSet, Kind.DaemonSet] {
+        for w in s.workloads(kind) {
+            if only != "" && w.r#namespace != only { continue }
+            let place = fill(tr(s.lang, .KindIn), [kind_word(kind), w.r#namespace.clone()])
+            if !is_named(w.name, place, wanted) { continue }
+            if out.len() >= LOG_CHOICES { return (out, true) }
+            let subject = LogSubject.Workload { kind, r#namespace: w.r#namespace.clone(), name: w.name.clone() }
+            out.push(LogChoice { title: w.name.clone(), place, subject, health: w.health })
+        }
+    }
+    for p in s.pods.items {
+        if only != "" && p.r#namespace != only { continue }
+        let place = fill(say(s.lang, .PodIn), [p.r#namespace.clone()])
+        if !is_named(p.name, place, wanted) { continue }
+        if out.len() >= LOG_CHOICES { return (out, true) }
+        out.push(LogChoice { title: p.name.clone(), place, subject: LogSubject.Pod { r#namespace: p.r#namespace.clone(), name: p.name.clone() }, health: pod_health(p) })
+    }
+    (out, false)
+}
+
+fn log_choice_id() -> ui.Id { logs_id().child("choose").child("field") }
+
+/// La lista para elegir: un campo y, debajo, lo que coincide.
+fn draw_log_chooser(s: State, mut v: ui.View<Msg>, t: Theme, area: Area) {
+    let (choices, more) = log_choices(s)
+    let count = choices.len()
+    let at = std.num.min(s.logs.choice_at, if count == 0 { 0 } else { count - 1 })
+    let room = area.w - 2.0 * area.pad
+    let w = std.f32.min(room, 720.0)
+    v.stack("logs", ui.Box { h: .Fill }) { mut v =>
+        v.col("choose", ui.Box { h: .Fill, pad: ui.Insets.xy(area.pad, 0.0) }) { mut v =>
+            if s.logs.picked.is_some() { v.key(.Escape, ui.Mods {}, Msg.Logs(.Choose(false))) }
+            v.text_box("what", say(s.lang, .ChooseWhat), .Fixed(w), .Fixed(28.0), v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.ink) }))
+            let ink = if s.logs.choice_text == "" { t.muted } else { t.ink }
+            let field = v.style(ui.Style { color: .Some(ink), caret_ink: .Some(t.ink), ..control_style(t, log_choice_id()) })
+            let spec = ui.FieldSpec { w: .Fixed(w), h: .Fixed(CONTROL_H + 4.0), style: field }
+            v.field("field", say(s.lang, .ChooseHint), s.logs.choice_text, spec) { move text => Msg.Logs(.ChoiceText(move text)) }
+            v.on_input { move e => log_choice_input(e, s, choices, at) }
+            v.spacer("gap", .Fill, .Fixed(10.0))
+            let height = area.h - 28.0 - CONTROL_H - 4.0 - 10.0 - 50.0
+            if count == 0 {
+                let waiting = s.first_time(.Deployments) || (s.pods.last_ok == 0 && s.pods.error is .None)
+                paragraph(mut v, "none", if waiting { fill(tr(s.lang, .Loading), [tr(s.lang, .Pods)]) } else { say(s.lang, .NoChoice) }, w, t.faces.text, t.muted)
+            } else {
+                draw_log_choices(s, mut v, t, choices, at, w, height)
+            }
+            // Lo que no se ofrece: porque son demasiados o porque no se pueden ver.
+            if more { paragraph(mut v, "more", say(s.lang, .MoreChoices), w, t.faces.text, t.muted) }
+            if s.pods.error is .Some(e) && !is_outage(e) { paragraph(mut v, "denied", message(s.lang, e), w, t.faces.text, t.muted) }
+        }
+    }
+}
+
+fn draw_log_choices(s: State, mut v: ui.View<Msg>, t: Theme, choices: Vec<LogChoice>, at: u64, w: f32, height: f32) {
+    let count = choices.len()
+    let shown = std.f32.min(count.to_f32() * FOUND_H, height)
+    let scroll = clamp_scroll(reveal(at, FOUND_H, 0.0, shown), count, FOUND_H, shown)
+    let window = list_window(count, FOUND_H, scroll, shown)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.list("results", ui.Box { w: .Fixed(w), h: .Fixed(shown), style: clip }, window) { mut v =>
+        for i in window.first..window.end {
+            let c = choices[i]
+            let id = logs_id().child("choose").child("results").child("choice-$i")
+            // Pegadas unas a otras no dejan sitio al marco de `ui`.
+            let look = ui.Style {
+                pad: ui.Insets.xy(12.0, 0.0), radius: 3.0, hover_bg: .Some(t.sur),
+                border_w: 2.0, border: .Some(ui.Color.clear()), pressed_border: .Some(t.muted), focus_for: id,
+            }
+            if i == at { look.bg = .Some(t.sur) }
+            v.row("choice-$i", ui.Box { h: .Fixed(FOUND_H), align: .Center, style: v.style(look) }) { mut v =>
+                v.on_click(Msg.Logs(.Pick(c.subject.clone(), .Mouse)))
+                v.describe(if i == at { ui.SELECTED } else { 0 }, "")
+                draw_status(mut v, t, "status", c.health)
+                v.spacer("gap", .Fixed(9.0), .Fixed(0.0))
+                let room = w - 24.0 - 25.0 - GAP
+                let place = fit(mut v, clean(c.place), t.font(TEXT_PT), room * 0.45)
+                let place_w = text_width(mut v, place, t.font(TEXT_PT))
+                cell(mut v, "title", clean(c.title), room - place_w, t.font(TEXT_PT), t.ink, .Left)
+                v.spacer("between", .Fixed(GAP), .Fixed(0.0))
+                cell(mut v, "place", place, place_w, t.font(TEXT_PT), t.muted, .Right)
+            }
+            v.on_input { move e => log_choice_row_input(e, id, c.subject, at, count) }
+        }
+    }
+}
+
+/// Intro elige. La rueda mueve la señal, que arrastra la lista.
+fn log_choice_row_input(e: ui.InputEvent, id: ui.Id, subject: LogSubject, at: u64, count: u64) -> ui.Reply<Msg> {
+    let .Wheel { dy, .. } = e.kind else { return key_input(e, id, .Some(Msg.Logs(.Pick(subject.clone(), .Keys)))) }
+    let to = if dy > 0.0 { std.num.min(at + 3, count - 1) } else if at < 3 { 0 } else { at - 3 }
+    if to == at { .Take } else { .Send(Msg.Logs(.ChoiceAt(to))) }
+}
+
+fn log_choice_input(e: ui.InputEvent, s: State, choices: Vec<LogChoice>, at: u64) -> ui.Reply<Msg> {
+    let count = choices.len()
+    match e.kind {
+        .Focus => return if s.typing { .Pass } else { .Send(Msg.Typing(true)) },
+        .Blur => return if s.typing { .Send(Msg.Typing(false)) } else { .Pass },
+        .Key { key: .Enter, .. } => if count > 0 { return .Send(Msg.Logs(.Pick(choices[at].subject.clone(), .Keys))) },
+        .Key { key: .Home | .End, .. } => return .Pass,
+        _ => (),
+    }
+    if count > 0 && key_target(e.kind, at, count, 10) is .Some(to) { return .Send(Msg.Logs(.ChoiceAt(to))) }
+    key_input(e, log_choice_id(), .None)
+}

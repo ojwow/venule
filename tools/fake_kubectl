@@ -1,0 +1,81 @@
+#!/bin/sh
+# kubectl de mentira: `config current-context`, `config view`, `proxy` y la tabla de los Secrets de Helm, contra
+# tools/fake_cluster.py.
+# El namespace del contexto es VENULE_FAKE_NAMESPACE; sin ella, tienda.
+# Las opciones del clúster van en VENULE_FAKE_ARGS, separadas por espacios.
+tools=$(dirname "$(readlink -f "$0")")
+context=venule-demo
+
+fail() { echo "fake_kubectl: $*" >&2; exit 1; }
+
+# Las preferencias del usuario pueden quitar el filtro del proxy o hacer que `get` saque los Secrets enteros.
+[ "${KUBERC:-} ${KUBECTL_KUBERC:-}" = "off false" ] || fail "se usan las preferencias del usuario (kuberc)"
+
+# Lo único que se puede preguntar por los Secrets.
+table="-l owner=helm -L name,version,status,modifiedAt --no-headers"
+case "$*" in
+    "--context=$context get secrets -A $table") place='' ;;
+    "--context=$context get secrets --namespace="*" $table")
+        place=${4#--namespace=}
+        case "$place" in '' | *[!a-z0-9-]*) fail "namespace no admitido: $4" ;; esac
+        [ $# = 9 ] || fail "orden no admitida: $*"
+        ;;
+    *) place=- ;;
+esac
+if [ "$place" != - ]; then
+    # shellcheck disable=SC2086
+    exec python3 "$tools/fake_cluster.py" $VENULE_FAKE_ARGS --helm-table "$place"
+fi
+
+case "$1 $2" in
+    "config current-context") echo "$context"; exit 0 ;;
+    "config view")
+        [ "$*" = "config view --minify --context=$context -o jsonpath={.contexts[0].context.namespace}|{.clusters[0].cluster.server}" ] || fail "orden no admitida: $*"
+        printf '%s|%s' "${VENULE_FAKE_NAMESPACE-tienda}" "${VENULE_FAKE_SERVER-https://demo.example:6443}"
+        exit 0
+        ;;
+    "proxy "*) shift ;;
+    *) fail "orden no admitida: $*" ;;
+esac
+
+# Lo único que puede dejar pasar el proxy: las listas que usa Venule y los logs.
+paths='^/apis/apps/v1/(namespaces/[a-z0-9-]+/)?(deployments|statefulsets|daemonsets|replicasets|controllerrevisions)$'
+paths="$paths,"'^/apis/batch/v1/(namespaces/[a-z0-9-]+/)?(jobs|cronjobs)$'
+paths="$paths,"'^/apis/autoscaling/v2/(namespaces/[a-z0-9-]+/)?horizontalpodautoscalers$'
+paths="$paths,"'^/api/v1/(namespaces/[a-z0-9-]+/)?(pods|events)$'
+paths="$paths,"'^/api/v1/namespaces/[a-z0-9-]+/pods/[a-z0-9]([a-z0-9.-]*[a-z0-9])?/log$'
+paths="$paths,"'^/api/v1/namespaces/[a-z0-9-]+/services$'
+paths="$paths,"'^/apis/networking\.k8s\.io/v1/namespaces/[a-z0-9-]+/ingresses$'
+paths="$paths,"'^/api/v1/nodes$'
+paths="$paths,"'^/apis/metrics\.k8s\.io/v1beta1/nodes$'
+paths="$paths,"'^/apis/([a-z0-9-]+\.)+[a-z0-9-]+/v[a-z0-9]+/(namespaces/[a-z0-9-]+/)?[a-z0-9-]+$'
+# Y lo que no, aunque esté en lo anterior.
+never='^/apis/([^/]+/)+secrets$'
+never="$never,"'^/apis/(oauth|user)\.openshift\.io/'
+never="$never,"'^/apis/(admissionregistration|apiregistration|authentication|authorization|certificates|coordination|discovery|events|flowcontrol\.apiserver|internal\.apiserver|node|rbac\.authorization|resource|scheduling|storage|storagemigration)\.k8s\.io/'
+never="$never,"'^/apis/networking\.k8s\.io/v[a-z0-9]+/([a-z]+|namespaces/[^/]+/networkpolicies)$'
+never="$never,"'^/apis/metrics\.k8s\.io/v[a-z0-9]+/(namespaces/[^/]+/)?pods$'
+
+# Las opciones de seguridad son obligatorias: sin ellas, los tests tienen que fallar.
+socket='' reject='' accept='' append='' wanted='' closed=''
+for option in "$@"; do
+    case "$option" in
+        --unix-socket=*) socket=${option#*=} ;;
+        --reject-methods=*) reject=${option#*=} ;;
+        --accept-paths=*) accept=${option#*=} ;;
+        --reject-paths=*) closed=${option#*=} ;;
+        --append-server-path) append=1 ;;
+        --context=*) wanted=${option#*=} ;;
+        *) fail "opción no admitida: $option" ;;
+    esac
+done
+[ "$(stat -c %a "$(dirname "$socket")")" = 700 ] || fail "la carpeta del socket no es privada"
+[ "$reject" = '(?i)^(POST|PUT|PATCH|DELETE)$' ] || fail "--reject-methods no rechaza las escrituras"
+[ "$append" = 1 ] || fail "falta --append-server-path"
+[ "$accept" = "$paths" ] || fail "--accept-paths no es el esperado"
+[ "$closed" = "$never" ] || fail "--reject-paths no es el esperado"
+[ "$wanted" = "$context" ] || fail "no existe el contexto $wanted"
+
+# Con exec, las señales llegan al servidor. Sin comillas a propósito: son varias opciones.
+# shellcheck disable=SC2086
+exec python3 "$tools/fake_cluster.py" $VENULE_FAKE_ARGS --unix-socket "$socket"

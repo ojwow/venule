@@ -1,0 +1,160 @@
+/// La lista abierta: cuándo se ordenan sus filas y qué pasa al tocarlas. Se guarda en `State.table`.
+namespace venule
+
+/// Deja abierta una pantalla con la lista que le toca, tal como la dejó el usuario. `from` es la pantalla a
+/// la que se vuelve, si no es la lista de su sección.
+fn enter(mut s: State, move route: Route, move from: Option<Route>) {
+    s.wanted = route.wanted()
+    s.latido.cursor = .None
+    s.latido.choosing = false
+    s.route = move route
+    s.came_from = move from
+    // El filtro es el mismo en todas las listas: si el teclado está en él, ahí sigue. Las demás no tienen.
+    if s.route is .Detail { .. } || s.route == .Latido || s.route == .Logs { s.typing = false }
+    let title = if s.behind() == .Objects { Text.Objects } else { s.behind().section().title }
+    if title != s.table_of {
+        s.tables.push((s.table_of, std.mem.replace(mut s.table, Table {})))
+        for i in 0..s.tables.len() {
+            if s.tables[i].0 == title { s.table = std.mem.replace(mut s.tables[i].1, Table {}) }
+        }
+        s.tables.retain { kept => kept.0 != title }
+        s.table_of = title
+    }
+    s.table.pointer = false
+    s.table.keys = false
+    arrange(mut s, true)
+}
+
+/// Pone sus filas en orden. Con `fresh`, por datos nuevos y no por algo que ha hecho el usuario: si está
+/// usando la lista, nada cambia de sitio.
+fn arrange(mut s: State, fresh: bool) {
+    let table = std.mem.replace(mut s.table, Table {})
+    match s.behind() {
+        .Versions => place_rows(s, mut table, s.latest.items.view_of(), s.namespace_filter, fresh),
+        .Events => {
+            choose_events(mut s, fresh && table.rows.len() > 0 && table.in_use(s.now_ns))
+            place_rows(s, mut table, s.events.shown.view_of(), s.namespace_filter, fresh)
+        },
+        .Workloads { kind } | .Detail { kind, .. } => place_rows(s, mut table, s.workloads(kind), s.namespace_filter, fresh),
+        .Pods => place_rows(s, mut table, s.pods.items.view_of(), s.namespace_filter, fresh),
+        .Jobs => place_rows(s, mut table, s.jobs.items.view_of(), s.namespace_filter, fresh),
+        .CronJobs => place_rows(s, mut table, s.cronjobs.items.view_of(), s.namespace_filter, fresh),
+        .Hpas => place_rows(s, mut table, s.hpas.items.view_of(), s.namespace_filter, fresh),
+        .Operators | .Helm | .OwnResources | .Objects => arrange_operators(s, s.behind(), mut table, fresh),
+        .Latido => {
+            s.table = move table
+            arrange_latido(mut s, fresh)
+            return
+        },
+        .Logs => (),
+    }
+    s.table = move table
+}
+
+fn place_rows<T: TableRow>(s: State, mut t: Table, items: [T], ns: str, fresh: bool) {
+    if fresh && t.rows.len() > 0 && t.in_use(s.now_ns) {
+        hold_rows(mut t, items, ns)
+    } else {
+        arrange_rows(mut t, items, ns, fresh, s.now())
+    }
+}
+
+/// Guarda lo que dice la fila desplegada antes de cambiar su lista por la que acaba de llegar: si ya no está
+/// en ella, se sigue leyendo, y las de debajo no se mueven.
+fn keep_fields(mut s: State, list: ListKind) {
+    if !s.behind().lists().contains(list) { return }
+    let .Some(i) = s.table.index_of(s.table.unfolded) else { return }
+    if s.table.rows[i].gone { return }
+    let at = s.table.rows[i].at.to_u64()
+    s.table.last_fields = match s.behind() {
+        .Workloads { kind } | .Detail { kind, .. } => TableRow.fields(s.workloads(kind)[at], s),
+        .Pods => TableRow.fields(s.pods.items[at], s),
+        .Jobs => TableRow.fields(s.jobs.items[at], s),
+        .CronJobs => TableRow.fields(s.cronjobs.items[at], s),
+        .Hpas => TableRow.fields(s.hpas.items[at], s),
+        .Operators | .Helm | .OwnResources | .Objects => operator_fields(s, s.behind(), at),
+        // Los eventos que ya no están se quedan en su lista: ver `choose_events`.
+        .Latido | .Logs | .Events | .Versions => Vec.new(),
+    }
+}
+
+/// Pone en su sitio lo que ha llegado con la lista en uso, cuando ya no lo está.
+fn settle(mut s: State) {
+    if s.table.holding && !s.table.in_use(s.now_ns) { arrange(mut s, true) }
+}
+
+fn set_filter(mut s: State, move text: str) {
+    s.table.filter = move text
+    from_the_top(mut s)
+}
+
+/// El usuario ha cambiado qué filas se ven o su orden: se enseñan desde la primera.
+fn from_the_top(mut s: State) {
+    s.table.spot.scroll = 0.0
+    s.table.follow = false
+    s.latido.scroll = 0.0
+    arrange(mut s, false)
+}
+
+fn move_table(mut s: State, spot: Spot) {
+    s.table.spot = spot
+    s.table.follow = false
+    s.table.touched_ns = s.now_ns
+}
+
+fn touch(mut s: State, move how: Touch, spot: Spot) {
+    match move how {
+        .PointerIn => s.table.pointer = true,
+        .PointerOut => return s.table.pointer = false,
+        .KeysOut => return s.table.keys = false,
+        .KeysIn(key) => {
+            s.table.keys = true
+            s.table.selected = key
+        },
+    }
+    move_table(mut s, spot)
+}
+
+/// Despliega una fila o la recoge.
+fn unfold(mut s: State, move key: str, on: bool) {
+    let .Some(i) = s.table.index_of(key) else { return }
+    s.table.selected = key.clone()
+    if s.table.rows[i].gone || on == (s.table.unfolded == key) { return }
+    s.table.follow = on
+    s.table.unfolded = if on { key } else { "" }
+}
+
+/// Una carga se abre en su pantalla, y un pod, en la de su carga. Lo demás se despliega ahí mismo. Un evento se despliega
+/// con el ratón, que tiene el enlace de su objeto aparte; con el teclado va a él si tiene pantalla.
+fn open_row(mut s: State, move key: str, hand: Hand, jobs: std.sync.Channel<Job>) {
+    let .Some(i) = s.table.index_of(key) else { return }
+    s.table.selected = key.clone()
+    if s.table.rows[i].gone { return }
+    if s.route == .Events && hand == .Keys && open_event(mut s, key, jobs) { return }
+    let at = s.table.rows[i].at.to_u64()
+    if s.route == .Versions { return open_latest(mut s, at, jobs) }
+    if s.route == .OwnResources { return open_crd(mut s, s.operators.crds.items[at].clone()) }
+    let target: Option<Workload> = match s.route {
+        .Workloads { kind } => .Some(s.workloads(kind)[at].clone()),
+        .Pods => pod_workload(s, s.pods.items[at]),
+        _ => .None,
+    }
+    if target is .Some(w) {
+        let from: Option<Route> = if s.route == .Pods { .Some(.Pods) } else { .None }
+        let pod = if s.route == .Pods { s.pods.items[at].name.clone() } else { "" }
+        open_workload(mut s, w.kind, w.r#namespace, w.name, jobs)
+        enter(mut s, Route.Detail { kind: w.kind, r#namespace: w.r#namespace.clone(), name: w.name.clone(), tab: .Map }, move from)
+        // Quien viene de un pod quiere ver ese.
+        if pod != "" { open_box(mut s, pod_key(pod), jobs) }
+        return
+    }
+    unfold(mut s, key.clone(), s.table.unfolded != key)
+}
+
+/// La fila `was`, en la que estaba el usuario, ya no está. Si tenía el teclado, pasa a la que ocupa su sitio
+/// o, si no queda ninguna, al nombre de la pantalla. Si lo tiene el buscador, ahí volverá al cerrarse.
+fn follow_heir(mut s: State, was: str, mut cmds: ui.Cmds<Msg>) {
+    let heir = if s.table.index_of(s.table.selected) is .Some(_) { row_id(s.table.selected) } else { page_id(s.route) }
+    if s.table.keys { cmds.focus(heir) }
+    if s.finder_open && s.finder_from == row_id(was) { s.finder_from = heir }
+}

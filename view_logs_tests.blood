@@ -1,0 +1,406 @@
+/// Tests de los logs en pantalla y de lo que la ventana les pide a las tareas, sin red.
+namespace venule
+
+/// Los textos que pinta el recuadro, un renglón por línea.
+fn Screen.painted(x: Screen) -> str {
+    let d = x.w.slab.v.decl
+    let out: Vec<str> = Vec.new()
+    let y: f32 = -1000.0
+    for p in d.paint_texts {
+        let from = p.byte_off.to_u64()
+        let text = std.text.from_utf8_lossy(d.bytes[from..from + p.byte_len.to_u64()])
+        if p.y != y { out.push(text) } else {
+            let last = out.try_pop() ?? ""
+            // Los tramos de una misma palabra van pegados: aquí se separan para poder leerlos.
+            out.push("$last|$text")
+        }
+        y = p.y
+    }
+    std.text.join(out, "\n")
+}
+
+fn log_state() -> State {
+    let s = with_deploys([sample_deploy("tienda", "web", .Healthy), sample_deploy("tienda", "pagos", .Broken)])
+    s.utc_offset = 3600
+    s
+}
+
+fn web_of_shop() -> LogSubject { LogSubject.Workload { kind: .Deployment, r#namespace: "tienda", name: "web" } }
+
+/// Los logs de `web` abiertos, con dos pods y estas líneas del primero.
+fn on_logs(move lines: Vec<LogLine>) -> State {
+    let s = log_state()
+    enter(mut s, Route.Logs, .None)
+    s.logs.picked = .Some(web_of_shop())
+    s.logs.choosing = false
+    s.logs.begin(.Some(web_of_shop()))
+    s.logs.board = LogBoard {
+        ready: true, pods: [web_pod("a1"), web_pod("b2")],
+        sources: [LogSource { pod: "web-5d9f-a1", container: "app", label: "a1", state: .Live }, LogSource { pod: "web-5d9f-b2", container: "app", label: "b2", state: .Live }],
+    }
+    s.logs.put(move lines)
+    s
+}
+
+/// Líneas de hoy, una por segundo.
+fn todays_lines(n: u64) -> Vec<LogLine> { [LogLine { who: (i % 2).to_u32(), ..line_at(AT - 60_000 + i.to_i64(), i, "línea $i") } for i in 0..n] }
+
+fn log_screen(move s: State) -> Screen { screen(move s, 1280.0, 800.0) }
+
+test "each line shows its local time, its pod and its text" {
+    let x = log_screen(on_logs([
+        LogLine { who: 0, ..line_at(AT, 0, "hola") },
+        LogLine { who: 1, ..line_at(AT + 1, 1, "ERROR falta algo") },
+        LogLine { who: 1, ..line_at(AT + 2, 2, "todo WARN raro") },
+    ]))
+    assert x.painted() == "19:45:00|a1|hola\n19:45:01|b2|ERROR| falta algo\n19:45:02|b2|todo |WARN| raro"
+    assert x.texts().contains("2 pods, 3 líneas.")
+    x.log.s.logs.times = .Utc
+    x.show()
+    assert x.painted().starts_with("18:45:00|a1|hola")
+    x.log.s.logs.times = .Hidden
+    x.show()
+    assert x.painted().starts_with("a1|hola")
+}
+
+test "lines of another day say which" {
+    let x = log_screen(on_logs([line_at(AT - 86_400, 0, "ayer"), line_at(AT, 1, "hoy")]))
+    let today = log_clock(AT * 1_000_000_000, 3600, true)
+    assert today.ends_with(" 19:45:00") && x.painted().contains(today)
+}
+
+test "only what is seen is drawn, however many lines there are" {
+    let x = log_screen(on_logs(todays_lines(LOG_LINES_MAX)))
+    let d = x.w.slab.v.decl
+    assert d.paint_texts.len() < 120 && d.len() < 300
+    assert x.painted().contains("línea 49999") && !x.painted().contains("línea 49900")
+}
+
+/// El centro del recuadro.
+fn log_middle(x: Screen) -> (f32, f32) {
+    let r = x.w.rect_of(log_text_id()) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+test "the wheel stops following, a button counts what is new and End resumes" {
+    let x = log_screen(on_logs(todays_lines(500)))
+    let (mx, my) = log_middle(x)
+    x.input(.Wheel { x: mx, y: my, dy: -230.0 })
+    assert !x.log.s.logs.follow && x.painted().contains("línea 489") && !x.painted().contains("línea 491")
+    assert x.texts().contains("Ir al final")
+    x.log.s.logs.put([line_at(AT, 900, "nueva")])
+    x.show()
+    assert x.texts().contains("1 línea nueva") && !x.painted().contains("nueva")
+    x.log.s.logs.put([line_at(AT, 901, "otra")])
+    x.show()
+    assert x.texts().contains("2 líneas nuevas")
+    x.input(.Key { key: .End })
+    assert x.log.s.logs.follow && x.painted().contains("nueva") && !x.texts().contains("líneas nuevas")
+    // El botón hace lo mismo.
+    x.input(.Wheel { x: mx, y: my, dy: -230.0 })
+    x.input(.Activate { id: log_resume_id() })
+    assert x.log.s.logs.follow
+}
+
+test "searching from the keyboard counts, marks and goes both ways" {
+    let x = log_screen(on_logs(todays_lines(200)))
+    x.input(.Key { key: .Char { ch: '/' } })
+    assert x.w.eph.focus == log_control_id(.Search)
+    x.input(.Commit { text: "nea 1" })
+    assert x.texts().contains("111 líneas")
+    x.input(.Key { key: .Enter })
+    // Lo que se ve es el final, así que la primera es la de más arriba de lo visible.
+    let first = x.log.s.logs.hit_number()
+    x.input(.Key { key: .Enter })
+    assert x.log.s.logs.hit_number() == first + 1 && x.texts().contains("${first + 1} de 111")
+    x.input(.Key { key: .Enter, mods: ui.Mods { shift: true } })
+    assert x.log.s.logs.hit_number() == first
+    assert x.painted().contains("|lí|nea 1|")
+    // Escape borra y, vacío, sale al log.
+    x.input(.Key { key: .Escape })
+    assert x.log.s.logs.query == "" && x.w.eph.focus == log_control_id(.Search)
+    x.input(.Key { key: .Escape })
+    assert x.w.eph.focus == log_text_id()
+}
+
+test "the mouse selects lines and Ctrl+C copies them as they are seen" {
+    let x = log_screen(on_logs(todays_lines(10)))
+    let r = x.w.rect_of(log_text_id()) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let row: f32 = r.y + LOG_PAD_Y + LOG_ROW_H / 2.0
+    x.input(.Down { x: r.x + 300.0, y: row + LOG_ROW_H })
+    x.input(.Move { x: r.x + 300.0, y: row + 3.0 * LOG_ROW_H })
+    x.input(.Up { x: r.x + 300.0, y: row + 3.0 * LOG_ROW_H })
+    assert !x.log.s.logs.follow && x.log.s.logs.drag == .None
+    x.input(.Key { key: .Char { ch: 'c' }, mods: ctrl() })
+    let copied = x.log.s.logs.clip ?? ""
+    assert std.text.lines(copied).len() == 3 && copied.contains(" b2 línea 1\n") && copied.ends_with(" b2 línea 3")
+    assert x.texts().contains("Copiadas 3 líneas")
+    // Escape quita la selección, y entonces se copia lo que se ve.
+    x.input(.Key { key: .Escape })
+    x.input(.Activate { id: log_control_id(.Copy) })
+    assert std.text.lines(x.log.s.logs.clip ?? "").len() == 10
+}
+
+test "a JSON line unfolds with the keyboard and with the mouse" {
+    let s = on_logs([LogLine { who: 0, ..line_at(AT, 0, r#"{"a":1,"b":[2]}"#) }, line_at(AT + 1, 1, "fin")])
+    let x = log_screen(move s)
+    assert x.painted().contains(r#"|a1|+|{"a":1,"b":[2]}"#)
+    let r = x.w.rect_of(log_text_id()) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    x.input(.Down { x: r.x + 9.0, y: r.y + 20.0 })
+    assert x.painted().contains("|-|{\n  \"a\": 1,\n  \"b\": [\n    2\n  ]\n}")
+    x.input(.Up { x: r.x + 9.0, y: r.y + 20.0 })
+    x.input(.Focus { id: log_text_id() })
+    x.input(.Key { key: .Home })
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Left })
+    assert x.painted().contains("|+|{")
+    x.input(.Key { key: .Enter })
+    assert x.painted().contains("|-|{")
+}
+
+test "without wrapping, the arrows move sideways" {
+    let s = on_logs([line_at(AT, 0, "${std.text.repeat("0123456789", 40)}FIN")])
+    s.logs.wrap = false
+    let x = log_screen(move s)
+    x.input(.Focus { id: log_text_id() })
+    x.input(.Key { key: .Right })
+    assert x.log.s.logs.pan == PAN_STEP && x.painted().contains("|8901234567")
+    for _ in 0..100u64 { x.input(.Key { key: .Right }) }
+    assert x.painted().ends_with("FIN")
+    x.log.s.logs.wrap = true
+    x.show()
+    assert std.text.lines(x.painted()).len() > 2
+}
+
+/// Lo que se avisa con los contenedores en estos estados. El primero ya ha escrito algo.
+fn notes_with(states: [SourceState]) -> str {
+    let s = on_logs(Vec.new())
+    s.logs.board.sources = [LogSource { pod: "web-5d9f-p$i", label: "p$i", state: states[i].clone(), last_at: if i == 0 { 5 } else { 0 }, tries: 3 } for i in 0..states.len]
+    std.text.join([n.what.clone() for n in log_notes(s, web_of_shop())], "|")
+}
+
+test "each reason for not having a log says its own thing" {
+    assert notes_with([.Live, .Ended("Completed", 0)]) == ""
+    assert notes_with([.Live, .Denied, .Denied]) == "No tienes permiso para leer los logs de p1, p2. Su estado sí lo puedes ver, en Pods."
+    assert notes_with([.Live, .Waiting("ContainerCreating")]) == "Creándose todavía: p1. El log saldrá aquí en cuanto arranque."
+    assert notes_with([.Waiting("CrashLoopBackOff")]).starts_with("A la espera de volver a arrancar: p0. Lo ya escrito sigue aquí. CrashLoopBackOff: ")
+    assert notes_with([.Live, .Waiting("ImagePullBackOff")]).starts_with("Sin log, por no haber arrancado nunca: p1. ImagePullBackOff: ")
+    assert notes_with([.Live, .Waiting("")]).contains("p1. Pending: esperando un nodo")
+    assert notes_with([.PodGone]) == "Pod borrado: p0. Queda lo que se había leído."
+    assert notes_with([.Live, .PodGone]) == "Pod borrado: p1. No se llegó a leer nada."
+    assert notes_with([.Cut]) == "Se ha cortado el log de p0. Se está volviendo a pedir, y lo leído sigue aquí."
+    assert notes_with([.WrongContainer]) == "Sin el contenedor app: p0. Elige otro."
+    assert notes_with([.Failed("dial tcp: i/o timeout")]) == "El clúster no ha podido dar el log de p0. dial tcp: i/o timeout"
+    assert notes_with([.Live, .Denied, .Denied, .Denied, .Denied, .Denied]).contains("p1, p2, p3 y 2 más.")
+}
+
+test "a workload without pods, that is gone or without permission says so" {
+    let s = on_logs(Vec.new())
+    s.logs.board = LogBoard { ready: true }
+    assert log_screen(s.clone()).texts().contains("No tiene ningún pod ahora.")
+    s.logs.board = LogBoard { error: .Some(KubeError.Forbidden { list: .Pods }) }
+    assert log_screen(s.clone()).texts().contains("No tienes permiso para ver Pods.")
+    apply_reply(mut s, deploys_listed([sample_deploy("tienda", "pagos", .Healthy)], AT, ""))
+    assert log_screen(move s).texts().contains("Esta carga ya no existe.")
+}
+
+test "what is left out or dropped is counted" {
+    let s = on_logs(todays_lines(LOG_LINES_MAX))
+    s.logs.put([line_at(AT + i.to_i64(), 60_000 + i, "x") for i in 0..1_234u64])
+    s.logs.board.left_out = 7
+    assert foot_text(s).contains("50.000 líneas. Se han descartado 1234 líneas, las más antiguas. Hay 7 pods más sin leer: como mucho, 20 a la vez.")
+}
+
+test "choosing works like the finder, and the pods are asked for only meanwhile" {
+    let scribe = new_scribe()
+    let s = log_state()
+    enter(mut s, Route.Logs, .None)
+    tend_logs(mut s, scribe, false)
+    assert s.wanted.len() == 1 && s.wanted[0] == .Pods
+    apply_reply(mut s, pods_listed_now([PodRow { r#namespace: "datos", name: "web-suelto", healthy: true, reason: "" }]))
+    s.logs.choice_text = " WEB "
+    let (some, more) = log_choices(s)
+    assert std.text.join(["${c.title}, ${c.place}" for c in some], "|") == "web, Deployment en tienda|web-suelto, Pod en datos" && !more
+    s.namespace_filter = "datos"
+    assert log_choices(s).0.len() == 1
+    s.namespace_filter = ""
+    let x = log_screen(move s)
+    assert x.texts().contains("¿De qué carga o pod?")
+    x.input(.Focus { id: log_choice_id() })
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.logs.picked == .Some(LogSubject.Pod { r#namespace: "datos", name: "web-suelto" })
+    assert x.log.s.wanted.len() == 0 && x.w.eph.focus == log_text_id()
+    // Y se puede volver a elegir sin perder lo que había.
+    x.input(.Activate { id: log_control_id(.From) })
+    assert x.w.eph.focus == log_choice_id()
+    x.input(.Key { key: .Escape })
+    assert x.log.s.logs.picked is .Some(.Pod { .. }) && !x.log.s.logs.choosing && x.w.eph.focus == log_control_id(.From)
+    let _ = std.sync.Mutex.into_inner(move scribe)
+}
+
+fn pods_listed_now(move items: Vec<PodRow>) -> Reply { Reply.Listed { rows: Rows.Pods { items, more: false }, at: AT, only: "" } }
+
+/// Lo que hay pedido a las tareas: `número selector contenedor`.
+fn ordered(scribe: std.sync.Mutex<Scribe>) -> str {
+    let ask = scribe.with { mut w => w.logs.ask.clone() }
+    let .Some(a) = ask else { return "-" }
+    "${a.request} ${a.selector} ${match a.container { .Main => "principal", .Named(n) => n.clone(), .All => "todos" }}${if a.previous { " anterior" } else { "" }}"
+}
+
+test "what is read follows the screen, and nothing is kept on leaving" {
+    let scribe = new_scribe()
+    let s = log_state()
+    enter(mut s, Route.Logs, .None)
+    tend_logs(mut s, scribe, false)
+    assert ordered(scribe) == "-"
+    update_logs(mut s, .Pick(web_of_shop(), .Mouse))
+    tend_logs(mut s, scribe, false)
+    let first = s.logs.request
+    assert ordered(scribe) == "$first app=x principal"
+    scribe.with { mut w => { w.logs.board.sources = [LogSource { pod: "web-a", container: "app" }]; w.logs.board.rev += 1; w.logs.heard(first, 0, [line_at(AT, 0, "uno")]) } }
+    // Las líneas se recogen en los ticks.
+    tend_logs(mut s, scribe, false)
+    assert s.logs.count() == 0
+    tend_logs(mut s, scribe, true)
+    assert s.logs.count() == 1 && s.logs.board.sources.len() == 1
+    update_logs(mut s, .Container(.All))
+    tend_logs(mut s, scribe, false)
+    assert ordered(scribe) == "${first + 1} app=x todos" && s.logs.count() == 0
+    update_logs(mut s, .Previous(true))
+    tend_logs(mut s, scribe, false)
+    assert ordered(scribe) == "${first + 2} app=x todos anterior"
+    // Que la carga salga de la lista un momento no corta nada.
+    s.deployments.items.clear()
+    tend_logs(mut s, scribe, true)
+    assert ordered(scribe).starts_with("${first + 2} ")
+    enter(mut s, .Latido, .None)
+    tend_logs(mut s, scribe, false)
+    assert ordered(scribe) == "-" && s.logs.buffer.lines.len() == 0
+    let _ = std.sync.Mutex.into_inner(move scribe)
+}
+
+test "saving hands over every line shown and says where it went" {
+    let scribe = new_scribe()
+    let s = on_logs(todays_lines(3))
+    s.logs.dir = "/casa/Descargas"
+    update_logs(mut s, .Save)
+    tend_logs(mut s, scribe, false)
+    let job = scribe.with { mut w => std.mem.take(mut w.logs.save) }
+    let .Some(j) = job else { assert false; return }
+    assert j.dir == "/casa/Descargas" && j.name.starts_with("web-20") && std.text.lines(j.text).len() == 3
+    assert log_screen(s.clone()).texts().contains("Guardando…")
+    scribe.with { mut w => w.logs.saved = .Some("/casa/Descargas/web-1.log") }
+    tend_logs(mut s, scribe, true)
+    assert log_screen(s.clone()).texts().contains("Guardado en /casa/Descargas/web-1.log.")
+    scribe.with { mut w => w.logs.saved = .Some("") }
+    tend_logs(mut s, scribe, true)
+    assert log_screen(move s).texts().contains("No se ha podido guardar en /casa/Descargas.")
+    let _ = std.sync.Mutex.into_inner(move scribe)
+}
+
+test "every control is in the window, one after another, down to the narrowest" {
+    for w in [MIN_W, 899.0, 900.0, 1280.0, 1900.0] {
+        let s = on_logs(todays_lines(50))
+        s.logs.board.pods = [pod_of("web-5d9f-a1", [LogContainer { last: .Some(("Error", 1)), ..running("un-contenedor-con-un-nombre-larguisimo-de-verdad") }])]
+        let x = screen(move s, w, 700.0)
+        let right: f32 = 0.0
+        let y: f32 = -1.0
+        for c in [LogControl.From, .Containers, .Search, .OnlyHits, .OnlyErrors, .Follow, .Wrap, .Previous, .Times, .Copy, .Save] {
+            let .Some(r) = x.w.rect_of(log_control_id(c)) else { assert false; return }
+            if r.y > y + CONTROL_H / 2.0 {
+                y = r.y
+                right = 0.0
+            }
+            assert r.x >= right && r.x + r.w <= w
+            right = r.x + r.w
+        }
+        let .Some(box) = x.w.rect_of(log_text_id()) else { assert false; return }
+        assert box.y > y + CONTROL_H && box.y + box.h < 700.0
+    }
+}
+
+test "menus open under their button, and the keyboard comes back" {
+    let s = on_logs(todays_lines(5))
+    s.logs.board.pods = [LogPod { main: "app", ..pod_of("web-5d9f-a1", [running("app"), LogContainer { role: .Sidecar, ..running("malla") }, LogContainer { role: .Init, ..running("migrar") }]) }]
+    let x = log_screen(move s)
+    x.input(.Activate { id: log_control_id(.Containers) })
+    assert x.texts().contains("app, el principal\nmalla, acompañante\nmigrar, de arranque\nTodos los contenedores")
+    assert x.w.eph.focus == log_option_id(0)
+    x.input(.Key { key: .Up })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.logs.container == .All && x.log.s.logs.menu is .None && x.w.eph.focus == log_control_id(.Containers)
+    x.input(.Activate { id: log_control_id(.Times) })
+    x.input(.Key { key: .Escape })
+    assert x.log.s.logs.menu is .None && x.w.eph.focus == log_control_id(.Times)
+}
+
+test "every ink of a log reads at AA on its paper, also selected" {
+    for dark in [true, false] {
+        let t = Theme.of(dark)
+        let inks: Vec<ui.Color> = [t.ink, t.muted, t.bad, t.mid]
+        for i in 0..POD_INKS.len { inks.push(pod_ink(t, i)) }
+        for n in 0..16u8 { inks.push(terminal_ink(t, n)) }
+        for ink in inks { assert contrast(ink, log_paper(t)) >= 4.5 && contrast(ink, t.sur) >= 4.5 }
+        // Lo que coincide con la búsqueda.
+        assert contrast(t.bg, t.mid) >= 4.5
+    }
+}
+
+test "the texts of the logs are in both languages, with the same gaps" {
+    for i in 0..std.arena.Ordinal.index(LogText.AndOthers) + 1 {
+        let (es, en) = both_logs(std.arena.Ordinal.of<LogText>(i))
+        assert es.trim() == es && es != "" && en.trim() == en && en != ""
+        assert holes(es) == holes(en)
+        for mark in ["á", "é", "í", "ó", "ú", "ñ", "¿", "clúster", " de ", " el "] { assert !en.contains(mark) }
+    }
+    assert thousands(.Es, 1234) == "1234" && thousands(.Es, 48_210) == "48.210" && thousands(.En, 1_234_567) == "1,234,567"
+    assert size_text(.Es, 12) == "12 bytes" && size_text(.Es, 983_616) == "960 KB" && size_text(.Es, 1_600_000) == "1,5 MB"
+}
+
+test "the window looks for lines often only while many arrive" {
+    let l = Logs {}
+    assert l.pace_after(0) == LOG_PACE_MIN
+    l.board = LogBoard { ready: true, sources: [LogSource { pod: "a", state: .Live }] }
+    assert l.pace_after(500) == LOG_PACE_MIN && l.pace_after(3) == LOG_PACE_SLOW
+    l.pace_ms = l.pace_after(3)
+    for _ in 0..10u64 { l.pace_ms = l.pace_after(0) }
+    assert l.pace_ms == LOG_PACE_MAX
+    // Una que espera a los demás pods no espera más de la cuenta.
+    l.sorter.take([line_at(1, 0, "x")], 0)
+    assert l.pace_after(0) == LOG_PACE_SLOW
+}
+
+test "asking for older lines stays in place and does not count them as new" {
+    let s = on_logs(todays_lines(100))
+    s.logs.go(.Home, false, FIT)
+    let request = s.logs.request
+    update_logs(mut s, .Older)
+    assert s.logs.request == request + 1 && s.logs.tail == LOG_LINES_MAX && !s.logs.follow
+    s.logs.put([LogLine { seq: 500 + i, ..line_at(AT - 60_050 + i.to_i64(), i, "línea $i") } for i in 0..150u64])
+    assert s.logs.line(s.logs.top(FIT).place).at == (AT - 60_000) * 1_000_000_000 && s.logs.fresh == 0
+    s.logs.put([line_at(AT, 900, "nueva")])
+    assert s.logs.fresh == 1
+}
+
+test "the Logs tab of a workload reads its pods, and leaving it stops" {
+    let s = log_state()
+    let x = log_screen(move s)
+    x.input(.Activate { id: row_id("tienda/web") })
+    assert x.log.s.logs.open is .None
+    x.input(.Activate { id: tab_id(.Logs) })
+    assert x.log.s.logs.open == .Some(web_of_shop())
+    x.log.s.logs.board = LogBoard { ready: true, pods: [web_pod("a1")], sources: [LogSource { pod: "web-5d9f-a1", container: "app", label: "a1", state: .Live }] }
+    x.log.s.logs.put([line_at(AT, 0, "hola")])
+    x.show()
+    assert x.painted().contains("hola") && x.texts().contains("web") && x.texts().contains("Buscar en los logs")
+    // Todo se ve entero, y aquí ya se sabe de qué carga son.
+    let .Some(box) = x.w.rect_of(log_text_id()) else { assert false; return }
+    assert box.h > 200.0 && box.y + box.h < 800.0 && x.w.rect_of(log_control_id(.From)) is .None
+    // Escape cierra el desplegable y no la carga.
+    x.input(.Activate { id: log_control_id(.Times) })
+    x.input(.Key { key: .Escape })
+    assert x.log.s.route is .Detail { tab: .Logs, .. } && x.log.s.logs.menu is .None
+    x.input(.Activate { id: tab_id(.Map) })
+    assert x.log.s.logs.open is .None && x.log.s.logs.buffer.lines.len() == 0
+}

@@ -1,0 +1,165 @@
+{
+ "apiVersion": "v1",
+ "kind": "List",
+ "metadata": {
+  "resourceVersion": ""
+ },
+ "items": [
+  {
+   "apiVersion": "v1",
+   "kind": "Event",
+   "metadata": {
+    "name": "web.17a",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "reason": "BackOff",
+   "message": "Back-off restarting failed container",
+   "type": "Warning",
+   "count": 3,
+   "involvedObject": {
+    "kind": "Pod",
+    "name": "crash"
+   },
+   "source": {
+    "component": "kubelet"
+   },
+   "series": {
+    "count": 5,
+    "lastObservedTime": "2026-12-23T09:59:00.123456Z"
+   },
+   "lastTimestamp": "2026-12-23T09:58:30Z",
+   "eventTime": "2026-12-23T09:57:00.000001Z"
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Event",
+   "metadata": {
+    "name": "web.17a",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "reason": "Failed",
+   "message": "Error: ImagePullBackOff",
+   "type": "Warning",
+   "count": 3,
+   "involvedObject": {
+    "kind": "Pod",
+    "name": "crash"
+   },
+   "source": {
+    "component": "kubelet"
+   },
+   "lastTimestamp": "2026-12-23T09:58:30Z",
+   "eventTime": null
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Event",
+   "metadata": {
+    "name": "web.17a",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "reason": "Scheduled",
+   "message": "Successfully assigned",
+   "type": "Warning",
+   "count": 3,
+   "involvedObject": {
+    "kind": "Pod",
+    "name": "crash"
+   },
+   "source": {
+    "component": "kubelet"
+   },
+   "lastTimestamp": null,
+   "eventTime": "2026-12-23T09:57:00.654321Z"
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Event",
+   "metadata": {
+    "name": "web.17a",
+    "namespace": "tienda",
+    "uid": "3f0c2a9e-0000-4000-8000-000000000001",
+    "resourceVersion": "123456",
+    "creationTimestamp": "2026-11-01T08:00:00Z",
+    "managedFields": [
+     {
+      "manager": "kubectl",
+      "operation": "Apply",
+      "fieldsV1": {
+       "f:metadata": {
+        "f:labels": {
+         ".": {}
+        }
+       }
+      },
+      "time": "2026-11-01T08:00:00Z"
+     }
+    ]
+   },
+   "reason": "Pulled",
+   "message": "Container image pulled",
+   "type": "Warning",
+   "count": 3,
+   "involvedObject": {
+    "kind": "Pod",
+    "name": "crash"
+   },
+   "source": {
+    "component": "kubelet"
+   },
+   "lastTimestamp": null,
+   "eventTime": null
+  }
+ ]
+}

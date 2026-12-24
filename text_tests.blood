@@ -1,0 +1,66 @@
+/// Tests de los textos: que estén en los dos idiomas y que digan lo mismo.
+namespace venule
+
+/// Todas las claves. `Text.Last` va siempre la última y cierra la cuenta.
+fn every_text() -> Vec<Text> {
+    [std.arena.Ordinal.of<Text>(i) for i in 0..std.arena.Ordinal.index(Text.Last) + 1]
+}
+
+/// Los huecos `{0}`, `{1}`… que tiene un texto, sin importar el orden.
+fn holes(text: str) -> str {
+    let out = ""
+    for i in 0..5u64 {
+        for _ in 0..std.text.count(text, "{$i}") { out.push("$i") }
+    }
+    out
+}
+
+test "no text is missing in any language" {
+    let keys = every_text()
+    assert keys.len() > 60
+    for key in keys {
+        assert tr(.Es, key).trim() != ""
+        assert tr(.En, key).trim() != ""
+        assert tr(.Es, key) == tr(.Es, key).trim() && tr(.En, key) == tr(.En, key).trim()
+    }
+}
+
+test "both languages have the same gaps to fill" {
+    for key in every_text() { assert holes(tr(.Es, key)) == holes(tr(.En, key)) }
+}
+
+test "english is not spanish with another name" {
+    for key in every_text() {
+        for mark in ["á", "é", "í", "ó", "ú", "ñ", "¿", "clúster", " de ", " el "] { assert !tr(.En, key).contains(mark) }
+    }
+}
+
+test "gaps are filled by number, once each" {
+    assert fill("{1} y {0}", ["a", "b"]) == "b y a"
+    assert fill("nada", ["a"]) == "nada"
+    // Lo que se pone no se vuelve a mirar.
+    assert fill("{0} {1}", ["{1}", "b"]) == "{1} b"
+}
+
+test "the language is the one of the system" {
+    assert lang_of("", "", "es_ES.UTF-8") == .Es
+    assert lang_of("", "", "es") == .Es
+    assert lang_of("", "", "en_GB.UTF-8") == .En
+    assert lang_of("", "", "") == .En
+    assert lang_of("", "", "C.UTF-8") == .En
+    assert lang_of("", "es_MX.UTF-8", "en_US.UTF-8") == .Es
+    assert lang_of("en_US.UTF-8", "es_MX.UTF-8", "es_ES.UTF-8") == .En
+    // Estonio, no español.
+    assert lang_of("", "", "est_EE") == .En
+}
+
+test "ages and errors are said in english too" {
+    assert ago(.En, 1000, 1030) == "now"
+    assert ago(.En, 1000, 1240) == "4 min ago"
+    assert ago(.En, 1000, 1000 + 86400) == "1 day ago"
+    assert ago(.En, 1000, 1000 + 259200) == "3 days ago"
+    assert message(.En, .Login).contains("session")
+    assert message(.En, KubeError.Forbidden { list: .Hpas }) == "You are not allowed to see Autoscaling."
+    assert data_age(.En, AT, AT, 3600) == "Data from 19:45"
+    assert data_age(.En, AT, AT + 86400, 3600) == "Data from 23 Dec at 19:45"
+}

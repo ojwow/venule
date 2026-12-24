@@ -1,0 +1,380 @@
+/// De qué contenedores se leen logs y cómo va cada uno. Decide qué se abre, qué se vuelve a pedir y qué ha
+/// acabado, sin pedir nada: eso lo hace `stream_logs.blood`.
+namespace venule
+
+/// Los pods de los que se lee a la vez.
+const LOG_PODS: u64 = 20
+/// Y los contenedores, si se han elegido todos.
+const LOG_STREAMS: u64 = 60
+/// Lo que se tarda en volver a pedir uno que se ha cortado: primero, poco, y luego el doble cada vez.
+const RETRY_NS: u64 = 500_000_000
+const RETRY_MAX_NS: u64 = 10_000_000_000
+/// Un permiso no se da de un momento a otro.
+const DENIED_NS: u64 = 30_000_000_000
+
+/// Lo que quiere la ventana.
+struct LogAsk {
+    request: u64,
+    subject: LogSubject,
+    /// El de la carga; vacío si es un pod.
+    selector: str,
+    container: LogPick,
+    previous: bool,
+    /// Líneas de antes, entre todos los contenedores.
+    tail: u64,
+}
+
+struct LogSource {
+    pod: str,
+    /// Vacío si no se sabe cuáles tiene el pod: lo elige el clúster.
+    container: str = "",
+    /// Cómo se llama en pantalla.
+    label: str = "",
+    state: SourceState = .Opening,
+    /// Una tarea se está encargando.
+    claimed: bool = false,
+    /// El intento que se lee, contando desde 0; si `old`, con `previous`, porque ya ha empezado otro.
+    restarts: u32 = 0,
+    old: bool = false,
+    /// Ese intento ya había acabado al pedirlo, así que su final es el de verdad.
+    final: bool = false,
+    /// Y se ha leído entero.
+    complete: bool = false,
+    /// Hasta dónde se ha leído: la hora de la última línea y cuántas había con esa hora. 0 si nada.
+    last_at: i64 = 0,
+    same: u32 = 0,
+    /// La última línea, si ha llegado sin su salto y se va a volver a pedir. Solo vale si el pod desaparece.
+    left: Option<LogLine> = .None,
+    /// Cuándo se puede volver a pedir, y cuántas veces seguidas ha fallado.
+    retry_ns: u64 = 0,
+    tries: u32 = 0,
+}
+
+struct LogBoard {
+    /// Los que se leen y los que se han leído. No cambian de sitio: cada línea lleva el puesto del suyo.
+    sources: Vec<LogSource> = Vec.new(),
+    pods: Vec<LogPod> = Vec.new(),
+    /// Ya se sabe qué pods hay.
+    ready: bool = false,
+    /// Los pods que no se leen porque ya hay `LOG_PODS`.
+    left_out: u64 = 0,
+    /// Por qué no se pueden saber los pods.
+    error: Option<KubeError> = .None,
+    /// Cambia cada vez que cambia algo.
+    rev: u64 = 0,
+}
+
+/// Pone al día quién se lee, con los pods que hay ahora. Los que quedan en `Opening` sin `claimed` son los que
+/// hay que abrir. Devuelve lo que hay que decir en el log de cada uno.
+fn LogBoard.plan(mut b: LogBoard, ask: LogAsk, move pods: Vec<LogPod>, now_ns: u64) -> Vec<(u64, LogNote)> {
+    b.rev += 1
+    b.ready = true
+    let notes: Vec<(u64, LogNote)> = Vec.new()
+    for i in 0..b.sources.len() {
+        if b.sources[i].claimed { continue }
+        let s = b.sources[i].clone()
+        let pod = pods.find_index { p => p.name == s.pod }
+        let said = match pod {
+            .Some(at) => s.follow(ask, pods[at], now_ns),
+            .None => s.vanish(),
+        }
+        for n in said { notes.push((i, n.clone())) }
+        b.sources[i] = s
+    }
+    b.join(ask, pods)
+    b.pods = pods
+    notes
+}
+
+/// El pod ya no está.
+fn LogSource.vanish(mut s: LogSource) -> Vec<LogNote> {
+    if s.state == .PodGone { return Vec.new() }
+    let read = s.last_at != 0 || s.left.is_some()
+    s.state = .PodGone
+    if read { [.PodGone] } else { Vec.new() }
+}
+
+/// El pod sigue y nadie está leyendo este contenedor: por qué, y si hay que volver a pedirlo. Los intentos se cuentan
+/// por los reinicios: el clúster guarda el último y, si ya ha empezado otro, el de antes.
+fn LogSource.follow(mut s: LogSource, ask: LogAsk, pod: LogPod, now_ns: u64) -> Vec<LogNote> {
+    let nothing: Vec<LogNote> = Vec.new()
+    let at = pod.containers.find_index { c => c.name == s.container }
+    let .Some(i) = at else {
+        // Sin saber sus contenedores no se sabe si ha acabado.
+        if ask.previous && s.state == .Read {
+            s.state = SourceState.Ended("", 0)
+        } else if (s.state is .Cut | .Read | .Denied | .Failed(_)) && now_ns >= s.retry_ns {
+            s.state = .Opening
+        }
+        return nothing
+    }
+    let c = pod.containers[i]
+    if ask.previous { return s.follow_previous(c, now_ns) }
+
+    // Se ha leído hasta el final si ya había acabado al pedirlo y mientras no ha empezado otro.
+    if s.state == .Read && s.final && c.restarts == s.restarts + if s.old { 1 } else { 0 } { s.complete = true }
+    // Se fue antes de poder leerlo.
+    if s.state == .NoPrevious && s.old { s.state = .Cut }
+    if c.restarts < s.next_attempt() { return if s.complete { s.finish(c) } else { nothing } }
+    let ready = match s.state {
+        .Opening | .Live | .PodGone | .WrongContainer | .NoPrevious => false,
+        .Read => c.state != .Running || c.restarts > s.restarts || now_ns >= s.retry_ns,
+        .Ended(_, _) => true,
+        .Waiting(_) => {
+            if c.state is .Waiting(why) && why != "" { s.state = SourceState.Waiting(why.clone()) }
+            has_run(c) && (s.complete || now_ns >= s.retry_ns)
+        },
+        .Cut | .Denied | .Failed(_) => now_ns >= s.retry_ns,
+    }
+    if ready { s.aim(c) } else { nothing }
+}
+
+/// El primer intento que aún no se ha leído entero.
+fn LogSource.next_attempt(s: LogSource) -> u32 { s.restarts + if s.complete { 1 } else { 0 } }
+
+/// Apunta al intento más viejo sin leer que aún se guarde.
+fn LogSource.aim(mut s: LogSource, c: LogContainer) -> Vec<LogNote> {
+    let notes: Vec<LogNote> = Vec.new()
+    let from = s.next_attempt()
+    let kept = if c.state is .Waiting(_) || c.restarts == 0 { c.restarts } else { c.restarts - 1 }
+    let to = std.num.max(from, kept)
+    // En marcha, lo que se sabe de cómo acabó es del de justo antes.
+    if s.last_at != 0 && s.complete && to == s.restarts + 1 && c.state == .Running && to == c.restarts && c.last is .Some(end) {
+        notes.push(LogNote.Ended(end.0.clone(), end.1))
+    }
+    if to > from { notes.push(LogNote.Missed(to - from)) }
+    if to > s.restarts && s.last_at != 0 { notes.push(.Restarted) }
+    if to > s.restarts { s.tries = 0 }
+    s.restarts = to
+    s.old = to < c.restarts
+    s.final = s.old || c.state != .Running
+    s.complete = false
+    s.state = .Opening
+    notes
+}
+
+/// Ya está leído todo lo que hay: lo que espera el contenedor o cómo ha acabado.
+fn LogSource.finish(mut s: LogSource, c: LogContainer) -> Vec<LogNote> {
+    let just_read = s.state == .Read
+    match c.state {
+        .Running => return Vec.new(),
+        .Ended(why, code) => {
+            s.state = SourceState.Ended(why.clone(), code)
+            if just_read { [LogNote.Ended(why.clone(), code)] } else { Vec.new() }
+        },
+        .Waiting(why) => {
+            s.state = SourceState.Waiting(why.clone())
+            let .Some(end) = c.last else { return Vec.new() }
+            if just_read { [LogNote.Ended(end.0.clone(), end.1)] } else { Vec.new() }
+        },
+    }
+}
+
+/// Lo mismo cuando se pide el intento anterior, que se lee una vez entero. Si mientras empieza otro, ya no es ese.
+fn LogSource.follow_previous(mut s: LogSource, c: LogContainer, now_ns: u64) -> Vec<LogNote> {
+    if !(s.state is .Read | .Cut | .Denied | .Failed(_)) { return Vec.new() }
+    let (why, code) = c.last ?? ("", 0)
+    if c.restarts != s.restarts {
+        s.state = SourceState.Ended(why, code)
+        return [LogNote.Missed(1)]
+    }
+    if s.state == .Read {
+        s.state = SourceState.Ended(why.clone(), code)
+        return [LogNote.Ended(why, code)]
+    }
+    if now_ns >= s.retry_ns { s.state = .Opening }
+    Vec.new()
+}
+
+/// Ha llegado a arrancar alguna vez, así que puede tener log aunque ahora espere.
+fn has_run(c: LogContainer) -> bool { !(c.state is .Waiting(_)) || c.restarts > 0 || c.last.is_some() }
+
+/// Añade los pods que no estaban: los más nuevos, hasta `LOG_PODS`.
+fn LogBoard.join(mut b: LogBoard, ask: LogAsk, pods: Vec<LogPod>) {
+    let fresh: Vec<LogPod> = [p.clone() for p in pods if !b.reads(p.name)]
+    let live = pods.len() - fresh.len()
+    let room: u64 = if live < LOG_PODS { LOG_PODS - live } else { 0 }
+    fresh.sort_by { (x: LogPod, y: LogPod) -> std.Ordering => y.created_at.cmp(x.created_at).then(x.name.cmp(y.name)) }
+    b.left_out = if fresh.len() > room { fresh.len() - room } else { 0 }
+    fresh.truncate(room)
+    fresh.sort_by { (x: LogPod, y: LogPod) -> std.Ordering => x.name.cmp(y.name) }
+    for p in fresh {
+        let picked = picked_containers(ask, p)
+        if b.sources.len() > 0 && b.streams() + picked.len() > LOG_STREAMS {
+            b.left_out += 1
+            continue
+        }
+        let short = clean(short_name(ask.subject, p.name, [s.label.clone() for s in b.sources]))
+        for c in picked {
+            let label = if ask.container == .All && c.container != "" { "$short/${clean(c.container)}" } else { short.clone() }
+            b.sources.push(LogSource { label, ..c.clone() })
+        }
+    }
+}
+
+fn LogBoard.reads(b: LogBoard, pod: str) -> bool { b.sources.any { s => s.pod == pod } }
+
+/// Los que se están leyendo o se van a leer.
+fn LogBoard.streams(b: LogBoard) -> u64 {
+    let n: u64 = 0
+    for s in b.sources { if s.claimed || s.state == .Opening { n += 1 } }
+    n
+}
+
+/// Los contenedores que se leen de un pod nuevo, cada uno en su estado.
+fn picked_containers(ask: LogAsk, p: LogPod) -> Vec<LogSource> {
+    // No se han podido leer: que elija el clúster.
+    if p.containers.len() == 0 { return [LogSource { pod: p.name.clone() }] }
+    let wanted = match ask.container {
+        .Main => p.main.clone(),
+        .Named(name) => name.clone(),
+        .All => "",
+    }
+    let out: Vec<LogSource> = Vec.new()
+    for c in p.containers {
+        if ask.container != .All && c.name != wanted { continue }
+        if ask.container == .All && ask.previous && c.last is .None { continue }
+        let s = LogSource { pod: p.name.clone(), container: c.name.clone(), restarts: c.restarts, final: ask.previous || c.state != .Running }
+        if ask.previous {
+            if c.last is .None { s.state = .NoPrevious }
+        } else if c.state is .Waiting(why) && !has_run(c) {
+            s.state = SourceState.Waiting(why.clone())
+        }
+        out.push(s)
+    }
+    if out.len() == 0 && ask.container != .All {
+        out.push(LogSource { pod: p.name.clone(), container: wanted, state: .WrongContainer })
+    }
+    out
+}
+
+/// El nombre de un pod sin el de su carga, que ya se sabe cuál es: `x7k2p`. Los de un StatefulSet, enteros, y si ya
+/// hay otro igual, con el de su versión delante.
+fn short_name(subject: LogSubject, pod: str, taken: Vec<str>) -> str {
+    let .Workload { kind, name, .. } = subject else { return pod.clone() }
+    if kind == .StatefulSet || !pod.starts_with("$name-") { return pod.clone() }
+    let rest = pod[name.len + 1..pod.len].clone()
+    let parts = std.text.split(rest, "-")
+    let last = parts[parts.len() - 1].clone()
+    let used = taken.any { t => t == last || t.starts_with("$last/") }
+    if last == "" || used { rest } else { last }
+}
+
+/// De dónde se pide el log de un contenedor. Si ya se había leído algo, desde ahí; si no, las `tail` últimas líneas.
+fn log_url(ask: LogAsk, s: LogSource, tail: u64) -> str {
+    let url = "${list_url(.Pods, ask.subject.place())}/${encoded(s.pod)}/log?timestamps=true"
+    if s.container != "" { url.push("&container=${encoded(s.container)}") }
+    if ask.previous || s.old { url.push("&previous=true") } else if !s.final { url.push("&follow=true") }
+    if s.last_at == 0 { return "$url&tailLines=$tail" }
+    // Solo admite segundos: lo que se repite lo quita quien lo lee.
+    let since = std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns: s.last_at - s.last_at % 1_000_000_000 }))
+    "$url&sinceTime=${encoded(since)}"
+}
+
+// La mesa: lo que se dejan la ventana y las tareas.
+
+struct LogDesk {
+    ask: Option<LogAsk> = .None,
+    board: LogBoard = LogBoard {},
+    /// Las que aún no ha recogido la ventana, cuánto ocupan y cuántas se han tirado porque no lo hacía.
+    lines: Vec<LogLine> = Vec.new(),
+    bytes: u64 = 0,
+    skipped: u64 = 0,
+    /// El número de la próxima línea.
+    seq: u64 = 0,
+    /// Ha acabado alguna lectura: conviene mirar ya qué ha pasado con su pod.
+    hurry: bool = false,
+    save: Option<SaveJob> = .None,
+    /// Dónde se ha guardado; vacío si no se ha podido.
+    saved: Option<str> = .None,
+}
+
+/// Empieza otra lectura y olvida la que hubiera.
+fn LogDesk.start(mut d: LogDesk, ask: LogAsk) {
+    d.stop()
+    d.ask = .Some(ask.clone())
+}
+
+fn LogDesk.stop(mut d: LogDesk) {
+    d.ask = .None
+    d.board = LogBoard { rev: d.board.rev + 1 }
+    d.lines.clear()
+    d.bytes = 0
+    d.skipped = 0
+    d.hurry = false
+}
+
+fn LogDesk.is_for(d: LogDesk, request: u64) -> bool { if d.ask is .Some(a) { a.request == request } else { false } }
+
+/// Se queda con uno de los que hay que abrir.
+fn LogDesk.claim(mut d: LogDesk, request: u64) -> Option<u64> {
+    if !d.is_for(request) { return .None }
+    for i in 0..d.board.sources.len() {
+        if d.board.sources[i].claimed || d.board.sources[i].state != .Opening { continue }
+        d.board.sources[i].claimed = true
+        return .Some(i)
+    }
+    .None
+}
+
+fn LogDesk.opened(mut d: LogDesk, request: u64, who: u64) {
+    if !d.is_for(request) { return }
+    d.board.sources[who].state = .Live
+    d.board.rev += 1
+}
+
+/// Deja unas líneas para la ventana. Si no las recoge, porque está parada u oculta, se tiran las más viejas.
+fn LogDesk.heard(mut d: LogDesk, request: u64, who: u64, move lines: Vec<LogLine>) {
+    if !d.is_for(request) { return }
+    let last_at = d.board.sources[who].last_at
+    let same = d.board.sources[who].same
+    for l in move lines {
+        if l.at == last_at { same += 1 }
+        if l.at > last_at {
+            last_at = l.at
+            same = 1
+        }
+        // Un reloj que retrocede no desordena lo de un mismo contenedor.
+        l.at = last_at
+        l.who = who.to_u32()
+        l.seq = d.seq
+        d.seq += 1
+        d.bytes += l.cost()
+        d.lines.push(l)
+    }
+    d.board.sources[who].last_at = last_at
+    d.board.sources[who].same = same
+    d.board.sources[who].tries = 0
+    if d.lines.len() <= LOG_LINES_MAX && d.bytes <= LOG_BYTES_MAX { return }
+    // De una vez una cuarta parte, para no hacerlo con cada línea.
+    let extra: u64 = 0
+    while extra < d.lines.len() && (extra < LOG_LINES_MAX / 4 || d.bytes > LOG_BYTES_MAX * 3 / 4) {
+        d.bytes -= d.lines[extra].cost()
+        extra += 1
+    }
+    d.lines.drop_front(extra)
+    d.skipped += extra
+}
+
+/// Una lectura ha acabado, y `state` dice cómo. `left` es una última línea sin su salto.
+fn LogDesk.closed(mut d: LogDesk, request: u64, who: u64, move state: SourceState, now_ns: u64, move left: Option<LogLine>) {
+    if !d.is_for(request) { return }
+    let tries = std.num.min(d.board.sources[who].tries, 5)
+    d.board.sources[who].retry_ns = now_ns + if state == .Denied { DENIED_NS } else { std.num.min(RETRY_NS << tries, RETRY_MAX_NS) }
+    d.board.sources[who].tries = tries + 1
+    d.board.sources[who].claimed = false
+    d.board.sources[who].left = move left
+    d.board.sources[who].state = move state
+    d.board.rev += 1
+    d.hurry = true
+}
+
+/// Pone en el log lo que dice Venule de cada contenedor, detrás de su última línea.
+fn LogDesk.tell(mut d: LogDesk, notes: Vec<(u64, LogNote)>) {
+    for n in notes {
+        if n.1 == .PodGone && d.ask is .Some(a) && std.mem.take(mut d.board.sources[n.0].left) is .Some(l) { d.heard(a.request, n.0, [l]) }
+        d.lines.push(LogLine { at: d.board.sources[n.0].last_at, seq: d.seq, who: n.0.to_u32(), note: .Some(n.1.clone()) })
+        d.seq += 1
+        d.bytes += LINE_COST
+    }
+}

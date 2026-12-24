@@ -1,0 +1,108 @@
+/// Tests del trazo: solo cuentas.
+namespace venule
+
+fn up(ready: u32, desired: u32) -> Option<Seen> { .Some(Seen.Replicas { ready, desired, health: .Healthy }) }
+
+fn used(memory: u8) -> Option<Seen> { .Some(Seen.Node { memory: .Some(memory), cpu: .None, health: .Healthy }) }
+
+/// `n` columnas, según diga `at`.
+fn columns(n: u64, at: |u64| -> Option<Seen>) -> Vec<Option<Seen>> {
+    let out: Vec<Option<Seen>> = Vec.new()
+    for i in 0..n { out.push(at(i)) }
+    out
+}
+
+fn stretches_text(all: Vec<Stretch>) -> str { std.text.join(["${s.from}-${s.to}:${s.y}" for s in all], " ") }
+
+test "a trace is flat at the top and falls with the replicas that are missing" {
+    let t = trace_points(columns(100) { i => if i < 40 || i >= 60 { up(3, 3) } else { up(1, 3) } }, .Replicas, 36.0)
+    assert stretches_text(t.stretches) == "0.0-40.0:9.0 40.0-60.0:21.0 60.0-100.0:9.0"
+    assert t.gaps.len() == 0
+    assert height_of(up(0, 3), .Replicas, 36.0) == .Some(27.0)
+    // Con cero pedidas no falta ninguna, y las de más no se salen.
+    assert height_of(up(0, 0), .Replicas, 36.0) == .Some(9.0)
+    assert height_of(up(6, 3), .Replicas, 36.0) == .Some(9.0)
+}
+
+test "a gap is absence: neither a zero nor a line across" {
+    let t = trace_points(columns(100) { i => if i < 40 { up(3, 3) } else if i < 60 { .None } else { up(3, 3) } }, .Replicas, 36.0)
+    assert stretches_text(t.stretches) == "0.0-40.0:9.0 60.0-100.0:9.0"
+    assert stretches_text(t.gaps) == "40.0-60.0:18.0"
+    let empty = trace_points(columns(50) { _i => .None }, .Replicas, 36.0)
+    assert empty.stretches.len() == 0 && stretches_text(empty.gaps) == "0.0-50.0:18.0"
+}
+
+test "one column that falls is one column wide, and stays when there are too many changes" {
+    let t = trace_points(columns(1200) { i => if i % 2 == 0 { up(1, 3) } else { up(3, 3) } }, .Replicas, 36.0)
+    assert stretches_text(t.stretches) == "0.0-1200.0:21.0"
+    let one = trace_points(columns(1200) { i => if i == 700 { up(1, 3) } else if i % 200 == 0 { up(2, 3) } else { up(3, 3) } }, .Replicas, 36.0)
+    assert stretches_text(one.stretches).contains("700.0-701.0:21.0")
+    // Muchas caídas cortas: menos detalle, pero no se pierde ninguna.
+    let many = trace_points(columns(1201) { i => if i % 5 == 0 { up(1, 3) } else { up(3, 3) } }, .Replicas, 36.0)
+    assert many.stretches.len() <= MAX_STRETCHES
+    for i in 0..241u64 {
+        let x = (i * 5).to_f32()
+        assert many.stretches.any { s => s.from <= x && x < s.to && s.y == 21.0 }
+    }
+    assert many.stretches[many.stretches.len() - 1].to == 1201.0
+}
+
+test "with too many changes to draw them all, no gap is filled" {
+    // Una caída cada cuatro columnas y tres huecos: de una columna, de tres y de cincuenta.
+    let cols = columns(1200) { i => if i == 601 || (i >= 700 && i < 703) || (i >= 900 && i < 950) { .None } else if i % 4 == 0 { up(1, 3) } else { up(3, 3) } }
+    let t = trace_points(cols, .Replicas, 36.0)
+    assert t.stretches.len() <= MAX_STRETCHES + t.gaps.len()
+    assert stretches_text(t.gaps) == "601.0-602.0:18.0 700.0-703.0:18.0 900.0-950.0:18.0"
+    for i in 0..1200u64 {
+        let x = i.to_f32()
+        assert t.stretches.any { r => r.from <= x && x < r.to } == cols[i].is_some()
+    }
+    // Un hueco cada dos columnas tampoco se une.
+    let holes = trace_points(columns(1200) { i => if i % 2 == 0 { .None } else { up(3, 3) } }, .Replicas, 36.0)
+    assert holes.gaps.len() == 600 && holes.stretches.len() == 600
+}
+
+test "a node draws its memory or, if it is not known, whether it works" {
+    let t = trace_points(columns(30) { i => if i < 10 { used(50) } else if i < 20 { used(100) } else { .Some(Seen.Node { memory: .None, cpu: .None, health: .Healthy }) } }, .Memory, 36.0)
+    assert stretches_text(t.stretches) == "0.0-10.0:18.0 10.0-20.0:5.0"
+    assert stretches_text(t.gaps) == "20.0-30.0:18.0"
+    let down: Option<Seen> = .Some(Seen.Node { memory: .None, cpu: .None, health: .Broken })
+    assert height_of(down, .Condition, 36.0) == .Some(27.0)
+    assert height_of(used(50), .Condition, 36.0) == .Some(9.0)
+}
+
+test "the axis moves by whole columns and ends now" {
+    let a = time_axis(6 * 3600, 534.0, T0)
+    assert a.count == 534
+    let end = a.from + a.step * 534.0
+    assert end > T0.to_f64() && end - T0.to_f64() <= a.step
+    // Dentro de la misma columna no cambia nada.
+    let moves: u64 = 0
+    let last = a
+    for i in 1..3601i64 {
+        let next = time_axis(6 * 3600, 534.0, T0 + i)
+        if next != last { moves += 1 }
+        last = next
+    }
+    assert moves == 89
+    assert a.column(0.0) == 0 && a.column(1.0) == 533 && a.column(0.5) == 267
+    assert a.time_of(533, T0) == T0
+    let first = a.time_of(0, T0) - (T0 - 6 * 3600)
+    assert first >= 0 && first <= 82
+}
+
+test "falls are counted once each, however long" {
+    assert dips(columns(20) { _i => up(3, 3) }) == 0
+    assert dips(columns(20) { i => if i == 4 || i > 15 { up(2, 3) } else if i == 10 { .None } else { up(3, 3) } }) == 2
+}
+
+test "runs go where they ended, and the ones that do not fit are together" {
+    let a = TimeAxis { from: 1000.0, step: 10.0, count: 100 }
+    let marks = run_marks([Run { start: 1, end: 999, ok: true }, Run { start: 1, end: 1100, ok: true }, Run { start: 1, end: 1500, ok: true },
+        Run { start: 1, end: 1530, ok: false }, Run { start: 1, end: 1590, ok: true }, Run { start: 1, end: 2000, ok: true }], a)
+    assert std.text.join(["${m.x} ${m.ok}" for m in marks], "|") == "10.0 true|50.0 false|59.0 true"
+    let runs: [Run; 2] = [Run { start: 1, end: 100, ok: true }, Run { start: 1, end: 200, ok: false }]
+    assert last_run(runs, 99) is .None
+    assert last_run(runs, 100) is .Some(r) && r.ok
+    assert last_run(runs, 500) is .Some(r) && !r.ok
+}

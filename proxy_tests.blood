@@ -1,0 +1,85 @@
+/// Tests del proxy, con programas de mentira en vez de kubectl.
+namespace venule
+
+test "the proxy is a private socket and read-only" {
+    let args = proxy_args("mi cluster; rm -rf /", "/run/user/1000/venule-x/proxy.sock")
+    let accepted: Vec<str> = [
+        r#"^/apis/apps/v1/(namespaces/[a-z0-9-]+/)?(deployments|statefulsets|daemonsets|replicasets|controllerrevisions)$"#,
+        r#"^/apis/batch/v1/(namespaces/[a-z0-9-]+/)?(jobs|cronjobs)$"#,
+        r#"^/apis/autoscaling/v2/(namespaces/[a-z0-9-]+/)?horizontalpodautoscalers$"#,
+        r#"^/api/v1/(namespaces/[a-z0-9-]+/)?(pods|events)$"#,
+        r#"^/api/v1/namespaces/[a-z0-9-]+/pods/[a-z0-9]([a-z0-9.-]*[a-z0-9])?/log$"#,
+        r#"^/api/v1/namespaces/[a-z0-9-]+/services$"#,
+        r#"^/apis/networking\.k8s\.io/v1/namespaces/[a-z0-9-]+/ingresses$"#,
+        r#"^/api/v1/nodes$"#,
+        r#"^/apis/metrics\.k8s\.io/v1beta1/nodes$"#,
+        r#"^/apis/([a-z0-9-]+\.)+[a-z0-9-]+/v[a-z0-9]+/(namespaces/[a-z0-9-]+/)?[a-z0-9-]+$"#,
+    ]
+    let rejected: Vec<str> = [
+        r#"^/apis/([^/]+/)+secrets$"#,
+        r#"^/apis/(oauth|user)\.openshift\.io/"#,
+        r#"^/apis/(admissionregistration|apiregistration|authentication|authorization|certificates|coordination|discovery|events|flowcontrol\.apiserver|internal\.apiserver|node|rbac\.authorization|resource|scheduling|storage|storagemigration)\.k8s\.io/"#,
+        r#"^/apis/networking\.k8s\.io/v[a-z0-9]+/([a-z]+|namespaces/[^/]+/networkpolicies)$"#,
+        r#"^/apis/metrics\.k8s\.io/v[a-z0-9]+/(namespaces/[^/]+/)?pods$"#,
+    ]
+    let want: Vec<str> = [
+        "--pdeathsig",
+        "TERM",
+        "env",
+        "KUBERC=off",
+        "KUBECTL_KUBERC=false",
+        "kubectl",
+        "proxy",
+        "--unix-socket=/run/user/1000/venule-x/proxy.sock",
+        "--append-server-path",
+        "--accept-paths=${std.text.join(accepted, ",")}",
+        "--reject-paths=${std.text.join(rejected, ",")}",
+        "--reject-methods=(?i)^(POST|PUT|PATCH|DELETE)$$",
+        "--context=mi cluster; rm -rf /",
+    ]
+    assert std.text.join(args, "\n") == std.text.join(want, "\n")
+}
+
+/// Un proxy cuyo programa es este guion de `sh`.
+fn proxy_of(script: str) -> Proxy needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone()]
+    Proxy { child: std.sys.spawn_io(cmd, proxy_streams())?, dir: "/no-existe", context: "", server: "", r#namespace: "" }
+}
+
+test "a proxy that exits is noticed, and until then its output is thrown away" {
+    provide { std.sys.Host } {
+        let p = proxy_of("head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2; exec sleep 60")?
+        for _ in 0..20u64 {
+            assert p.drain()
+            std.time.sleep(std.time.millis(10))
+        }
+        p.close()
+        let q = proxy_of("exit 0")?
+        std.time.sleep(std.time.millis(300))
+        assert !q.drain()
+        assert !q.drain()
+        q.close()
+    }
+}
+
+test "the last line of what kubectl said, clean and short" {
+    assert last_line("aviso\nerror: context \"x\" does not exist\n\n") == "error: context \"x\" does not exist"
+    assert last_line("uno\r\n\u{1b}[31mdos\tcosas\r\n \n") == "[31mdos cosas"
+    assert last_line("") == ""
+    let long = last_line(std.text.repeat("ñ", 500))
+    assert char_start(long, long.len).1 == 200
+}
+
+test "the proxy is ready when it says so, whole line and own socket" {
+    provide { std.sys.Host } {
+        let p = proxy_of("printf 'Starting to serve '; sleep 0.1; printf 'on /a/b\\nmás\\n'; exec sleep 60")?
+        assert wait_ready(mut p.child, "/a/b")
+        p.close()
+        for said in ["Starting to serve on /a/bc", "Starting to serve on 127.0.0.1:8001", ""] {
+            let q = proxy_of("echo '$said'")?
+            assert !wait_ready(mut q.child, "/a/b")
+            q.close()
+        }
+    }
+}

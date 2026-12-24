@@ -1,0 +1,304 @@
+/// Lo que pasa con los logs al pulsar algo y en cada tick: qué se lee, qué llega y qué se copia o se guarda.
+namespace venule
+
+@derive(Eq)
+enum LogsMsg {
+    /// Vuelve a elegir de qué se leen, o lo deja como estaba.
+    Choose(bool),
+    /// Lo escrito para elegir, y el resultado señalado.
+    ChoiceText(str),
+    ChoiceAt(u64),
+    Pick(LogSubject, Hand),
+    /// Abre un desplegable o cierra el que haya.
+    Menu(Option<LogMenu>),
+    /// El teclado pasa a esta opción suya.
+    MenuAt(LogMenu, u64),
+    Container(LogPick),
+    Times(LogTimes),
+    Previous(bool),
+    /// Vuelve a pedirlo con más líneas de antes.
+    Older,
+    /// Lo que se busca. Entre paréntesis, siempre, cómo es de grande el log en pantalla.
+    Query(str),
+    /// Solo los errores y solo las coincidencias.
+    Sift(bool, bool, LogFit),
+    Follow(bool, LogFit),
+    Wrap(bool, LogFit),
+    /// Las columnas que quedan a la izquierda.
+    Pan(u64),
+    /// La coincidencia anterior o la siguiente.
+    Next(bool, LogFit),
+    Scroll(f32, LogFit),
+    /// Una tecla de moverse, extendiendo la selección o no.
+    Go(LogStep, bool, LogFit),
+    /// El ratón baja sobre esta línea, con mayúsculas o sin ellas.
+    Press(LineKey, bool, LogFit),
+    /// El ratón se mueve con el botón pulsado: a qué altura del log.
+    Drag(f32, LogFit),
+    /// La barra de desplazamiento, de 0 a 1.
+    Slide(f32, LogFit),
+    Release,
+    Unselect,
+    Fold(LineKey, LogFit),
+    Copy(LogFit),
+    Save,
+}
+
+fn update_logs(mut s: State, move msg: LogsMsg) {
+    let local = s.utc_offset
+    match move msg {
+        .Choose(on) => {
+            s.logs.choosing = on
+            s.logs.menu = .None
+            s.logs.choice_text = ""
+            s.logs.choice_at = 0
+        },
+        .ChoiceText(text) => {
+            s.logs.choice_text = text
+            s.logs.choice_at = 0
+        },
+        .ChoiceAt(i) => s.logs.choice_at = i,
+        .Pick(subject, _) => {
+            s.logs.picked = .Some(subject)
+            s.logs.choosing = false
+            s.typing = false
+        },
+        .Menu(menu) => s.logs.menu = menu,
+        .MenuAt(menu, _) => s.logs.menu = .Some(menu),
+        .Container(pick) => {
+            s.logs.menu = .None
+            if pick == s.logs.container { return }
+            s.logs.container = pick
+            s.logs.reread()
+        },
+        .Times(times) => {
+            s.logs.menu = .None
+            s.logs.times = times
+        },
+        .Previous(on) => {
+            s.logs.previous = on
+            s.logs.reread()
+        },
+        .Older => {
+            let n = s.logs.buffer.lines.len()
+            if n == 0 { return }
+            let (first, last) = (s.logs.buffer.lines[0].at, s.logs.buffer.lines[n - 1].at)
+            s.logs.tail = LOG_LINES_MAX
+            s.logs.reread()
+            // Se queda donde estaba, con las más antiguas por encima.
+            s.logs.follow = false
+            s.logs.at = LineKey { at: first, seq: 0 }
+            s.logs.seen = LineKey { at: last, seq: std.u64.MAX }
+        },
+        .Query(text) => s.logs.search(text),
+        .Sift(errors, hits, fit) => s.logs.sift(errors, hits, fit),
+        .Follow(on, fit) => if on { s.logs.resume() } else { s.logs.stay(s.logs.top(fit)) },
+        .Wrap(on, fit) => {
+            if !s.logs.follow { s.logs.stay(s.logs.top(fit)) }
+            s.logs.wrap = on
+            s.logs.pan = 0
+        },
+        .Pan(columns) => s.logs.pan = columns,
+        .Next(back, fit) => s.logs.next_hit(back, fit),
+        .Scroll(dy, fit) => s.logs.scroll(dy, fit),
+        .Go(step, extend, fit) => s.logs.go(step, extend, fit),
+        .Press(key, extend, fit) => {
+            s.logs.stay(s.logs.top(fit))
+            s.logs.select(key, extend)
+            s.logs.drag = .Lines
+        },
+        .Drag(y, fit) => s.logs.drag_to(y, fit),
+        .Slide(ratio, fit) => {
+            s.logs.drag = .Bar
+            s.logs.slide(ratio, fit)
+        },
+        .Release => s.logs.drag = .None,
+        .Unselect => s.logs.selected = .None,
+        .Fold(key, fit) => {
+            s.logs.stay(s.logs.top(fit))
+            s.logs.fold(key)
+            // Lo desplegado queda a la vista, por lo menos su principio.
+            if s.logs.unfolded_rows(key).is_some() { s.logs.reveal(s.logs.place_of(key), fit) }
+        },
+        .Copy(fit) => {
+            let (text, lines) = s.logs.copied(fit, local)
+            if lines == 0 { return }
+            s.logs.clip = .Some(text)
+            s.logs.said = .Some(LogSaid.Copied(lines))
+        },
+        .Save => {
+            let .Some(subject) = s.logs.open else { return }
+            if s.logs.count() == 0 { return }
+            s.logs.save = .Some(SaveJob { dir: s.logs.dir.clone(), name: log_file_name(subject, s.now(), local), text: s.logs.whole_text() })
+            s.logs.said = .Some(.Saving)
+        },
+    }
+}
+
+/// Se selecciona hasta la línea que hay a esa altura. Por encima o por debajo del log, además se mueve.
+fn Logs.drag_to(mut l: Logs, y: f32, fit: LogFit) {
+    if l.drag == .Bar { return l.slide(y / fit.height, fit) }
+    if l.drag != .Lines || l.count() == 0 { return }
+    if y < 0.0 { l.scroll(0.0 - LOG_ROW_H, fit) }
+    if y > fit.height && !l.top(fit).below(l.bottom(fit)) { l.scroll(LOG_ROW_H, fit) }
+    // Seleccionando no se sigue el final, aunque se haya llegado a él.
+    l.stay(l.top(fit))
+    l.select(l.line(l.place_at(std.f32.clamp(y, 0.0, fit.height - 1.0), fit)).key(), true)
+}
+
+/// El puesto de la línea que se ve a esa altura; por debajo de la última, la última.
+fn Logs.place_at(l: Logs, y: f32, fit: LogFit) -> u64 {
+    let top = l.top(fit)
+    let place = top.place
+    let used = l.height_at(place, fit) - top.off
+    while used <= y && place + 1 < l.count() {
+        place += 1
+        used += l.height_at(place, fit)
+    }
+    place
+}
+
+fn Logs.slide(mut l: Logs, ratio: f32, fit: LogFit) {
+    let count = l.count()
+    if count == 0 { return }
+    let r = std.f32.clamp(ratio, 0.0, 1.0)
+    let to = LogTop { place: std.num.min((r * count.to_f32()).to_u64(), count - 1), off: 0.0 }
+    if r >= 0.995 || to.below(l.bottom(fit)) { l.resume() } else { l.stay(to) }
+}
+
+/// Dónde va el teclado después de `msg`, si cambia de sitio.
+fn logs_focus(s: State, msg: LogsMsg) -> Option<ui.Id> {
+    match msg {
+        .Choose(on) => .Some(if on { log_choice_id() } else { log_control_id(.From) }),
+        .Pick(_, .Keys) => .Some(log_text_id()),
+        .Menu(.Some(menu)) => .Some(log_option_id(chosen_option(s, menu))),
+        .Menu(.None) => if s.logs.menu is .Some(menu) { .Some(log_control_id(menu.control())) } else { .None },
+        .MenuAt(_, i) => .Some(log_option_id(i)),
+        .Container(_) => .Some(log_control_id(.Containers)),
+        .Times(_) => .Some(log_control_id(.Times)),
+        .Older => .Some(log_text_id()),
+        _ => .None,
+    }
+}
+
+// Con las tareas.
+
+/// De qué se ven los logs en la pantalla abierta, si se ven.
+fn logs_on_screen(s: State) -> Option<LogSubject> {
+    if s.route == .Logs { return s.logs.picked.clone() }
+    if s.route is .Detail { kind, r#namespace, name, tab: .Logs } {
+        return .Some(LogSubject.Workload { kind, r#namespace: r#namespace.clone(), name: name.clone() })
+    }
+    .None
+}
+
+/// Empieza a leer otra cosa, o nada. Se queda cómo se ven: con horas o sin ellas, ajustadas o no.
+fn Logs.begin(mut l: Logs, subject: Option<LogSubject>) {
+    l.open = subject.clone()
+    l.container = .Main
+    l.previous = false
+    l.tail = LOG_TAIL
+    l.query = ""
+    l.only_hits = false
+    l.only_errors = false
+    l.reread()
+}
+
+/// Lo mismo otra vez desde el principio.
+fn Logs.reread(mut l: Logs) {
+    l.request += 1
+    l.said = .None
+    l.board = LogBoard {}
+    l.sorter = LogSorter {}
+    l.buffer = LogBuffer {}
+    l.skipped = 0
+    l.hits = Vec.new()
+    l.shown = Vec.new()
+    l.hit = .None
+    l.selected = .None
+    l.unfolded = Vec.new()
+    l.drag = .None
+    l.menu = .None
+    l.pan = 0
+    l.pace_ms = LOG_PACE_MIN
+    l.resume()
+}
+
+/// Lo que hay que pedir a las tareas. Nada mientras no se sepa con qué selector se encuentran los pods.
+fn log_ask(s: State) -> Option<LogAsk> {
+    let .Some(subject) = s.logs.open else { return .None }
+    let selector = ""
+    if subject is .Workload { kind, r#namespace, name } {
+        let .Some(w) = find_workload(s, kind, r#namespace, name) else { return .None }
+        if w.selector == "" { return .None }
+        selector = w.selector.clone()
+    }
+    .Some(LogAsk {
+        request: s.logs.request, subject: subject.clone(), selector, container: s.logs.container.clone(),
+        previous: s.logs.previous, tail: s.logs.tail,
+    })
+}
+
+/// Lo que recoge la ventana de la mesa.
+struct LogDelivery {
+    lines: Vec<LogLine> = Vec.new(),
+    skipped: u64 = 0,
+    board: Option<LogBoard> = .None,
+    saved: Option<str> = .None,
+}
+
+/// Pide `ask`, si no es lo que ya se está leyendo, y deja lo que haya que guardar. Si no hay nada que pedir pero se
+/// sigue mirando `request`, no corta: es que su carga acaba de salir de la lista.
+fn LogDesk.order(mut d: LogDesk, ask: Option<LogAsk>, request: u64, move save: Option<SaveJob>) {
+    if ask is .Some(a) && !d.is_for(a.request) { d.start(a) }
+    if ask is .None && d.ask.is_some() && !d.is_for(request) { d.stop() }
+    if save.is_some() { d.save = save }
+}
+
+/// Entrega lo que haya. `known` es la última versión del reparto que tiene la ventana.
+fn LogDesk.deliver(mut d: LogDesk, request: u64, known: u64) -> LogDelivery {
+    let out = LogDelivery { saved: std.mem.take(mut d.saved) }
+    if !d.is_for(request) { return out }
+    out.lines = std.mem.take(mut d.lines)
+    d.bytes = 0
+    out.skipped = std.mem.take(mut d.skipped)
+    if d.board.rev != known { out.board = .Some(d.board.clone()) }
+    out
+}
+
+/// Pone de acuerdo la ventana con las tareas: qué se lee según la pantalla abierta y, en un tick, lo que ha llegado.
+fn tend_logs(mut s: State, scribe: std.sync.Mutex<Scribe>, ticked: bool) {
+    let want = logs_on_screen(s)
+    if want != s.logs.open { s.logs.begin(want) }
+    // Los pods de todo el clúster solo hacen falta para elegir.
+    if s.route == .Logs { s.wanted = if s.logs.choosing || s.logs.picked is .None { [.Pods] } else { [] } }
+    let ask = log_ask(s)
+    let request = s.logs.request
+    let known = s.logs.board.rev
+    let save = std.mem.take(mut s.logs.save)
+    let got = scribe.with { mut w => {
+        w.logs.order(ask, request, move save)
+        if ticked { w.logs.deliver(request, known) } else { LogDelivery {} }
+    } }
+    if ticked { s.logs.receive(move got, s.now_ns) }
+}
+
+fn Logs.receive(mut l: Logs, move got: LogDelivery, now_ns: u64) {
+    if got.saved is .Some(path) { l.said = .Some(if path == "" { .NotSaved } else { LogSaid.Saved(path.clone()) }) }
+    if got.board is .Some(board) { l.board = board.clone() }
+    l.skipped += got.skipped
+    let some = got.lines.len()
+    l.sorter.take(std.mem.take(mut got.lines), now_ns)
+    // Lo primero no espera a nadie: lo que llegue tarde irá a su sitio.
+    let others = if l.buffer.lines.len() == 0 { 1 } else { l.board.sources.len() }
+    l.put(l.sorter.ready(now_ns, others))
+    l.pace_ms = l.pace_after(some)
+}
+
+/// Cada cuánto mirar tras haber recogido `some` líneas. A menudo si llegan muchas o se está abriendo.
+fn Logs.pace_after(l: Logs, some: u64) -> i64 {
+    let opening = l.board.error is .None && (!l.board.ready || (l.board.sources.any { x => x.state == .Opening }))
+    if some >= LOG_MANY || (opening && l.buffer.lines.len() == 0) { return LOG_PACE_MIN }
+    if some > 0 || l.sorter.waiting() { return LOG_PACE_SLOW }
+    std.num.min(std.num.max(l.pace_ms, LOG_PACE_SLOW) * 5 / 4, LOG_PACE_MAX)
+}

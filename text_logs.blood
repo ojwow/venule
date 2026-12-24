@@ -1,0 +1,142 @@
+/// Lo que se lee en los logs, en español y en inglés. Es como `text.blood`, aparte porque es mucho y solo sale ahí.
+namespace venule
+
+@derive(Copy, Eq, std.arena.Ordinal)
+enum LogText {
+    // Elegir de qué.
+    From, ChooseWhat, ChooseHint, NoChoice, MoreChoices, PodIn,
+    // La barra.
+    Container, MainContainer, AllContainers, SidecarOf, InitOf,
+    Search, HitOf, OneHit, Hits, NoHits, NextHit, PreviousHit,
+    OnlyHits, OnlyErrors, Follow, Previous, Wrap,
+    TimeLocal, TimeUtc, TimeHidden, Times, Copy, Save,
+    // El recuadro.
+    Reading, Silent, NothingMatches, ShowAll, OneNew, ManyNew, GoToEnd, Older, LineMissing,
+    // El pie.
+    OnePod, ManyPods, OneLine, ManyLines, LinesOf, Dropped, LeftOut, OneLeftOut,
+    Copied, OneCopied, Saving, SavedIn, NotSaved,
+    // Lo que se dice en mitad del log.
+    NoteEnded, NoteEndedCode, NoteRestarted, NotePodGone, NoteMissed,
+    // Por qué no hay más.
+    NoPods, Denied, DeniedButSeen, Creating, WaitingNoLog, WaitingAgain, WrongContainer, NoPrevious,
+    PodGone, PodGoneEmpty, Cut, Refused, AndOthers,
+}
+
+/// Un texto en los dos idiomas. Así no puede faltar en uno: no compila.
+fn both_logs(key: LogText) -> (str, str) {
+    match key {
+        .From => ("De", "From"),
+        .ChooseWhat => ("¿De qué carga o pod?", "Which workload or pod?"),
+        .ChooseHint => ("Escribe un nombre o un namespace", "Type a name or a namespace"),
+        .NoChoice => ("Ninguna carga ni pod con ese nombre.", "No workload or pod with that name."),
+        .MoreChoices => ("Hay más: escribe más letras.", "There are more: type more letters."),
+        .PodIn => ("Pod en {0}", "Pod in {0}"),
+
+        .Container => ("Contenedor", "Container"),
+        .MainContainer => ("{0}, el principal", "{0}, the main one"),
+        .AllContainers => ("Todos los contenedores", "All containers"),
+        .SidecarOf => ("{0}, acompañante", "{0}, sidecar"),
+        .InitOf => ("{0}, de arranque", "{0}, init"),
+        .Search => ("Buscar en los logs", "Search the logs"),
+        .HitOf => ("{0} de {1}", "{0} of {1}"),
+        .OneHit => ("1 línea", "1 line"),
+        .Hits => ("{0} líneas", "{0} lines"),
+        .NoHits => ("nada", "nothing"),
+        .NextHit => ("Siguiente", "Next"),
+        .PreviousHit => ("Anterior", "Previous"),
+        .OnlyHits => ("Solo coincidencias", "Matches only"),
+        .OnlyErrors => ("Solo errores", "Errors only"),
+        .Follow => ("Seguir en directo", "Follow live"),
+        .Previous => ("Intento anterior", "Previous attempt"),
+        .Wrap => ("Ajustar líneas", "Wrap lines"),
+        .TimeLocal => ("Hora local", "Local time"),
+        .TimeUtc => ("Hora UTC", "UTC time"),
+        .TimeHidden => ("Sin horas", "No times"),
+        .Times => ("Horas", "Times"),
+        .Copy => ("Copiar", "Copy"),
+        .Save => ("Guardar", "Save"),
+
+        .Reading => ("Cargando el log…", "Loading the log…"),
+        .Silent => ("Aún no ha escrito nada.", "Nothing written yet."),
+        .NothingMatches => ("Ninguna línea coincide.", "No line matches."),
+        .ShowAll => ("Ver todas", "Show all"),
+        .OneNew => ("1 línea nueva", "1 new line"),
+        .ManyNew => ("{0} líneas nuevas", "{0} new lines"),
+        .GoToEnd => ("Ir al final", "Go to the end"),
+        .Older => ("Ver más antiguas", "Show older ones"),
+        .LineMissing => ("… faltan {0} de esta línea", "… {0} of this line are missing"),
+
+        .OnePod => ("1 pod", "1 pod"),
+        .ManyPods => ("{0} pods", "{0} pods"),
+        .OneLine => ("1 línea", "1 line"),
+        .ManyLines => ("{0} líneas", "{0} lines"),
+        .LinesOf => ("{0} de {1} líneas", "{0} of {1} lines"),
+        .Dropped => ("Se han descartado {0} líneas, las más antiguas", "{0} lines were dropped, the oldest ones"),
+        .LeftOut => ("Hay {0} pods más sin leer: como mucho, {1} a la vez", "{0} more pods are not read: {1} at a time at most"),
+        .OneLeftOut => ("Hay 1 pod más sin leer: como mucho, {1} a la vez", "1 more pod is not read: {1} at a time at most"),
+        .Copied => ("Copiadas {0} líneas", "{0} lines copied"),
+        .OneCopied => ("Copiada 1 línea", "1 line copied"),
+        .Saving => ("Guardando…", "Saving…"),
+        .SavedIn => ("Guardado en {0}", "Saved in {0}"),
+        .NotSaved => ("No se ha podido guardar en {0}", "It could not be saved in {0}"),
+
+        .NoteEnded => ("{0} ha acabado: {1}", "{0} ended: {1}"),
+        .NoteEndedCode => ("{0}, código {1}", "{0}, code {1}"),
+        .NoteRestarted => ("{0} ha vuelto a arrancar", "{0} started again"),
+        .NotePodGone => ("{0} ya no existe", "{0} no longer exists"),
+
+        .NoteMissed => ("{0}: puede faltar lo que escribió en {1} de sus intentos, que ya no se guardan", "{0}: what it wrote in {1} of its attempts may be missing, they are no longer kept"),
+
+        .NoPods => ("No tiene ningún pod ahora. Sus logs saldrán en cuanto haya uno.", "It has no pods now. Its logs will show as soon as there is one."),
+        .Denied => ("No tienes permiso para leer los logs de {0}.", "You are not allowed to read the logs of {0}."),
+        .DeniedButSeen => ("Su estado sí lo puedes ver, en Pods.", "You can see its status, in Pods."),
+        .Creating => ("Creándose todavía: {0}. El log saldrá aquí en cuanto arranque.", "Still being created: {0}. The log will show here as soon as it starts."),
+        .WaitingNoLog => ("Sin log, por no haber arrancado nunca: {0}. {1}", "No log, because it never started: {0}. {1}"),
+        .WaitingAgain => ("A la espera de volver a arrancar: {0}. Lo ya escrito sigue aquí. {1}", "Waiting to start again: {0}. What was written is still here. {1}"),
+        .WrongContainer => ("Sin el contenedor {1}: {0}. Elige otro.", "Without the container {1}: {0}. Choose another one."),
+        .NoPrevious => ("No hay ningún intento anterior de {0}.", "There is no previous attempt of {0}."),
+        .PodGone => ("Pod borrado: {0}. Queda lo que se había leído.", "Pod deleted: {0}. What had been read stays."),
+        .PodGoneEmpty => ("Pod borrado: {0}. No se llegó a leer nada.", "Pod deleted: {0}. Nothing had been read."),
+        .Cut => ("Se ha cortado el log de {0}. Se está volviendo a pedir, y lo leído sigue aquí.", "The log of {0} was cut. It is being asked for again, and what was read is still here."),
+        .Refused => ("El clúster no ha podido dar el log de {0}. {1}", "The cluster could not give the log of {0}. {1}"),
+        .AndOthers => ("{0} y {1} más", "{0} and {1} more"),
+    }
+}
+
+fn say(lang: Lang, key: LogText) -> str {
+    let (es, en) = both_logs(key)
+    match lang {
+        .Es => es,
+        .En => en,
+    }
+}
+
+/// Un número con sus miles separados.
+fn thousands(lang: Lang, n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len {
+        // En español, los de cuatro cifras van seguidos.
+        if i > 0 && (digits.len - i) % 3 == 0 && !(lang == .Es && digits.len == 4) { out.push(if lang == .Es { "." } else { "," }) }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// `1,5 MB`, `320 KB` o `12 bytes`.
+fn size_text(lang: Lang, bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes bytes" }
+    if bytes < 1024 * 1024 { return "${bytes / 1024} KB" }
+    let tenths = bytes * 10 / (1024 * 1024)
+    "${tenths / 10}${if lang == .Es { "," } else { "." }}${tenths % 10} MB"
+}
+
+/// Lo que dice Venule en mitad de un log.
+fn note_line(lang: Lang, note: LogNote, who: str) -> str {
+    match note {
+        .Ended(why, code) => fill(say(lang, .NoteEnded), [who.clone(), fill(say(lang, .NoteEndedCode), [clean(why), "$code"])]),
+        .Restarted => fill(say(lang, .NoteRestarted), [who.clone()]),
+        .PodGone => fill(say(lang, .NotePodGone), [who.clone()]),
+        .Missed(n) => fill(say(lang, .NoteMissed), [who.clone(), "$n"]),
+    }
+}

@@ -1,0 +1,464 @@
+/// Lo que rodea a todas las pantallas: el menú, la cabecera, los avisos de conexión y el
+/// desplegable de namespaces. El buscador está en `finder.blood`.
+namespace venule
+
+/// Por debajo de este ancho, el menú se guarda y sale con un botón.
+const NARROW_W: f32 = 900.0
+const SIDE_W: f32 = 232.0
+const DRAWER_W: f32 = 250.0
+const SIDE_PAD: f32 = 16.0
+const BRAND_H: f32 = 55.0
+/// Lo que ocupa cada entrada del menú.
+const NAV_H: f32 = 32.0
+/// Hueco encima de cada grupo.
+const GROUP_GAP: f32 = 6.0
+const FOOT_H: f32 = 56.0
+/// La cabecera, sin su raya.
+const HEADER_H: f32 = 50.0
+const PICKER_W: f32 = 140.0
+const FIND_MAX_W: f32 = 420.0
+/// Una opción del desplegable, y el margen de este por dentro.
+const OPTION_H: f32 = 32.0
+const MENU_PAD: f32 = 4.0
+
+/// Cómo se reparte una ventana de `w` por `h`.
+@derive(Copy)
+struct Frame {
+    w: f32,
+    h: f32,
+    narrow: bool,
+    /// Lo que ocupa el menú, que estrecho no ocupa nada, y el margen de los lados.
+    side: f32,
+    pad: f32,
+}
+
+fn frame(w: f32, h: f32) -> Frame {
+    let narrow = w < NARROW_W
+    Frame { w, h, narrow, side: if narrow { 0.0 } else { SIDE_W }, pad: page_pad(w) }
+}
+
+/// El margen de los lados de una pantalla, en una ventana de `w`.
+fn page_pad(w: f32) -> f32 { if w < NARROW_W { 12.0 } else { 20.0 } }
+
+/// Dibuja el marco y, dentro, `body`, que recibe el sitio que tiene.
+fn draw_shell(s: State, mut v: ui.View<Msg>, body: |mut ui.View<Msg>, Area| -> ()) {
+    let t = s.theme
+    let f = frame(v.width(), v.height())
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    let notes = shell_notes(s)
+    let texts = [note_text(mut v, t, n, f.w - f.side, f.pad) for n in notes]
+    let height = f.h - HEADER_H - 1.0
+    for n in texts { height -= n.height() }
+    let area = Area { w: f.w - f.side, h: height, pad: f.pad }
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(.Char { ch: 'k' }, ctrl(), Msg.OpenFinder(find_id()))
+        v.row("frame", ui.Box { h: .Fill }) { mut v =>
+            if !f.narrow { draw_side(s, mut v, t, false, f.h) }
+            v.col("main", ui.Box { w: .Fixed(f.w - f.side), h: .Fill }) { mut v =>
+                draw_header(s, mut v, t, f)
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+                for i in 0..notes.len() { draw_note(mut v, t, "note-$i", texts[i], notes[i].ink, f.pad) }
+                v.col("body", ui.Box { h: .Fixed(height) }) { mut v => body(mut v, area) }
+            }
+        }
+        if f.narrow && s.menu_open { draw_drawer(s, mut v, t, f) }
+        if s.latido.choosing { draw_grouping(s, mut v, t, area, f.side, f.h - height) }
+        if s.picker_open { draw_picker(s, mut v, t, f) }
+        if s.operators.links.is_some() { draw_links(s, mut v, t, f, f.h - height) }
+        if s.finder_open { draw_finder(s, mut v, t, f) }
+    }
+}
+
+/// El sitio de una pantalla dentro del marco: ancho, alto y margen de los lados.
+@derive(Copy)
+struct Area {
+    w: f32,
+    h: f32,
+    pad: f32,
+}
+
+/// Control: en Linux, `ui` lo llama `cmd`, como la tecla que hace lo mismo en un Mac.
+fn ctrl() -> ui.Mods { ui.Mods { cmd: true } }
+
+fn main_id() -> ui.Id { ui.key("root").child("frame").child("main") }
+
+fn body_id() -> ui.Id { main_id().child("body") }
+
+/// Dónde se pone el teclado al llegar a una pantalla: en su nombre.
+fn page_id(route: Route) -> ui.Id {
+    if route is .Detail { .. } { return body_id().child("top").child("name").child("page") }
+    body_id().child("head").child("page")
+}
+
+// El menú.
+
+/// El menú de siempre y el que se saca están en sitios distintos.
+fn side_id(drawer: bool) -> ui.Id {
+    if drawer { ui.key("root").child("drawer").child("side") } else { ui.key("root").child("frame").child("side") }
+}
+
+fn nav_id(drawer: bool, title: Text) -> ui.Id { side_id(drawer).child("nav").child(nav_key(title)) }
+
+fn theme_id(drawer: bool) -> ui.Id { side_id(drawer).child("foot").child("top").child("theme") }
+
+fn nav_key(title: Text) -> str { "nav-${std.arena.Ordinal.index(title)}" }
+
+/// Un foco que se ve sobre el granate: el de `ui` es del color del texto de la página.
+fn side_control(t: Theme) -> ui.Style {
+    ui.Style {
+        hover_bg: .Some(t.side_hover),
+        border_w: 2.0,
+        border: .Some(ui.Color.clear()),
+        pressed_border: .Some(t.side_ink),
+    }
+}
+
+/// Las teclas de un control del menú que está en `here`. En el sacado, el tabulador da la vuelta entre
+/// el primero y el último en vez de salirse, y el buscador vuelve al botón que lo sacó.
+fn side_input(e: ui.InputEvent, here: ui.Id, drawer: bool, move enter: Msg) -> ui.Reply<Msg> {
+    if drawer && e.kind is .Key { key: .Tab, .. } {
+        let first = nav_id(true, menu()[0].sections[0].title)
+        if e.mods.shift && here == first { return .Send(Msg.Focus(theme_id(true))) }
+        if !e.mods.shift && here == theme_id(true) { return .Send(Msg.Focus(first)) }
+    }
+    key_input(e, if drawer { menu_button_id() } else { here }, .Some(move enter))
+}
+
+fn draw_side(s: State, mut v: ui.View<Msg>, t: Theme, drawer: bool, h: f32) {
+    let w = if drawer { DRAWER_W } else { SIDE_W }
+    let style = v.style(ui.Style { bg: .Some(t.side) })
+    v.col("side", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
+        let brand = v.style(ui.Style { pad: ui.Insets { left: SIDE_PAD, top: 0.0, right: 0.0, bottom: 0.0 } })
+        v.row("brand", ui.Box { h: .Fixed(BRAND_H), gap: 8.0, align: .Center, style: brand }) { mut v =>
+            draw_icon(mut v, t, "mark", .Brand, 27, .Side)
+            v.text("name", APP_NAME, v.style(ui.Style { font: t.strong(21.0), color: .Some(t.side_ink) }))
+        }
+        v.scroll("nav", ui.Box { h: .Fill }) { mut v => draw_nav(s, mut v, t, drawer) }
+        draw_foot(s, mut v, t, drawer, w)
+    }
+}
+
+fn draw_nav(s: State, mut v: ui.View<Msg>, t: Theme, drawer: bool) {
+    let open = s.route.section().title
+    for group in menu() {
+        let folded = false
+        if group.title is .Some(title) {
+            folded = s.folded.contains(title)
+            draw_group_title(s, mut v, t, title, folded)
+            v.on_input { move e => side_input(e, nav_id(drawer, title), drawer, Msg.Fold(title)) }
+        }
+        if folded { continue }
+        let font = if group.title is .None { t.strong(TEXT_PT) } else { t.font(TEXT_PT) }
+        for section in group.sections {
+            let count = match section.route {
+                .Workloads { kind } => failing_count(s, kind),
+                _ => 0,
+            }
+            draw_section(s, mut v, t, section, font, section.title == open, count)
+            v.on_input { move e => side_input(e, nav_id(drawer, section.title), drawer, Msg.Go(section.route.clone(), .Keys)) }
+        }
+    }
+}
+
+fn draw_group_title(s: State, mut v: ui.View<Msg>, t: Theme, title: Text, folded: bool) {
+    let key = nav_key(title)
+    v.spacer("$key-gap", .Fill, .Fixed(GROUP_GAP))
+    let style = v.style(ui.Style { pad: ui.Insets.xy(SIDE_PAD, 0.0), ..side_control(t) })
+    v.row(key, ui.Box { h: .Fixed(NAV_H), align: .Center, style }) { mut v =>
+        v.on_click(Msg.Fold(title))
+        v.describe(if folded { 0 } else { ui.EXPANDED }, "")
+        v.text("title", tr(s.lang, title), v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.side_muted) }))
+        v.space()
+        draw_icon(mut v, t, "chevron", if folded { .ChevronRight } else { .ChevronDown }, 10, .SideMuted)
+    }
+}
+
+/// Una entrada del menú. `open`: es la pantalla abierta. `count`: cuántas hay rotas; si no hay, no se dice.
+fn draw_section(s: State, mut v: ui.View<Msg>, t: Theme, section: Section, font: ui.Font, open: bool, count: u64) {
+    let look = side_control(t)
+    if open {
+        look.bg = .Some(t.side_on)
+        look.hover_bg = .Some(t.side_on)
+    }
+    let style = v.style(look)
+    v.row(nav_key(section.title), ui.Box { h: .Fixed(NAV_H), align: .Center, style }) { mut v =>
+        v.on_click(Msg.Go(section.route.clone(), .Mouse))
+        let failed = if count == 0 { "" } else { fill(tr(s.lang, .FailingCount), ["$count"]) }
+        v.describe(if open { ui.SELECTED } else { 0 }, failed)
+        let mark = if open { v.style(ui.Style { bg: .Some(rgb(0xffffff)) }) } else { ui.StyleId.none() }
+        v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fill, style: mark })
+        v.spacer("left", .Fixed(SIDE_PAD - 3.0), .Fixed(0.0))
+        draw_icon(mut v, t, "icon", section.icon, 22, if open { .SideOn } else { .Side })
+        v.spacer("gap", .Fixed(10.0), .Fixed(0.0))
+        v.text("title", tr(s.lang, section.title), v.style(ui.Style { font, color: .Some(t.side_ink) }))
+        if count > 0 {
+            v.space()
+            v.text("count", "$count", v.style(ui.Style { font: t.font(SMALL_PT), color: .Some(t.side_muted) }))
+            v.spacer("right", .Fixed(SIDE_PAD), .Fixed(0.0))
+        }
+    }
+}
+
+/// El clúster, de cuándo son los datos y el botón de claro y oscuro.
+fn draw_foot(s: State, mut v: ui.View<Msg>, t: Theme, drawer: bool, w: f32) {
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.side_line) }) })
+    // Al enlace le sobra un poco por los lados, para que el marco del foco no toque las letras.
+    let spare: f32 = 6.0
+    let pad = v.style(ui.Style { pad: ui.Insets { left: SIDE_PAD, top: 6.0, right: SIDE_PAD - spare, bottom: 8.0 } })
+    v.col("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), style: pad }) { mut v =>
+        let small = t.font(13.0)
+        let switch = tr(s.lang, .SwitchTheme)
+        let switch_w = std.f32.ceil(v.measure_text(switch, small))
+        v.row("top", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+            cell(mut v, "cluster", clean(s.cluster), w - 2.0 * SIDE_PAD - switch_w - GAP - spare, small, t.side_ink, .Left)
+            v.space()
+            let look = ui.Style { pad: ui.Insets.xy(spare, 2.0), radius: 3.0, ..side_control(t) }
+            link(mut v, "theme", switch, small, switch_w, t.side_ink, look, .SwitchTheme)
+            v.on_input { move e => side_input(e, theme_id(drawer), drawer, .SwitchTheme) }
+        }
+        let at = s.data_at()
+        let age = if at == 0 { "" } else { data_age(s.lang, at, s.now(), s.utc_offset) }
+        v.row("bottom", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v =>
+            cell(mut v, "age", age, w - 2.0 * SIDE_PAD, small, t.side_muted, .Left)
+        }
+    }
+}
+
+/// Un texto subrayado que se pulsa. `w` es el ancho del texto, sin el margen de `look`.
+fn link(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, w: f32, ink: ui.Color, look: ui.Style, move msg: Msg) {
+    let box = ui.Box { w: .Fixed(w + look.pad.left + look.pad.right), h: .Fixed(20.0 + look.pad.top + look.pad.bottom), style: v.style(look) }
+    v.col(key, box) { mut v =>
+        v.on_click(move msg)
+        v.text_box("text", text, .Fixed(w), .Fixed(18.0), v.style(ui.Style { font, color: .Some(ink) }))
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink.with_alpha(0.6)) }) })
+    }
+}
+
+/// El menú sacado por encima de la pantalla.
+fn draw_drawer(s: State, mut v: ui.View<Msg>, t: Theme, f: Frame) {
+    v.row("drawer", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.ToggleMenu(.Keys))
+        v.key(.Char { ch: 'k' }, ctrl(), Msg.OpenFinder(menu_button_id()))
+        draw_side(s, mut v, t, true, f.h)
+        // Al lado y después del menú, para que el tabulador no empiece por aquí.
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(Msg.ToggleMenu(.Mouse))
+        v.decorative()
+    }
+}
+
+// La cabecera.
+
+fn header_id() -> ui.Id { main_id().child("header") }
+
+fn picker_id() -> ui.Id { header_id().child("picker").child("button") }
+
+fn find_id() -> ui.Id { header_id().child("find").child("button") }
+
+fn menu_button_id() -> ui.Id { header_id().child("menu") }
+
+fn button_style(t: Theme, id: ui.Id) -> ui.Style { ui.Style { hover_bg: .Some(t.sur), ..control_style(t, id) } }
+
+/// Lo que va delante del desplegable: el botón del menú o su nombre. Con el hueco de detrás.
+fn picker_lead(mut v: ui.View<Msg>, s: State, f: Frame) -> f32 {
+    let t = s.theme
+    let text = tr(s.lang, if f.narrow { .Menu } else { .Namespace })
+    let text_w = std.f32.ceil(v.measure_text(text, t.font(TEXT_PT))) + 1.0
+    if f.narrow { text_w + 26.0 + 10.0 } else { text_w + 8.0 }
+}
+
+/// Un botón con algo dibujado a la derecha, que va encima de él y no se pulsa aparte.
+fn decorated_button(
+    mut v: ui.View<Msg>, t: Theme, key: str, id: ui.Id, label: str, ink: ui.Color, w: f32, flags: u8, move msg: Msg,
+    rest: |mut ui.View<Msg>| -> (),
+) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(CONTROL_H) }) { mut v =>
+        v.button_box("button", label, .Fill, .Fill, v.style(ui.Style { color: .Some(ink), ..button_style(t, id) }), move msg)
+        v.describe(flags, "")
+        v.on_input { move e => key_input(e, id, .None) }
+        v.row("rest", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.space()
+            rest(mut v)
+        }
+    }
+}
+
+fn draw_header(s: State, mut v: ui.View<Msg>, t: Theme, f: Frame) {
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(f.pad, 0.0) })
+    let lead = picker_lead(mut v, s, f)
+    v.row("header", ui.Box { h: .Fixed(HEADER_H), align: .Center, style: bar }) { mut v =>
+        if f.narrow {
+            let button = v.style(ui.Style { text_align: .Some(.Center), ..button_style(t, menu_button_id()) })
+            v.button_box("menu", tr(s.lang, .Menu), .Fixed(lead - 10.0), .Fixed(CONTROL_H), button, Msg.ToggleMenu(.Mouse))
+            v.on_input { move e => key_input(e, menu_button_id(), .Some(Msg.ToggleMenu(.Keys))) }
+            v.spacer("menu-gap", .Fixed(10.0), .Fixed(0.0))
+        } else {
+            cell(mut v, "label", tr(s.lang, .Namespace), lead, t.font(TEXT_PT), t.muted, .Left)
+        }
+        let picked = if s.namespace_filter == "" { tr(s.lang, .AllNamespaces) } else { s.namespace_filter.clone() }
+        let name = fit(mut v, picked, t.font(TEXT_PT), PICKER_W - 40.0)
+        let expanded = if s.picker_open { ui.EXPANDED } else { 0 }
+        decorated_button(mut v, t, "picker", picker_id(), name, t.ink, PICKER_W, expanded, Msg.OpenPicker(f.h)) { mut v =>
+            draw_icon(mut v, t, "chevron", .ChevronDown, 10, .Ink)
+        }
+        v.spacer("before", .Fixed(10.0), .Fixed(0.0))
+        v.space()
+        let room = f.w - f.side - 2.0 * f.pad - lead - PICKER_W - 10.0
+        let find_w = if f.narrow { room } else { std.f32.min(room, FIND_MAX_W) }
+        decorated_button(mut v, t, "find", find_id(), tr(s.lang, .Find), t.muted, find_w, 0, Msg.OpenFinder(find_id())) { mut v =>
+            if !f.narrow {
+                v.text("keys", tr(s.lang, .FindKeys), v.style(ui.Style { font: t.mono(SMALL_PT), color: .Some(t.muted) }))
+            }
+        }
+        v.space()
+    }
+}
+
+// Los avisos.
+
+/// Lo que hay que saber en cualquier pantalla: que no hay conexión o sesión, que lo que se ve ya no
+/// se actualiza, y que solo se ve un namespace.
+fn shell_notes(s: State) -> Vec<Note> {
+    let t = s.theme
+    let notes: Vec<Note> = Vec.new()
+    let lists = s.route.lists()
+    let cause = s.outage()
+    // Con una sola lista en pantalla, si falla se dice aquí en cuanto hay datos viejos que enseñar.
+    // Con varias, cada grupo dice lo suyo.
+    if cause is .None && lists.len() == 1 {
+        let info = s.list_info(lists[0])
+        if info.last_ok != 0 { cause = info.error }
+    }
+    if cause is .Some(e) {
+        let at = s.data_at()
+        let age = if at == 0 { "" } else { fill(tr(s.lang, .Stale), [data_age(s.lang, at, s.now(), s.utc_offset)]) }
+        notes.push(Note { what: message(s.lang, e), ink: t.bad, age })
+    }
+    if s.route is .Detail { .. } { return notes }
+    for list in lists {
+        let only = s.list_info(list).only
+        if only == "" { continue }
+        notes.push(Note { what: fill(tr(s.lang, .OnlyNamespace), [clean(only)]), ink: t.muted, age: "" })
+        break
+    }
+    notes.append_move(operator_notes(s))
+    notes
+}
+
+// El desplegable de namespaces.
+
+/// Las opciones del desplegable. La vacía son todos los namespaces.
+fn picker_options(s: State) -> Vec<str> {
+    let options: Vec<str> = [""]
+    options.append_move(namespaces(s))
+    options
+}
+
+/// Alto a la vista de las opciones, en una ventana de alto `h`.
+fn options_height(count: u64, h: f32) -> f32 {
+    std.f32.min(count.to_f32() * OPTION_H, h - HEADER_H - 16.0 - 2.0 * MENU_PAD)
+}
+
+/// Abre el desplegable con el teclado en la opción elegida.
+fn open_picker(s: State, h: f32) -> Msg {
+    let options = picker_options(s)
+    let current: u64 = 0
+    for i in 0..options.len() {
+        if options[i] == s.namespace_filter { current = i }
+    }
+    focus_option(options, current, 0.0, options_height(options.len(), h))
+}
+
+/// Pasa el teclado a la opción `i`.
+fn focus_option(options: Vec<str>, i: u64, scroll: f32, height: f32) -> Msg {
+    Msg.FocusOption(options[i].clone(), reveal(i, OPTION_H, scroll, height))
+}
+
+/// La rueda y las teclas de moverse, sobre la opción `i`.
+fn option_input(e: ui.InputEvent, options: Vec<str>, i: u64, scroll: f32, height: f32) -> ui.Reply<Msg> {
+    if e.kind is .Wheel { dy, .. } {
+        let y = clamp_scroll(scroll + dy, options.len(), OPTION_H, height)
+        return if y == scroll { .Pass } else { .Send(Msg.ScrollPicker(y)) }
+    }
+    // El tabulador da la vuelta entre las opciones.
+    let count = options.len()
+    if e.kind is .Key { key: .Tab, .. } {
+        let to = (i + (if e.mods.shift { count - 1 } else { 1 })) % count
+        return .Send(focus_option(options, to, scroll, height))
+    }
+    match key_target(e.kind, i, count, page_size(OPTION_H, height)) {
+        .Some(to) => .Send(focus_option(options, to, scroll, height)),
+        .None => .Pass,
+    }
+}
+
+fn menu_id() -> ui.Id { ui.key("root").child("menu").child("place").child("panel").child("options") }
+
+fn option_id(name: str) -> ui.Id { menu_id().child(option_key(name)) }
+
+/// Con la barra, la opción vacía también tiene clave.
+fn option_key(name: str) -> str { "/$name" }
+
+/// Una caja que flota sobre la página.
+fn floating(t: Theme) -> ui.Style {
+    ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.line), shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.2 }
+}
+
+/// Las opciones, justo debajo del botón.
+fn draw_picker(s: State, mut v: ui.View<Msg>, t: Theme, f: Frame) {
+    let options = picker_options(s)
+    let count = options.len()
+    let height = options_height(count, f.h)
+    let scroll = clamp_scroll(s.picker_scroll, count, OPTION_H, height)
+    let left = f.side + f.pad + picker_lead(mut v, s, f)
+    // Los nombres largos caben, si la ventana da para ello.
+    let widest = PICKER_W
+    for name in options { widest = std.f32.max(widest, v.measure_text(name, t.font(TEXT_PT)) + 34.0) }
+    let w = std.f32.min(widest, f.w - left - f.pad)
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ClosePicker)
+        v.key(.Char { ch: 'k' }, ctrl(), Msg.OpenFinder(picker_id()))
+        // Si la rueda se ha llevado la opción que tenía el teclado, la flecha abajo o el tabulador
+        // vuelven a entrar.
+        for key in [ui.KeyIn.Down, ui.KeyIn.Tab] {
+            v.key(key, ui.Mods {}, focus_option(options, first_whole(count, OPTION_H, scroll), scroll, height))
+        }
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.ClosePicker)
+        v.decorative()
+
+        let place = ui.Insets { left, top: (HEADER_H + CONTROL_H) / 2.0 + 4.0, right: 0.0, bottom: 0.0 }
+        let panel = v.style(ui.Style { radius: RADIUS, pad: ui.Insets.all(MENU_PAD), ..floating(t) })
+        let clip = v.style(ui.Style { clip_children: true })
+        let at = list_window(count, OPTION_H, scroll, height)
+        v.col("place", ui.Box { pad: place }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), style: panel }) { mut v =>
+                v.list("options", ui.Box { h: .Fixed(height), style: clip }, at) { mut v =>
+                    for i in at.first..at.end { draw_option(s, mut v, t, options, i, w - 2.0 * MENU_PAD, scroll, height) }
+                }
+            }
+        }
+    }
+}
+
+fn draw_option(s: State, mut v: ui.View<Msg>, t: Theme, options: Vec<str>, i: u64, w: f32, scroll: f32, height: f32) {
+    let name = options[i]
+    let chosen = name == s.namespace_filter
+    let font = if chosen { t.strong(TEXT_PT) } else { t.font(TEXT_PT) }
+    let item = v.style(ui.Style {
+        font,
+        pad: ui.Insets.xy(8.0, 5.0),
+        radius: 3.0,
+        bg: .Some(if chosen { t.sur } else { t.bg }),
+        hover_bg: .Some(t.sur),
+        color: .Some(t.ink),
+        // Van pegadas y no dejan sitio al marco de `ui`.
+        border_w: 2.0,
+        border: .Some(ui.Color.clear()),
+        pressed_border: .Some(t.muted),
+    })
+    let label = if name == "" { tr(s.lang, .AllNamespaces) } else { fit(mut v, name, font, w - 16.0) }
+    v.button_box(option_key(name), label, .Fill, .Fixed(OPTION_H), item, Msg.PickNamespace(name.clone()))
+    v.on_input { move e => option_input(e, options, i, scroll, height) }
+}

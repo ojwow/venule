@@ -1,0 +1,310 @@
+/// Tests del mapa de una carga y de cómo se recorre, con la escena de `view_table_tests.blood`.
+namespace venule
+
+/// Con este ancho caben los textos de las cajas también con las letras de los tests, que son más anchas que las de verdad.
+const WIDEST: f32 = 1800.0
+const CRASH: str = "pagos-api-7d4b9c8f6d-x2k9p"
+
+/// Un pod de `pagos-api`; sin `reason`, listo.
+fn pod(name: str, reason: str) -> PodDetail { own_pod(deploy(), name, reason) }
+
+/// La carga `d` recién abierta desde su lista, con su mapa todavía en camino.
+fn opened_with(d: Workload) -> State {
+    let s = on_screen(State.new(), Route.Workloads { kind: d.kind })
+    s.now_ns = std.perf.now_ns()
+    let all: Vec<Workload> = [d.clone(), Workload { name: "otra", health: .Healthy, ..d.clone() }]
+    apply_reply(mut s, Reply.Listed { rows: Rows.Workloads { kind: d.kind, items: all }, at: AT, only: "" })
+    enter(mut s, Route.Detail { kind: d.kind, r#namespace: d.r#namespace.clone(), name: d.name.clone(), tab: .Map }, .None)
+    s.detail.selected = .Some(d.clone())
+    s.detail.request = 1
+    s
+}
+
+fn opened() -> State { opened_with(deploy()) }
+
+fn with_around(d: Workload, around: Around) -> State {
+    let s = opened_with(d)
+    apply_reply(mut s, Reply.GraphReady { request: 1, graph: build_graph(d, around) })
+    s
+}
+
+/// El mapa de `pagos-api` con estos pods, un Service y `hosts` Ingress.
+fn with_map(ps: Vec<PodDetail>, hosts: u64) -> State {
+    let ingresses: Vec<Ingress> = [ingress("ing-$i", "h$i.example.com", ["pagos"]) for i in 0..hosts]
+    with_around(deploy(), Around { pods: ps.clone(), services: [service("pagos", [("app", "pagos-api")])], ingresses })
+}
+
+fn three_pods() -> State { with_map([pod(CRASH, "CrashLoopBackOff"), pod("pod-b", "ImagePullBackOff"), pod("pod-c", "")], 1) }
+
+fn many_pods(count: u64, reason: str) -> Vec<PodDetail> { [pod("pagos-api-abc-${100 + i}", reason) for i in 0..count] }
+
+/// El panel del pod `name` está abierto y han llegado estos eventos.
+fn with_events(move s: State, name: str, move items: Vec<Event>) -> State {
+    s.detail.open = .Some(pod_key(name))
+    s.detail.follow = pod_key(name)
+    s.detail.events_request = 1
+    apply_reply(mut s, Reply.EventsReady { request: 1, items })
+    s
+}
+
+fn event(reason: str, message: str, age: i64) -> Event {
+    Event { reason: reason.clone(), message: message.clone(), at: AT - age }
+}
+
+fn pod_box(name: str) -> ui.Id { box_id(pod_key(name)) }
+
+/// La caja se ve entera dentro de la parte del mapa que está a la vista.
+fn Screen.shows_box(x: Screen, key: str) -> bool {
+    let .Some(r) = x.w.rect_of(box_id(key)) else { return false }
+    let .Some(view) = x.w.rect_of(map_view_id()) else { return false }
+    r.y >= view.y && r.y + r.h <= view.y + view.h && r.x >= view.x && r.x + r.w <= view.x + view.w
+}
+
+/// Los trazos de los lienzos y los que se han perdido por no caber.
+fn Screen.strokes(x: Screen) -> (u32, u32) {
+    let kept: u32 = 0
+    let lost: u32 = 0
+    for r in x.w.slab.v.decl.canvases {
+        kept += r.to - r.from
+        lost += r.dropped
+    }
+    (kept, lost)
+}
+
+test "the boxes say what they are, how they are and, on a broken pod, why" {
+    let text = screen(three_pods(), WIDEST, 800.0).texts()
+    assert text.contains("h0.example.com\nIngress\npagos\nService\n✗\npagos-api\n1/3 listos")
+    assert text.contains("✗\nx2k9p\nCrashLoopBackOff\n✗\nb\nImagePullBackOff\nc\nnodo-1")
+}
+
+test "every column without boxes says so" {
+    let bare = screen(with_around(deploy(), Around {}), WIDEST, 800.0).texts()
+    assert bare.contains("sin Ingress") && bare.contains("sin Service") && bare.contains("faltan 3 por crear")
+    let idle = screen(with_around(Workload { desired: 0, ready: 0, health: .Healthy, ..deploy() }, Around {}), WIDEST, 800.0).texts()
+    assert idle.contains("sin pods") && !idle.contains("por crear")
+    let blind = screen(with_around(deploy(), Around { warnings: [denied(.Services)] }), WIDEST, 800.0).texts()
+    assert blind.contains("sin permiso") && !blind.contains("sin Service") && blind.contains("No tienes permiso para ver Services.")
+    let loading = screen(opened(), WIDEST, 800.0).texts()
+    assert std.text.count(loading, "Cargando…") == 3 && loading.contains("✗\npagos-api\n1/3 listos")
+    let s = opened()
+    s.detail.graph_error = .Some(.Unreachable)
+    let failed = screen(move s, WIDEST, 800.0).texts()
+    assert !failed.contains("Cargando") && failed.contains("sin datos") && failed.contains("El clúster no responde.")
+}
+
+test "every word of the map is in both languages" {
+    let s = with_around(redis_set(), Around { services: [Service { headless: true, ..service("redis-red", [("app", "redis")]) }] })
+    s.lang = .En
+    let text = screen(move s, WIDEST, 800.0).texts()
+    assert text.contains("no Ingress") && text.contains("3 not created yet") && text.contains("1/3 ready")
+    for word in ["Mapa", "sin ", "falta", "listos"] { assert !text.contains(word) }
+}
+
+/// En qué venas del tronco hay un aspa.
+fn Screen.crosses(x: Screen) -> str {
+    let veins = map_view_id().child("content").child("veins")
+    std.text.join(["$i" for i in 0..9u64 if x.has(veins.child("cross-$i"))], " ")
+}
+
+test "a trunk that is cut has its cross, on the service or on the vein" {
+    let around = Around { services: [service("pagos-api", [("app", "pago-api")])], answers: [("pagos-api", .Nothing)], pods: [pod("a", "")] }
+    let x = screen(with_around(deploy(), around), WIDEST, 800.0)
+    assert x.texts().contains("✗\npagos-api\n0 pods") && x.crosses() == ""
+    let down = screen(with_map([pod("a", "Error")], 1), WIDEST, 800.0)
+    assert down.crosses() == "1" && down.texts().contains("Service\n✗\npagos-api\n")
+    assert screen(three_pods(), WIDEST, 800.0).crosses() == ""
+}
+
+// Las venas.
+
+test "a vein that crosses the view is drawn even if both its boxes are out of it" {
+    // Muchos Ingress en una columna y muchos Services en la otra, a mitad de camino.
+    let services: Vec<Service> = [service("s-${10 + i}", [("app", "pagos-api")]) for i in 0..20u64]
+    let ingresses: Vec<Ingress> = [ingress("i-${10 + i}", "a.com", ["s-${29 - i}"]) for i in 0..20u64]
+    let g = build_graph(deploy(), Around { services, ingresses, pods: [pod("a", "")] })
+    let l = layout(g, 664.0, 400.0, 500.0)
+    let m = Map { g, l, w: 664.0 }
+    let drawn = [m.g.veins[c.0] for c in vein_curves(m)]
+    let first = drawn.any { x => m.g.nodes[x.from].key == "ingress/i-10" && m.g.nodes[x.to].key == "service/s-29" }
+    assert !m.shows(0, STEP) && !m.shows(39, STEP) && first
+}
+
+test "a broken vein is dashed as in the prototype, and a whole one is one curve" {
+    let g = three_pods().detail.graph.clone() ?? Graph {}
+    let l = layout(g, 664.0, 599.0, 0.0)
+    let curves = vein_curves(Map { g, l, w: 664.0 })
+    assert curves.len() == 5
+    let broken = [c.1 for c in curves if c.1.flow == .Broken]
+    assert broken.len() == 2
+    // De la carga, en 427, al primer pod, en 471 y 70 más arriba.
+    assert std.f32.abs(broken[0].ax - 427.0) < 0.01 && broken[0].bx == 471.0 && broken[0].ay - broken[0].by == 70.0
+    let dashes = broken[0].dashes(0.0, 599.0)
+    // Una curva de unos 87 puntos, con un trozo cada 9 o algo más.
+    assert dashes.len() >= 8 && dashes.len() <= 10
+    for d in dashes { assert ui.canvas.Pt.dist(d.0, d.1) >= 2.9 && ui.canvas.Pt.dist(d.0, d.1) < 5.0 }
+    let start = broken[0].at(0.0)
+    let end = broken[0].at(1.0)
+    assert start.x == broken[0].ax && start.y == broken[0].ay && end.x == broken[0].bx && end.y == broken[0].by
+}
+
+test "no stroke is lost, however many pods are broken" {
+    for h in [480.0f32, 992.0] {
+        let x = screen(with_map(many_pods(200, "OOMKilled"), 3), 1280.0, h)
+        assert x.strokes().1 == 0 && x.strokes().0 > 30
+        let y = screen(with_map(many_pods(60, ""), 3), 1280.0, h)
+        assert y.strokes().1 == 0 && y.strokes().0 > 30
+    }
+}
+
+test "with the mouse on a pod, only its vein keeps its colour" {
+    let x = screen(three_pods(), 1280.0, 800.0)
+    let .Some(r) = x.w.rect_of(pod_box("pod-c")) else { assert false; return }
+    x.input(.Move { x: r.x + 20.0, y: r.y + 20.0 })
+    assert x.log.s.detail.lit == pod_key("pod-c")
+    let g = x.log.s.detail.graph.clone() ?? Graph {}
+    let t = Theme.of(true)
+    let m = Map { l: layout(g, 664.0, 599.0, 0.0), g, w: 664.0 }
+    let inks = [m.vein_ink(x.log.s, t, i) for i in 0..5u64]
+    // El tronco y la del pod, como estaban; las de los rotos, apagadas.
+    assert inks[0] == t.vein(.Ready) && inks[4] == t.vein(.Ready) && inks[2] == t.line && inks[3] == t.line
+    x.input(.Move { x: 300.0, y: 780.0 })
+    assert x.log.s.detail.lit == ""
+}
+
+// El teclado y el ratón.
+
+test "a click on any box opens its panel" {
+    for key in ["ingress/ing-0", "service/pagos", WORKLOAD_KEY, "pod/pod-b"] {
+        let x = screen(three_pods(), 1280.0, 800.0)
+        x.input(.Activate { id: box_id(key) })
+        assert x.log.sent[0] == Msg.Detail(.Open(key.clone())) && x.log.s.detail.open == .Some(key.clone())
+    }
+}
+
+test "down enters at the pods, and up goes back through every box in reading order" {
+    let x = screen(three_pods(), 1280.0, 800.0)
+    x.input(.Key { key: .Down })
+    assert x.w.eph.focus == pod_box(CRASH)
+    for key in [WORKLOAD_KEY, "service/pagos", "ingress/ing-0"] {
+        x.input(.Key { key: .Up })
+        assert x.w.eph.focus == box_id(key) && x.log.s.detail.at == key
+    }
+    x.input(.Key { key: .End })
+    assert x.w.eph.focus == pod_box("pod-c")
+    x.input(.Key { key: .Home })
+    assert x.w.eph.focus == box_id("ingress/ing-0")
+}
+
+test "the tab key stops at every box in reading order" {
+    let x = screen(three_pods(), 1280.0, 800.0)
+    x.input(.Focus { id: box_id("ingress/ing-0") })
+    for key in ["service/pagos", WORKLOAD_KEY, pod_key(CRASH), "pod/pod-b", "pod/pod-c"] {
+        x.input(.Key { key: .Tab })
+        assert x.w.eph.focus == box_id(key)
+    }
+}
+
+test "left and right go from column to column, and on to the open panel and back" {
+    let x = screen(three_pods(), 1280.0, 800.0)
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.detail.open == .Some("pod/pod-b")
+    x.input(.Key { key: .Right })
+    assert x.w.eph.focus == panel_body_id()
+    x.input(.Key { key: .Left })
+    assert x.w.eph.focus == pod_box("pod-b")
+    for key in [WORKLOAD_KEY, "service/pagos", "ingress/ing-0", "ingress/ing-0"] {
+        x.input(.Key { key: .Left })
+        assert x.w.eph.focus == box_id(key)
+    }
+    for key in ["service/pagos", WORKLOAD_KEY, "pod/pod-b"] {
+        x.input(.Key { key: .Right })
+        assert x.w.eph.focus == box_id(key)
+    }
+    assert x.log.s.route is .Detail { tab: .Map, .. }
+}
+
+test "the keyboard reaches every pod and the map follows" {
+    let x = screen(with_map(many_pods(60, "OOMKilled"), 1), 1100.0, 500.0)
+    for i in 0..60u64 {
+        x.input(.Key { key: .Down })
+        assert x.w.eph.focus == pod_box("pagos-api-abc-${100 + i}")
+        assert x.shows_box("pod/pagos-api-abc-${100 + i}") && x.shows_box(WORKLOAD_KEY)
+    }
+    x.input(.Key { key: .Home })
+    x.input(.Key { key: .End })
+    x.input(.Key { key: .Enter })
+    assert x.log.sent[x.log.sent.len() - 1] == Msg.Detail(.Open("pod/pagos-api-abc-159"))
+}
+
+test "the wheel moves the pods, and no further than the end" {
+    let x = screen(with_map(many_pods(30, ""), 1), 1280.0, 600.0)
+    let .Some(before) = x.w.rect_of(pod_box("pagos-api-abc-101")) else { assert false; return }
+    x.input(.Wheel { x: before.x + 5.0, y: before.y + 60.0, dy: 40.0 })
+    let .Some(after) = x.w.rect_of(pod_box("pagos-api-abc-101")) else { assert false; return }
+    assert after.y == before.y - 40.0
+    let .Some(center) = x.w.rect_of(box_id(WORKLOAD_KEY)) else { assert false; return }
+    x.input(.Wheel { x: before.x + 5.0, y: before.y + 60.0, dy: 100000.0 })
+    assert x.shows_box("pod/pagos-api-abc-129")
+    let .Some(still) = x.w.rect_of(box_id(WORKLOAD_KEY)) else { assert false; return }
+    assert still.y == center.y
+}
+
+test "an open pod stays in sight, whatever the window and wherever it goes" {
+    let sizes: Vec<(f32, f32)> = [(1280.0, 800.0), (1081.0, 500.0), (1080.0, 600.0), (640.0, 520.0)]
+    for size in sizes {
+        for name in ["pagos-api-abc-100", "pagos-api-abc-119"] {
+            let x = screen(with_events(with_map(many_pods(20, "OOMKilled"), 1), name, Vec.new()), size.0, size.1)
+            assert x.shows_box(pod_key(name))
+            let .Some(panel) = x.w.rect_of(panel_id()) else { assert false; return }
+            let .Some(view) = x.w.rect_of(map_view_id()) else { assert false; return }
+            assert panel.x + panel.w <= size.0 && panel.y + panel.h <= size.1
+            if size.0 > 1080.0 { assert panel.x >= view.x + view.w } else { assert panel.y >= view.y + view.h }
+        }
+    }
+    // Se arregla y pasa a ser el último de la lista.
+    let x = screen(with_events(with_map(many_pods(20, "OOMKilled"), 1), "pagos-api-abc-100", Vec.new()), 1280.0, 600.0)
+    let fixed = many_pods(20, "OOMKilled")
+    fixed[0] = pod("pagos-api-abc-100", "")
+    apply_reply(mut x.log.s, Reply.GraphReady { request: 1, graph: build_graph(deploy(), Around { pods: fixed }) })
+    x.show()
+    assert x.shows_box("pod/pagos-api-abc-100")
+}
+
+test "the open box is marked, and only that one" {
+    let x = screen(with_events(three_pods(), "pod-b", Vec.new()), 1280.0, 800.0)
+    let d = x.w.slab.v.decl
+    for key in ["ingress/ing-0", "service/pagos", WORKLOAD_KEY, pod_key(CRASH), "pod/pod-b", "pod/pod-c"] {
+        let .Some(node) = d.find(box_id(key)) else { assert false; return }
+        let style = d.styles[d.style[node.to_u64()].to_u64()]
+        assert style.border == .Some(if key == "pod/pod-b" { Theme.of(true).ink } else { Theme.of(true).line })
+    }
+}
+
+test "opening and closing a panel does not move the boxes" {
+    let x = screen(three_pods(), 1280.0, 800.0)
+    let .Some(before) = x.w.rect_of(pod_box("pod-b")) else { assert false; return }
+    x.input(.Activate { id: pod_box("pod-b") })
+    let .Some(open) = x.w.rect_of(pod_box("pod-b")) else { assert false; return }
+    assert open.x == before.x && open.y == before.y && open.w == before.w
+}
+
+test "when the box under the keyboard goes away, the keyboard goes to the one that takes its place" {
+    let x = screen(three_pods(), 1280.0, 800.0)
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    assert x.w.eph.focus == pod_box("pod-b")
+    x.replaced([pod(CRASH, "CrashLoopBackOff"), pod("pod-c", "")])
+    assert x.w.eph.focus == pod_box("pod-c") && x.log.s.detail.at == "pod/pod-c"
+    // Con el teclado en otro sitio no se toca.
+    x.input(.Focus { id: tab_id(.Latido) })
+    x.replaced([pod(CRASH, "CrashLoopBackOff")])
+    assert x.w.eph.focus == tab_id(.Latido)
+}
+
+/// Llega otro mapa con estos pods, en un tick.
+fn Screen.replaced(mut x: Screen, pods: Vec<PodDetail>) {
+    let around = Around { pods: pods.clone(), services: [service("pagos", [("app", "pagos-api")])], ingresses: [ingress("ing-0", "h0.example.com", ["pagos"])] }
+    x.gets(Reply.GraphReady { request: 1, graph: build_graph(deploy(), around) })
+}

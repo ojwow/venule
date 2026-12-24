@@ -1,0 +1,222 @@
+/// La sección Eventos en pantalla: las columnas, lo que dice cada fila y la línea de los filtros. La tabla es la de todas
+/// las listas (`view_table.blood`).
+namespace venule
+
+/// La línea de los filtros, debajo del título.
+const EVENTS_BAR_H: f32 = 36.0
+/// Los objetos de un grupo que se nombran al desplegarlo.
+const MAX_NAMED: u64 = 20
+
+/// En una ventana estrecha, del tipo queda solo su icono.
+fn event_columns(area: Area) -> Vec<Column> {
+    let roomy = is_wide(area)
+    [
+        Column { title: .EventType, min: if roomy { 90.0 } else { 34.0 } },
+        Column { title: .Reason, min: 104.0, share: 1.0 },
+        Column { title: .Object, min: 110.0, share: 2.0 },
+        Column { title: .Namespace, min: 92.0, share: 0.2, drop: 2 },
+        Column { title: .Message, min: 126.0, share: 8.0 },
+        Column { title: .Times, min: 50.0, align: .Right, big_first: true },
+        Column { title: .FirstSeen, min: 98.0, drop: 1 },
+        Column { title: .LastSeen, min: 98.0 },
+    ]
+}
+
+/// Lo que se lee en la columna del objeto: su nombre o, si son varios pods de una carga, el de ella y cuántos son.
+fn event_object(lang: Lang, g: EventGroup) -> str {
+    if g.names.len() > 1 && g.owner is .Some(o) { return "${clean(o.name)}, ${fill(tr(lang, .PodCount), ["${g.names.len()}"])}" }
+    clean(g.object)
+}
+
+/// Todos los objetos de un grupo, con su tipo.
+fn event_names(lang: Lang, g: EventGroup) -> str {
+    let shown = std.text.join([clean(g.names[i]) for i in 0..std.num.min(g.names.len(), MAX_NAMED)], ", ")
+    let all = if g.names.len() > MAX_NAMED { fill(tr(lang, .AndMore), [shown, "${g.names.len() - MAX_NAMED}"]) } else { shown }
+    "${clean(g.object_kind)} $all".trim()
+}
+
+fn event_ink(t: Theme, g: EventGroup, ink: ui.Color) -> ui.Color { if g.gone { t.muted } else { ink } }
+
+impl TableRow for EventGroup {
+    fn place(r: Self) -> str { r.r#namespace.clone() }
+    /// No es su nombre, que no tiene, sino con qué se distingue de los demás.
+    fn name(r: Self) -> str { name_of(r.key) }
+    fn state(r: Self) -> Health { if r.is_warning() { .Broken } else { .Healthy } }
+    fn image(r: Self) -> str {
+        let owner = r.owner ?? Owner {}
+        "${r.word} ${r.reason} ${r.object_kind} ${std.text.join(r.names, " ")} ${owner.name} ${r.message}"
+    }
+    fn wide_text(r: Self, column: Text) -> str {
+        match column {
+            .Reason => clean(r.reason),
+            // Sin saber el idioma: la palabra de los pods es la misma en los dos.
+            .Object => if r.names.len() > 1 && r.owner is .Some(o) { "${clean(o.name)}, ${r.names.len()} pods" } else { clean(r.object) },
+            _ => "",
+        }
+    }
+    fn own_order(r: Self) -> SortKey { SortKey.Number((if r.is_warning() { 0 } else { 1_000_000_000_000 }) - r.at) }
+    fn sort_key(r: Self, column: Text, _now: i64) -> SortKey {
+        match column {
+            .EventType => SortKey.Words(if r.is_warning() { "" } else { r.word.clone() }),
+            .Reason => SortKey.Words(r.reason.clone()),
+            .Object => SortKey.Words(if r.names.len() > 1 && r.owner is .Some(o) { o.name.clone() } else { r.object.clone() }),
+            .Namespace => if r.object_ns == "" { .Unknown } else { SortKey.Words(r.object_ns.clone()) },
+            .Message => SortKey.Words(r.message.clone()),
+            .Times => SortKey.Number(r.count.to_i64()),
+            .FirstSeen => age_key(.Some(r.first)),
+            _ => age_key(.Some(r.at)),
+        }
+    }
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color) {
+        let t = s.theme
+        let own = event_ink(t, r, ink)
+        match column {
+            .EventType => draw_event_type(mut v, t, key, r, w, own),
+            .Reason => cell(mut v, key, clean(r.reason), w, t.strong(TEXT_PT), own, .Left),
+            .Object => draw_event_object(s, mut v, t, key, r, w, own),
+            .Namespace => text_cell(mut v, t, key, clean(r.object_ns), w, own, .Left),
+            .Message => text_cell(mut v, t, key, fit_start(mut v, clean(r.message), t.font(TEXT_PT), w), w, own, .Left),
+            .Times => text_cell(mut v, t, key, "${r.count}", w, own, .Right),
+            .FirstSeen => text_cell(mut v, t, key, ago_text(s, .Some(r.first)), w, own, .Left),
+            _ => text_cell(mut v, t, key, ago_text(s, .Some(r.at)), w, own, .Left),
+        }
+    }
+    fn fields(r: Self, s: State) -> Vec<Field> {
+        let out: Vec<Field> = Vec.new()
+        if r.gone { out.push(Field { name: tr(s.lang, .Status), value: tr(s.lang, .EventGone) }) }
+        out.push(Field { name: tr(s.lang, .Message), value: clean(r.message) })
+        out.push(Field { name: tr(s.lang, .EventType), value: clean(r.word) })
+        out.push(Field { name: tr(s.lang, .Object), value: event_names(s.lang, r) })
+        if r.owner is .Some(o) && o.name != "" { out.push(Field { name: tr(s.lang, .Owner), value: clean("${o.kind} ${o.name}") }) }
+        out.push(Field { name: tr(s.lang, .Namespace), value: clean(r.object_ns) })
+        out.push(Field { name: tr(s.lang, .Times), value: "${r.count}" })
+        out.push(Field { name: tr(s.lang, .FirstSeen), value: ago_text(s, .Some(r.first)) })
+        out.push(Field { name: tr(s.lang, .LastSeen), value: ago_text(s, .Some(r.at)) })
+        out
+    }
+}
+
+/// Letras de un mensaje que pueden caber en una celda, por ancha que sea.
+const CELL_CHARS: u64 = 400
+
+/// `text`, cortado por el final si no cabe: de un mensaje, lo primero es lo que dice qué pasa.
+fn fit_start(mut v: ui.View<Msg>, text: str, font: ui.Font, w: f32) -> str {
+    let (end, chars) = char_start(text, CELL_CHARS)
+    let whole = end == text.len
+    if whole && v.measure_text(text, font) <= w { return text.clone() }
+    // El corte más largo que cabe con sus puntos.
+    let fits: u64 = 0
+    let over = chars + 1
+    while fits + 1 < over {
+        let mid = (fits + over) / 2
+        if v.measure_text("${text[0..char_start(text, mid).0]}…", font) <= w { fits = mid } else { over = mid }
+    }
+    "${text[0..char_start(text, fits).0].trim()}…"
+}
+
+/// Un aviso lleva su icono y su palabra; con poco sitio, solo el icono.
+fn draw_event_type(mut v: ui.View<Msg>, t: Theme, key: str, g: EventGroup, w: f32, ink: ui.Color) {
+    let word = clean(g.word)
+    v.row(key, ui.Box { w: .Fixed(w), gap: 6.0, align: .Center }) { mut v =>
+        if g.is_warning() { draw_icon(mut v, t, "icon", .Alert, 15, if g.gone { .Muted } else { .Mid }) } else { v.spacer("icon", .Fixed(16.0), .Fixed(16.0)) }
+        if w > 60.0 { cell(mut v, "word", word, w - 22.0, t.font(TEXT_PT), if g.is_warning() && !g.gone { t.mid } else { ink }, .Left) }
+    }
+    v.describe(0, word)
+}
+
+/// El objeto, subrayado si se puede ir a él.
+fn draw_event_object(s: State, mut v: ui.View<Msg>, t: Theme, key: str, g: EventGroup, w: f32, ink: ui.Color) {
+    let font = t.font(TEXT_PT)
+    let text = event_object(s.lang, g)
+    let shown = fit(mut v, if text == "" { "-" } else { text }, font, w)
+    let line = event_route(s, g) is .Some(_)
+    let text_w = std.f32.min(text_width(mut v, shown, font), w)
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        v.text_box("text", shown, .Fixed(w), .Hug, v.style(ui.Style { font, color: .Some(ink) }))
+        if line { v.rect("line", ui.Box { w: .Fixed(text_w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.muted) }) }) }
+    }
+}
+
+/// Entre qué puntos de su fila está el enlace del objeto; nada si no lleva a ningún sitio.
+fn event_link(s: State, g: EventGroup, columns: Vec<Column>, widths: Vec<f32>, lead: f32) -> (f32, f32) {
+    if event_route(s, g) is .None { return (0.0, 0.0) }
+    let x = lead
+    for i in 0..columns.len() {
+        if widths[i] == 0.0 { continue }
+        if columns[i].title == .Object { return (x, x + widths[i]) }
+        x += widths[i] + columns[i].gap()
+    }
+    (0.0, 0.0)
+}
+
+// La línea de los filtros.
+
+fn events_bar_id() -> ui.Id { body_id().child("events-bar") }
+
+fn event_kind_id(kind: EventKind) -> ui.Id { events_bar_id().child(event_kind_key(kind)) }
+
+fn event_kind_key(kind: EventKind) -> str { "kind-${index_in(EVENT_KINDS, kind) ?? 0}" }
+
+/// Los tipos de Kubernetes no se traducen.
+fn event_kind_text(lang: Lang, kind: EventKind) -> str {
+    match kind {
+        .All => tr(lang, .All),
+        .Warning => "Warning",
+        .Normal => "Normal",
+    }
+}
+
+fn see_all_id() -> ui.Id { events_bar_id().child("all") }
+
+/// Qué falta saber de lo que se ve: que hay más, de qué pods no se sabe la carga o desde cuándo hay eventos.
+fn events_note(s: State) -> str {
+    let e = s.events
+    if e.more { return fill(tr(s.lang, .TooManyEvents), ["$EVENT_LIMIT"]) }
+    if e.only is .Some(_) && e.unowned > 0 { return fill(tr(s.lang, .Unowned), ["${e.unowned}"]) }
+    if e.oldest == 0 { "" } else { fill(tr(s.lang, .OldestEvent), [ago(s.lang, e.oldest, s.now())]) }
+}
+
+/// De qué tipo se ven, si son de una sola carga y, a la derecha, lo que haya que saber.
+fn draw_events_bar(s: State, mut v: ui.View<Msg>, t: Theme, area: Area) {
+    let font = t.font(TEXT_PT)
+    let room = area.w - 2.0 * area.pad
+    v.row("events-bar", ui.Box { h: .Fixed(EVENTS_BAR_H), pad: ui.Insets { left: area.pad, top: 0.0, right: area.pad, bottom: EVENTS_BAR_H - TITLE_H }, gap: 4.0, align: .Center }) { mut v =>
+        for i in 0..EVENT_KINDS.len {
+            let kind = EVENT_KINDS[i]
+            let on = kind == s.events.kind
+            let id = event_kind_id(kind)
+            // Pulsar el que está puesto lo quita.
+            let msg = Msg.Events(.Kind(if on { .All } else { kind }))
+            let text = "${event_kind_text(s.lang, kind)} ${s.events.counts[i]}"
+            let icon: f32 = if kind == .Warning { 22.0 } else { 0.0 }
+            let look = ui.Style { radius: RADIUS, hover_bg: .Some(t.sur), focus_for: id }
+            if on { look.bg = .Some(t.sur) }
+            let w = icon + text_width(mut v, text, font)
+            v.row(event_kind_key(kind), ui.Box { w: .Fixed(w + 20.0), h: .Fixed(TITLE_H), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(look) }) { mut v =>
+                v.on_click(msg.clone())
+                v.describe(if on { ui.SELECTED } else { 0 }, "")
+                if kind == .Warning {
+                    draw_icon(mut v, t, "icon", .Alert, 15, .Mid)
+                    v.spacer("gap", .Fixed(6.0), .Fixed(0.0))
+                }
+                v.text("text", text, v.style(ui.Style { font, color: .Some(if on { t.ink } else { t.muted }) }))
+            }
+            v.on_input { move e => key_input(e, id, .Some(msg.clone())) }
+            room -= w + 24.0
+        }
+        if s.events.only is .Some(w) {
+            let undo = tr(s.lang, .SeeAll)
+            let undo_w = text_width(mut v, undo, font)
+            let label = fit(mut v, fill(tr(s.lang, .OnlyOf), [clean(w.name)]), t.strong(TEXT_PT), std.f32.max(room - undo_w - 30.0, 60.0))
+            let label_w = text_width(mut v, label, t.strong(TEXT_PT))
+            v.spacer("only-gap", .Fixed(8.0), .Fixed(0.0))
+            v.text_box("only", label, .Fixed(label_w), .Hug, v.style(ui.Style { font: t.strong(TEXT_PT), color: .Some(t.ink) }))
+            v.spacer("all-gap", .Fixed(4.0), .Fixed(0.0))
+            link(mut v, "all", undo, font, undo_w, t.muted, ui.Style { radius: 3.0, focus_for: see_all_id() }, Msg.Events(.OfAll))
+            v.on_input { move e => key_input(e, see_all_id(), .None) }
+            room -= label_w + undo_w + 24.0
+        }
+        v.space()
+        if room > 120.0 { cell(mut v, "note", events_note(s), room - 8.0, t.font(SMALL_PT), if s.events.more { t.mid } else { t.muted }, .Right) }
+    }
+}

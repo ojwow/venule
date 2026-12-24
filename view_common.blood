@@ -1,0 +1,255 @@
+/// Lo que comparten las pantallas.
+namespace venule
+
+const MIN_W: f32 = 640.0
+const GAP: f32 = 12.0
+const BANNER_H: f32 = 36.0
+/// Lo que crece un aviso con cada línea de más.
+const NOTE_LINE_H: f32 = 21.0
+/// Los nombres de las columnas de una lista.
+const COLUMNS_H: f32 = 34.0
+const CONTROL_H: f32 = 32.0
+/// El título de una pantalla, con su margen por arriba y por abajo.
+const TITLE_TOP: f32 = 18.0
+const TITLE_H: f32 = 32.0
+const TITLE_GAP: f32 = 14.0
+
+/// Un texto del clúster en una sola línea: los saltos, los caracteres de control y los que
+/// cambian el sentido de la escritura pasan a ser un espacio.
+fn clean(text: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < text.len {
+        let skip = unprintable(text, i)
+        if skip == 0 {
+            out.push(std.text.byte(text, i))
+            i += 1
+        } else {
+            if out.len() > 0 && out[out.len() - 1] != 32 { out.push(32) }
+            i += skip
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
+
+/// Cuántos bytes ocupa lo que haya en `i` si no se puede dibujar o es un espacio; si no, 0.
+fn unprintable(text: str, i: u64) -> u64 {
+    let a = std.text.byte(text, i)
+    if a <= 32 || a == 127 { return 1 }
+    let b: u8 = if i + 1 < text.len { std.text.byte(text, i + 1) } else { 0 }
+    let c: u8 = if i + 2 < text.len { std.text.byte(text, i + 2) } else { 0 }
+    // U+0080 a U+009F.
+    if a == 0xC2 && b < 0xA0 { return 2 }
+    // U+200B a U+200F, U+2028 a U+202E y U+2060 a U+206F.
+    if a == 0xE2 && b == 0x80 && ((c >= 0x8B && c <= 0x8F) || (c >= 0xA8 && c <= 0xAE)) { return 3 }
+    if a == 0xE2 && b == 0x81 && c >= 0xA0 && c <= 0xAF { return 3 }
+    // U+FEFF.
+    if a == 0xEF && b == 0xBB && c == 0xBF { return 3 }
+    0
+}
+
+/// `text`, acortado por el centro si no cabe en `w`.
+fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, w: f32) -> str {
+    fit_by(text, w) { s => v.measure_text(s, font) }
+}
+
+/// Lo mismo con cualquier forma de medir. Lo que devuelve cabe siempre: cada intento quita al
+/// menos una letra, y el texto vacío no ocupa.
+fn fit_by(text: str, w: f32, measure: |str| -> f32) -> str {
+    let out = text.clone()
+    let chars = char_start(text, text.len).1.to_u32()
+    loop {
+        let full = measure(out)
+        if full <= w || chars == 0 { return out }
+        // Lo que cabría si todas las letras midieran lo que la media.
+        chars = std.num.min((chars.to_f32() * w / full * 0.95).to_u32(), chars - 1)
+        out = shorten(text, chars)
+    }
+}
+
+/// Texto de una línea en un ancho fijo.
+fn cell(mut v: ui.View<Msg>, key: str, text: str, w: f32, font: ui.Font, color: ui.Color, align: ui.TextAlign) {
+    let style = v.style(ui.Style { font, text_align: .Some(align), color: .Some(color) })
+    let shown = fit(mut v, text, font, w)
+    v.text_box(key, shown, .Fixed(w), .Hug, style)
+}
+
+/// Texto que ocupa las líneas que haga falta.
+fn paragraph(mut v: ui.View<Msg>, key: str, text: str, w: f32, face: u8, ink: ui.Color) {
+    let style = v.style(ui.Style { font: ui.Font.sized(TEXT_PT, face), color: .Some(ink) })
+    v.text_box(key, text, .Fixed(w), .Hug, style)
+}
+
+/// Filas que se dibujan de más por arriba y por abajo.
+const OVERSCAN: u64 = 2
+
+/// Qué filas se dibujan, de `count` de alto `item_h`, con la lista subida `scroll` y `height`
+/// a la vista.
+fn list_window(count: u64, item_h: f32, scroll: f32, height: f32) -> ui.ListAt {
+    if count == 0 { return ui.ListAt.none() }
+    let anchor = std.num.min((scroll / item_h).to_u64(), count - 1)
+    let shown = (height / item_h).to_u64() + 2
+    ui.ListAt {
+        first: if anchor > OVERSCAN { anchor - OVERSCAN } else { 0 },
+        end: std.num.min(anchor + shown + OVERSCAN, count),
+        anchor,
+        top: anchor.to_f32() * item_h - scroll,
+        sticky: .None,
+        count,
+    }
+}
+
+/// La primera fila que se ve entera.
+fn first_whole(count: u64, item_h: f32, scroll: f32) -> u64 {
+    std.num.min(std.f32.ceil(scroll / item_h).to_u64(), count - 1)
+}
+
+fn clamp_scroll(y: f32, count: u64, item_h: f32, height: f32) -> f32 {
+    std.f32.clamp(y, 0.0, std.f32.max(count.to_f32() * item_h - height, 0.0))
+}
+
+/// Cuánto subir la lista, moviéndola lo justo, para que la fila `i` se vea entera.
+fn reveal(i: u64, item_h: f32, scroll: f32, height: f32) -> f32 {
+    let top = i.to_f32() * item_h
+    std.f32.max(std.f32.min(scroll, top), top + item_h - height)
+}
+
+/// La fila a la que se va desde la `i` con una tecla de moverse, de `count` y de `page` en página.
+fn key_target(kind: ui.InputKind, i: u64, count: u64, page: u64) -> Option<u64> {
+    let to = match kind {
+        .Key { key: .Down, .. } => i + 1,
+        .Key { key: .Up, .. } => if i == 0 { 0 } else { i - 1 },
+        .Key { key: .PageDown, .. } => i + page,
+        .Key { key: .PageUp, .. } => if i < page { 0 } else { i - page },
+        .Key { key: .Home, .. } => 0,
+        .Key { key: .End, .. } => count - 1,
+        _ => return .None,
+    }
+    .Some(std.num.min(to, count - 1))
+}
+
+fn page_size(item_h: f32, height: f32) -> u64 { std.num.max((height / item_h).to_u64(), 1) }
+
+/// Los botones y campos. `id` es el suyo: sin decirlo, `ui` no dibuja el marco del foco.
+fn control_style(t: Theme, id: ui.Id) -> ui.Style {
+    ui.Style {
+        focus_for: id,
+        font: t.font(TEXT_PT),
+        pad: ui.Insets.xy(10.0, 6.0),
+        radius: RADIUS,
+        border_w: 1.0,
+        border: .Some(t.line),
+        bg: .Some(t.bg),
+        color: .Some(t.ink),
+    }
+}
+
+/// Una franja de aviso: qué pasa y, si hace falta, de cuándo son los datos.
+struct Note {
+    what: str,
+    ink: ui.Color,
+    age: str,
+}
+
+/// Un aviso repartido en líneas. `age` va a la derecha de la única línea o, si no cabe, debajo.
+struct NoteText {
+    lines: Vec<str>,
+    age: str,
+    beside: bool,
+}
+
+/// Cómo queda un aviso en una ventana de `w`. Un aviso nunca se recorta: ocupa más líneas.
+fn note_text(mut v: ui.View<Msg>, t: Theme, n: Note, w: f32, pad: f32) -> NoteText {
+    let room = w - 2.0 * pad
+    let age_w = if n.age == "" { 0.0 } else { v.measure_text(n.age, t.font(TEXT_PT)) + GAP }
+    let beside = v.measure_text(n.what, t.strong(TEXT_PT)) + age_w <= room
+    let lines: Vec<str> = if beside { [n.what.clone()] } else { wrap(n.what, room) { s => v.measure_text(s, t.strong(TEXT_PT)) } }
+    NoteText { lines, age: n.age.clone(), beside }
+}
+
+fn NoteText.height(n: NoteText) -> f32 {
+    let below = !n.beside && n.age != ""
+    let count = n.lines.len() + if below { 1 } else { 0 }
+    BANNER_H + (count - 1).to_f32() * NOTE_LINE_H
+}
+
+/// Parte `text` por los espacios en líneas que no pasan de `w`. Una palabra que no cabe se acorta.
+/// Mide cada palabra por separado, así que lo que se mide no depende de cómo queden las líneas.
+fn wrap(text: str, w: f32, measure: |str| -> f32) -> Vec<str> {
+    let space = measure(" ")
+    let lines: Vec<str> = Vec.new()
+    let line = ""
+    let used: f32 = 0.0
+    for word in std.text.split(text, " ") {
+        if word == "" { continue }
+        let part = fit_by(word, w, measure)
+        let part_w = measure(part)
+        if line != "" && used + space + part_w > w {
+            lines.push(line)
+            line = ""
+            used = 0.0
+        }
+        if line != "" {
+            line.push(" ")
+            used += space
+        }
+        line.push(part)
+        used += part_w
+    }
+    if line != "" { lines.push(line) }
+    lines
+}
+
+fn draw_note(mut v: ui.View<Msg>, t: Theme, key: str, n: NoteText, ink: ui.Color, pad: f32) {
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(pad, 0.0), bg: .Some(t.sur) })
+    let strong = v.style(ui.Style { font: t.strong(TEXT_PT), color: .Some(ink) })
+    let quiet = v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.ink) })
+    v.row(key, ui.Box { h: .Fixed(n.height()), gap: GAP, align: .Center, style: bar }) { mut v =>
+        v.col("text", ui.Box {}) { mut v =>
+            for i in 0..n.lines.len() { v.text_box("what-$i", n.lines[i], .Hug, .Fixed(NOTE_LINE_H), strong) }
+            if !n.beside && n.age != "" { v.text_box("age", n.age, .Hug, .Fixed(NOTE_LINE_H), quiet) }
+        }
+        if n.beside && n.age != "" { v.text("age", n.age, quiet) }
+    }
+}
+
+/// El icono y el nombre de una pantalla. Ahí va el teclado al llegar a ella.
+fn draw_page_name(mut v: ui.View<Msg>, t: Theme, id: ui.Id, icon: IconKind, title: str, w: ui.Sizing) {
+    draw_name_box(mut v, t, id, icon, title, w)
+    v.on_input { move e => key_input(e, id, .None) }
+}
+
+/// Lo mismo, sin sus teclas.
+fn draw_name_box(mut v: ui.View<Msg>, t: Theme, id: ui.Id, icon: IconKind, title: str, w: ui.Sizing) {
+    v.row("page", ui.Box { w: .Hug, h: .Fixed(TITLE_H), align: .Center, style: v.style(ui.Style { radius: 3.0, focus_for: id }) }) { mut v =>
+        draw_icon(mut v, t, "icon", icon, 26, .Own)
+        v.spacer("gap", .Fixed(10.0), .Fixed(0.0))
+        v.text_box("title", title, w, .Hug, v.style(ui.Style { font: t.strong(TITLE_PT), color: .Some(t.ink) }))
+    }
+}
+
+/// Las teclas de un control: Control y K abren el buscador, que al cerrarse vuelve a `here`, e Intro o
+/// espacio envían `enter`, si lo hay.
+fn key_input(e: ui.InputEvent, here: ui.Id, move enter: Option<Msg>) -> ui.Reply<Msg> {
+    let .Key { key, .. } = e.kind else { return .Pass }
+    if key is .Char { ch: 'k' } && e.mods == ctrl() { return .Send(Msg.OpenFinder(here)) }
+    if (key is .Enter | .Space) && e.mods == (ui.Mods {}) && enter is .Some(msg) { return .Send(msg.clone()) }
+    .Pass
+}
+
+/// El icono y el título de una pantalla, y lo que haya a su derecha. Deja `TITLE_GAP` por debajo.
+fn draw_title(mut v: ui.View<Msg>, t: Theme, pad: f32, icon: IconKind, title: str, rest: |mut ui.View<Msg>| -> ()) {
+    let place = ui.Insets { left: pad, top: TITLE_TOP, right: pad, bottom: TITLE_GAP }
+    v.row("head", ui.Box { h: .Fixed(TITLE_TOP + TITLE_H + TITLE_GAP), align: .Center, pad: place }) { mut v =>
+        draw_page_name(mut v, t, body_id().child("head").child("page"), icon, title, .Hug)
+        rest(mut v)
+    }
+}
+
+/// Lo que se dice donde aún no hay nada que enseñar.
+fn draw_empty(mut v: ui.View<Msg>, t: Theme, area: Area, text: str) {
+    let style = v.style(ui.Style { font: t.font(TEXT_PT), color: .Some(t.muted) })
+    v.col("empty", ui.Box { h: .Fill, pad: ui.Insets.xy(area.pad, 4.0) }) { mut v =>
+        v.text_box("text", text, .Fixed(area.w - 2.0 * area.pad), .Hug, style)
+    }
+}

@@ -1,0 +1,129 @@
+/// El buscador de `Ctrl+K`: lleva a cualquier sección y a cualquier carga sin soltar el teclado.
+namespace venule
+
+const FINDER_W: f32 = 520.0
+const FINDER_FIELD_H: f32 = 46.0
+const FOUND_H: f32 = 38.0
+/// Lo que se ve de los resultados, y su margen por arriba y por abajo.
+const FOUND_MAX_H: f32 = 304.0
+const FOUND_PAD: f32 = 6.0
+
+/// Los resultados que se enseñan como mucho. Con más, hay que escribir más letras.
+const MAX_FOUND: u64 = 30
+
+struct Found {
+    title: str,
+    /// Dónde está, para distinguirlo de otro con el mismo nombre.
+    place: str,
+    route: Route,
+}
+
+/// Las secciones y las cargas que llevan `finder_text` en el nombre o en el sitio.
+fn found(s: State) -> Vec<Found> {
+    let out: Vec<Found> = Vec.new()
+    let wanted = std.text.lower(s.finder_text.trim())
+    for group in menu() {
+        let place = match group.title {
+            .Some(title) => tr(s.lang, title),
+            .None => "",
+        }
+        for section in group.sections {
+            offer(mut out, wanted, Found { title: tr(s.lang, section.title), place: place.clone(), route: section.route.clone() })
+        }
+    }
+    for kind in [Kind.Deployment, Kind.StatefulSet, Kind.DaemonSet] {
+        for d in s.workloads(kind) {
+            if out.len() >= MAX_FOUND { return out }
+            let place = fill(tr(s.lang, .KindIn), [kind_word(kind), d.r#namespace.clone()])
+            let route = Route.Detail { kind, r#namespace: d.r#namespace.clone(), name: d.name.clone(), tab: .Map }
+            offer(mut out, wanted, Found { title: d.name.clone(), place, route })
+        }
+    }
+    out
+}
+
+fn offer(mut out: Vec<Found>, wanted: str, move f: Found) {
+    if is_named(f.title, f.place, wanted) { out.push(move f) }
+}
+
+/// `wanted`, en minúsculas, está en el nombre o en el sitio de algo.
+fn is_named(title: str, place: str, wanted: str) -> bool { std.text.lower("$title $place").contains(wanted) }
+
+fn finder_id() -> ui.Id { ui.key("root").child("finder").child("place").child("panel") }
+
+fn finder_field_id() -> ui.Id { finder_id().child("field") }
+
+fn draw_finder(s: State, mut v: ui.View<Msg>, t: Theme, f: Frame) {
+    let w = std.f32.min(FINDER_W, f.w - 24.0)
+    // Arriba siempre en el mismo sitio, para que no salte al cambiar el número de resultados.
+    let top = f.h * 0.18
+    let height = std.f32.min(FOUND_MAX_H, f.h - top - FINDER_FIELD_H - 2.0 * FOUND_PAD - 16.0)
+    let results = found(s)
+    let count = results.len()
+    let at = std.num.min(s.finder_at, if count == 0 { 0 } else { count - 1 })
+    v.stack("finder", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseFinder)
+        v.key(.Char { ch: 'k' }, ctrl(), .CloseFinder)
+        if count > 0 { v.key(.Enter, ui.Mods {}, Msg.Go(results[at].route.clone(), .Keys)) }
+        // El tabulador mueve la señal, como las flechas, y el teclado se queda en el campo: así lo
+        // señalado es siempre lo que abre Intro. Sin resultados tampoco sale de aquí.
+        let next = if count == 0 { 0 } else { (at + 1) % count }
+        let previous = if count == 0 { 0 } else { (at + count - 1) % count }
+        v.key(.Down, ui.Mods {}, Msg.FinderAt(next))
+        v.key(.Tab, ui.Mods {}, Msg.FinderAt(next))
+        v.key(.Up, ui.Mods {}, Msg.FinderAt(previous))
+        v.key(.Tab, ui.Mods { shift: true }, Msg.FinderAt(previous))
+        v.rect("outside", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.veil) }) })
+        v.on_click(.CloseFinder)
+        v.decorative()
+
+        let place = ui.Insets { left: std.f32.floor((f.w - w) / 2.0), top: std.f32.floor(top), right: 0.0, bottom: 0.0 }
+        let panel = v.style(ui.Style { radius: 7.0, clip_children: true, ..floating(t) })
+        v.col("place", ui.Box { pad: place }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), style: panel }) { mut v =>
+                let ink = if s.finder_text == "" { t.muted } else { t.ink }
+                let field = v.style(ui.Style {
+                    font: t.font(16.0), pad: ui.Insets.xy(16.0, 12.0), bg: .Some(t.bg), color: .Some(ink), caret_ink: .Some(t.ink),
+                })
+                let spec = ui.FieldSpec { h: .Fixed(FINDER_FIELD_H), style: field }
+                v.field("field", tr(s.lang, .FindHint), s.finder_text, spec) { move text => Msg.Find(move text) }
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+                v.spacer("above", .Fill, .Fixed(FOUND_PAD))
+                if count == 0 {
+                    let none = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+                    v.row("none", ui.Box { h: .Fixed(FOUND_H), align: .Center, style: none }) { mut v =>
+                        cell(mut v, "text", tr(s.lang, .NothingNamed), w - 34.0, t.font(TEXT_PT), t.muted, .Left)
+                    }
+                } else {
+                    draw_found(s, mut v, t, results, at, w - 2.0, height)
+                }
+                v.spacer("below", .Fill, .Fixed(FOUND_PAD))
+            }
+        }
+    }
+}
+
+/// Los resultados, movidos lo justo para que se vea el señalado.
+fn draw_found(s: State, mut v: ui.View<Msg>, t: Theme, results: Vec<Found>, at: u64, w: f32, height: f32) {
+    let count = results.len()
+    let shown = std.f32.min(count.to_f32() * FOUND_H, height)
+    let scroll = clamp_scroll(reveal(at, FOUND_H, 0.0, shown), count, FOUND_H, shown)
+    let window = list_window(count, FOUND_H, scroll, shown)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.list("results", ui.Box { h: .Fixed(shown), style: clip }, window) { mut v =>
+        for i in window.first..window.end {
+            let r = results[i]
+            let look = ui.Style { pad: ui.Insets.xy(16.0, 0.0), hover_bg: .Some(t.sur) }
+            if i == at { look.bg = .Some(t.sur) }
+            v.row("found-$i", ui.Box { h: .Fixed(FOUND_H), gap: GAP, align: .Center, style: v.style(look) }) { mut v =>
+                v.on_click(Msg.Go(r.route.clone(), .Mouse))
+                v.describe(if i == at { ui.SELECTED } else { 0 }, "")
+                let room = w - 32.0 - GAP
+                let place = fit(mut v, r.place, t.font(TEXT_PT), room * 0.6)
+                let place_w = std.f32.ceil(v.measure_text(place, t.font(TEXT_PT))) + 1.0
+                cell(mut v, "title", clean(r.title), room - place_w, t.font(TEXT_PT), t.ink, .Left)
+                cell(mut v, "place", place, place_w, t.font(TEXT_PT), t.muted, .Right)
+            }
+        }
+    }
+}

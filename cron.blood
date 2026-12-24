@@ -1,0 +1,122 @@
+/// El horario de un CronJob: con palabras, y cuándo le toca otra vez. Solo se dice lo que es seguro.
+namespace venule
+
+/// Un horario en sus cinco partes. `*` y `?` valen lo mismo; vacío si no tiene esa forma.
+fn cron_parts(expr: str) -> Vec<str> {
+    let text = match expr.trim() {
+        "@hourly" => "0 * * * *",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@weekly" => "0 0 * * 0",
+        "@monthly" => "0 0 1 * *",
+        other => other.clone(),
+    }
+    let parts: Vec<str> = Vec.new()
+    for part in std.text.split(text, " ") {
+        if part != "" { parts.push(if part == "?" { "*" } else { part.clone() }) }
+    }
+    if parts.len() == 5 { parts } else { Vec.new() }
+}
+
+/// Un número suelto, hasta `max`.
+fn plain_number(part: str, max: u64) -> Option<u64> {
+    if part.len == 0 || part.len > 2 { return .None }
+    let n: u64 = 0
+    for i in 0..part.len {
+        let c = std.text.byte(part, i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n <= max { .Some(n) } else { .None }
+}
+
+/// `*/n`, si las vueltas de `span` salen exactas; `*` es cada uno.
+fn even_step(part: str, span: u64) -> Option<u64> {
+    if part == "*" { return .Some(1) }
+    if !part.starts_with("*/") { return .None }
+    let .Some(n) = plain_number(part[2..part.len], span - 1) else { return .None }
+    if n > 0 && span % n == 0 { .Some(n) } else { .None }
+}
+
+/// El horario con palabras; vacío si no hay unas que digan exactamente lo mismo.
+fn cron_words(lang: Lang, expr: str) -> str {
+    let p = cron_parts(expr)
+    if p.len() == 0 { return "" }
+    let any_day = p[2] == "*" && p[3] == "*" && p[4] == "*"
+    let minute = plain_number(p[0], 59)
+    if any_day && p[1] == "*" && even_step(p[0], 60) is .Some(n) {
+        return if n == 1 { tr(lang, .EveryMinute) } else { fill(tr(lang, .EveryMinutes), ["$n"]) }
+    }
+    let .Some(m) = minute else { return "" }
+    if any_day && even_step(p[1], 24) is .Some(n) {
+        let every = if n == 1 { tr(lang, .EveryHour) } else { fill(tr(lang, .EveryHours), ["$n"]) }
+        return if m == 0 { every } else { fill(tr(lang, .AtMinute), [every, "$m"]) }
+    }
+    let .Some(h) = plain_number(p[1], 23) else { return "" }
+    let days = days_words(lang, p)
+    if days == "" { return "" }
+    let clock = "${two_digits(h)}:${two_digits(m)}"
+    fill(tr(lang, if h == 1 { .DaysAtOne } else { .DaysAt }), [days, clock])
+}
+
+/// Qué días; vacío si no se pueden decir.
+fn days_words(lang: Lang, p: Vec<str>) -> str {
+    if p[3] != "*" { return "" }
+    if p[2] == "*" && p[4] == "*" { return tr(lang, .EveryDay) }
+    if p[2] == "*" && p[4] == "1-5" { return tr(lang, .WorkDays) }
+    if p[2] == "*" && plain_number(p[4], 6) is .Some(d) { return std.text.split(tr(lang, .WeekDays), ",")[d].clone() }
+    // El 29, el 30 y el 31 no están en todos los meses.
+    if p[4] == "*" && plain_number(p[2], 28) is .Some(d) && d > 0 { return fill(tr(lang, .DayOfMonth), ["$d"]) }
+    ""
+}
+
+const MAX_ZONE_BYTES: u64 = 1_048_576
+/// Las zonas del mundo van de 12 horas por detrás de UTC a 14 por delante, de cuarto en cuarto de hora.
+const FIRST_OFFSET: i64 = 0 - 12 * 3600
+const OFFSETS: i64 = 26 * 4 + 1
+
+/// Cuándo le toca después de `now`, en segundos Unix. Sin zona horaria, el clúster usa la suya, que no
+/// dice cuál es: solo se sabe si toca a la vez en todas las que puede ser.
+fn next_run(c: CronRow, now: i64) -> Option<i64> needs { std.sys.Fs } {
+    let p = cron_parts(c.schedule)
+    if c.suspended || p.len() == 0 { return .None }
+    // Con el día del mes y el de la semana a la vez, Kubernetes y cron no hacen siempre lo mismo.
+    if p[2] != "*" && p[4] != "*" { return .None }
+    let .Ok(times) = try r#schedule.CronSchedule.parse(std.text.join(p, " ")) else { return .None }
+    let from = now * 1_000_000_000
+    let next = if c.time_zone == "" {
+        let offsets = possible_offsets(times, c.last_at)
+        let first = times.next_after_at_offset(from, offsets[0])
+        if (offsets.any { o => times.next_after_at_offset(from, o) != first }) { return .None }
+        first
+    } else {
+        let .Some(zone) = load_zone(c.time_zone) else { return .None }
+        // Lo que cae en la hora que se salta no corre, y lo que cae en la que se repite corre dos veces.
+        times.next_after_with_offset(from, { ns => zone.offset_at(ns / 1_000_000_000).offset_secs }, .Skip, .Both)
+    }
+    let .Some(ns) = next else { return .None }
+    .Some(ns / 1_000_000_000)
+}
+
+/// Cuánto puede ir por delante de UTC el clúster: lo que cuadre con la última vez que tocó y, por si desde
+/// entonces ha cambiado la hora, una más y una menos. Sin ella, o si no cuadra nada porque el horario se ha
+/// cambiado después, cualquier cosa.
+fn possible_offsets(times: r#schedule.CronSchedule, last_at: Option<i64>) -> Vec<i64> {
+    let all = [FIRST_OFFSET + i * 900 for i in 0..OFFSETS]
+    let .Some(last) = last_at else { return all }
+    let out: Vec<i64> = Vec.new()
+    for o in all {
+        if times.matches_at_offset(last * 1_000_000_000, o) {
+            for near in [o, o - 3600, o + 3600] { out.push(near) }
+        }
+    }
+    if out.len() == 0 { all } else { out }
+}
+
+/// Las horas de una zona, según este PC. El nombre viene del clúster: si no es de los que valen, no se
+/// abre nada.
+fn load_zone(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    if !time.is_valid_zone_name(name) { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded("${time.DEFAULT_ZONEINFO_DIR}/$name", MAX_ZONE_BYTES) else { return .None }
+    let .Ok(zone) = try time.TimeZone.parse(bytes.view_of()) else { return .None }
+    .Some(zone)
+}

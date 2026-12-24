@@ -1,0 +1,461 @@
+/// Latido sin dibujarlo: qué filas hay, en qué orden y a qué altura, y qué cambia cada mensaje.
+namespace venule
+
+const RANGES: [i64; 4] = [900, 3_600, 21_600, 86_400]
+
+@derive(Copy, Eq)
+enum Grouping { Kind, Namespace, State }
+
+const GROUPINGS: [Grouping; 3] = [.Kind, .Namespace, .State]
+
+/// Un nodo con más memoria usada que esta sale con fallos, y su trazo lleva una raya ahí.
+const MEMORY_LIMIT: u32 = 85
+
+/// Lo que mide cada cosa de la lista.
+const STRIP_H: f32 = 46.0
+const GROUP_H: f32 = 39.0
+/// El hueco encima de un grupo que no es el primero.
+const GROUP_SPACE: f32 = 16.0
+const GROUP_NOTE_H: f32 = 26.0
+const MORE_H: f32 = 34.0
+
+/// Algo que tiene trazo: la lista de la que sale y su sitio en ella.
+@derive(Copy, Eq)
+struct Subject {
+    list: ListKind,
+    at: u64,
+}
+
+@derive(Eq)
+enum Group {
+    List(ListKind),
+    /// Vacío: lo que es de todo el clúster.
+    Namespace(str),
+    Health(Health),
+}
+
+/// Con qué se reconoce un grupo, para recordar si está plegado.
+fn Group.key(g: Group) -> str {
+    match g {
+        .List(list) => "lista-${list_name(.En, list)}",
+        .Namespace(name) => "ns-$name",
+        .Health(h) => "estado-${health_rank(h)}",
+    }
+}
+
+enum StripKind {
+    /// El nombre de un grupo, con cuántos tiene y cuántos fallan. `first`: no deja hueco encima.
+    Head { group: Group, count: u64, failing: u64, folded: bool, first: bool },
+    One { subject: Subject },
+    /// Los estables que no se enseñan. Con 0, están a la vista y se pueden volver a guardar.
+    More { group: str, hidden: u64 },
+}
+
+/// Una fila de Latido, donde empieza y lo que ocupa.
+struct Strip {
+    key: str,
+    kind: StripKind,
+    y: f32,
+    h: f32,
+}
+
+/// Latido como lo tiene el usuario.
+struct Latido {
+    /// Segundos que se ven.
+    range: i64 = 21_600,
+    by: Grouping = .Kind,
+    /// Solo lo que esté así.
+    only: Option<Health> = .None,
+    /// Grupos plegados, y los que enseñan también todos sus estables.
+    folded: Vec<str> = Vec.new(),
+    whole: Vec<str> = Vec.new(),
+    /// El desplegable de agrupar está abierto.
+    choosing: bool = false,
+    /// El botón que lo ha abierto.
+    button: ui.Id = ui.Id.none(),
+
+    strips: Vec<Strip> = Vec.new(),
+    /// Los nombres que pueden ser los más anchos, para darles sitio.
+    longest: Vec<str> = Vec.new(),
+    /// Cuántos hay en total y cuántos con fallos, desplegando y estables, sin contar `only`.
+    total: u64 = 0,
+    counts: [u64; 3] = [0, 0, 0],
+    /// La fila en la que está el usuario.
+    selected: str = "",
+    scroll: f32 = 0.0,
+    /// Cuánto se ve de la lista, la última vez que se supo.
+    height: f32 = 0.0,
+    /// El instante señalado en todos los trazos a la vez, de 0 (lo más viejo) a 1.
+    cursor: Option<f32> = .None,
+}
+
+@derive(Eq)
+enum LatidoMsg {
+    Range(i64),
+    Only(Option<Health>),
+    By(Grouping),
+    /// Abre el desplegable de agrupar. Al cerrarlo, el teclado vuelve a este control.
+    OpenChoice(ui.Id),
+    CloseChoice,
+    /// El teclado pasa a esta opción suya.
+    FocusChoice(Grouping),
+    Fold(str),
+    /// Enseña o guarda los estables de un grupo.
+    Whole(str),
+    /// Cuánto ha subido la lista y cuánto se ve de ella.
+    Scroll(f32, f32),
+    /// El teclado pasa a esta fila.
+    FocusStrip(str, f32, f32),
+    Cursor(Option<f32>),
+    /// Va a donde lleve esta fila.
+    Open(str, f32, f32, Hand),
+}
+
+fn update_latido(mut s: State, move msg: LatidoMsg, jobs: std.sync.Channel<Job>) {
+    match move msg {
+        .Range(range) => s.latido.range = range,
+        .Only(only) => {
+            s.latido.only = only
+            s.latido.scroll = 0.0
+            arrange_latido(mut s, false)
+        },
+        .By(by) => {
+            s.latido.choosing = false
+            if by == s.latido.by { return }
+            s.latido.by = by
+            s.latido.scroll = 0.0
+            arrange_latido(mut s, false)
+        },
+        .OpenChoice(from) => {
+            s.latido.choosing = true
+            s.latido.button = from
+        },
+        .CloseChoice => s.latido.choosing = false,
+        .FocusChoice(_) => (),
+        .Fold(key) => {
+            flip(mut s.latido.folded, key)
+            arrange_latido(mut s, false)
+        },
+        .Whole(key) => {
+            flip(mut s.latido.whole, key)
+            arrange_latido(mut s, false)
+        },
+        .Scroll(y, height) => {
+            s.latido.scroll = y
+            s.latido.height = height
+        },
+        .FocusStrip(key, y, height) => {
+            s.latido.selected = key
+            s.latido.scroll = y
+            s.latido.height = height
+        },
+        .Cursor(at) => s.latido.cursor = at,
+        .Open(key, y, height, _) => {
+            s.latido.selected = key
+            s.latido.scroll = y
+            s.latido.height = height
+            open_strip(mut s, s.latido.selected.clone(), jobs)
+        },
+    }
+}
+
+fn flip(mut keys: Vec<str>, key: str) {
+    if keys.contains(key) { keys.retain { k => k != key } } else { keys.push(key.clone()) }
+}
+
+/// Una carga se abre en su pantalla, y un CronJob, desplegado en su lista. Los nodos aún no tienen adónde ir.
+fn open_strip(mut s: State, key: str, jobs: std.sync.Channel<Job>) {
+    let .Some(i) = s.latido.index_of(key) else { return }
+    let .One { subject } = s.latido.strips[i].kind else { return }
+    if s.workload_of(subject) is .Some(w) {
+        open_workload(mut s, w.kind, w.r#namespace, w.name, jobs)
+        enter(mut s, Route.Detail { kind: w.kind, r#namespace: w.r#namespace.clone(), name: w.name.clone(), tab: .Map }, .Some(.Latido))
+        return
+    }
+    if subject.list != .CronJobs { return }
+    let c = s.cronjobs.items[subject.at]
+    let row = row_key(c.r#namespace, c.name)
+    enter(mut s, .CronJobs, .None)
+    // El filtro de esa lista puede ser de hace rato y no dejar verlo.
+    if s.table.index_of(row) is .None { set_filter(mut s, "") }
+    s.table.selected = row.clone()
+    s.table.unfolded = row
+    s.table.follow = true
+}
+
+fn Latido.index_of(l: Latido, key: str) -> Option<u64> {
+    if key == "" { return .None }
+    l.strips.find_index { r => r.key == key }
+}
+
+fn State.workload_of(s: State, x: Subject) -> Option<Workload> {
+    match x.list {
+        .Deployments => .Some(s.deployments.items[x.at].clone()),
+        .StatefulSets => .Some(s.statefulsets.items[x.at].clone()),
+        .DaemonSets => .Some(s.daemonsets.items[x.at].clone()),
+        _ => .None,
+    }
+}
+
+// Poner las filas.
+
+/// Una de las cosas que hay, para ordenarlas.
+struct Beating {
+    subject: Subject,
+    r#namespace: str,
+    name: str,
+    health: Health,
+}
+
+/// El uso de los nodos llegaba y ha dejado de llegar: lo último ya no vale.
+fn State.usage_lost(s: State) -> bool { s.usage.last_ok != 0 && s.now() - s.usage.last_ok > max_silence(.NodeUsage) }
+
+/// La memoria usada de un nodo, en tanto por ciento, si se sabe ahora.
+fn State.memory_of(s: State, n: NodeRow) -> Option<u32> {
+    if s.usage_lost() { return .None }
+    if n.memory is .Some(u) { .Some(u.percent()) } else { .None }
+}
+
+/// La salud de un nodo en Latido: también está mal si le queda poca memoria.
+fn State.node_health(s: State, n: NodeRow) -> Health {
+    if s.memory_of(n) is .Some(used) && used > MEMORY_LIMIT { return .Broken }
+    n.health
+}
+
+/// Todo lo que sale en Latido, en el namespace elegido.
+fn State.all_beating(s: State) -> Vec<Beating> {
+    let out: Vec<Beating> = Vec.new()
+    let ns = s.namespace_filter
+    for kind in [Kind.Deployment, Kind.StatefulSet, Kind.DaemonSet] {
+        let all = s.workloads(kind)
+        for i in 0..all.len {
+            let w = all[i]
+            if ns != "" && w.r#namespace != ns { continue }
+            out.push(Beating { subject: Subject { list: list_for(kind), at: i }, r#namespace: w.r#namespace.clone(), name: w.name.clone(), health: w.health })
+        }
+    }
+    for i in 0..s.cronjobs.items.len() {
+        let c = s.cronjobs.items[i]
+        if ns != "" && c.r#namespace != ns { continue }
+        out.push(Beating { subject: Subject { list: .CronJobs, at: i }, r#namespace: c.r#namespace.clone(), name: c.name.clone(), health: c.health })
+    }
+    if ns != "" { return out }
+    for i in 0..s.nodes.items.len() {
+        let n = s.nodes.items[i]
+        out.push(Beating { subject: Subject { list: .Nodes, at: i }, r#namespace: "", name: n.name.clone(), health: s.node_health(n) })
+    }
+    out
+}
+
+/// Los grupos posibles, por orden. Los de las listas salen aunque estén vacíos: puede que tengan algo que decir.
+fn groups_of(by: Grouping, all: Vec<Beating>) -> Vec<Group> {
+    match by {
+        .Kind => [Group.List(.Deployments), Group.List(.StatefulSets), Group.List(.DaemonSets), Group.List(.CronJobs), Group.List(.Nodes)],
+        .State => [Group.Health(.Broken), Group.Health(.Rolling), Group.Health(.Healthy)],
+        .Namespace => {
+            let names = [f.r#namespace.clone() for f in all]
+            names.sort()
+            names.dedup()
+            let out: Vec<Group> = [Group.Namespace(name.clone()) for name in names if name != ""]
+            if names.contains("") { out.push(Group.Namespace("")) }
+            out
+        },
+    }
+}
+
+fn Group.has(g: Group, f: Beating) -> bool {
+    match g {
+        .List(list) => f.subject.list == list,
+        .Namespace(name) => f.r#namespace == name,
+        .Health(h) => f.health == h,
+    }
+}
+
+/// Pone las filas en orden: lo roto, lo que se mueve y lo estable. Con `fresh`, por datos nuevos y no por algo que
+/// ha hecho el usuario: la fila que mira no se mueve.
+fn arrange_latido(mut s: State, fresh: bool) {
+    let held: Vec<Held> = if fresh { s.latido.held() } else { Vec.new() }
+    let all = s.all_beating()
+    all.sort_by { (a: Beating, b: Beating) -> std.Ordering =>
+        health_rank(a.health).cmp(health_rank(b.health)).then(a.name.cmp(b.name)).then(a.r#namespace.cmp(b.r#namespace))
+    }
+    s.latido.total = all.len()
+    let longest: Vec<str> = Vec.new()
+    for f in all { keep_widest(mut longest, clean(f.name)) }
+    s.latido.longest = longest
+    s.latido.counts = [0, 0, 0]
+    for f in all { s.latido.counts[health_rank(f.health).to_u64()] += 1 }
+
+    let strips: Vec<Strip> = Vec.new()
+    let y: f32 = 0.0
+    for group in groups_of(s.latido.by, all) {
+        let mine: Vec<u64> = [i for i in 0..all.len() if group.has(all[i]) && (s.latido.only is .None || s.latido.only == .Some(all[i].health))]
+        if mine.len() == 0 && s.group_note(group) == "" { continue }
+        let key = group.key()
+        let folded = s.latido.folded.contains(key)
+        let calm = mine.count { i => all[i].health == .Healthy }
+        let failing = mine.count { i => all[i].health == .Broken }
+        let first = strips.len() == 0
+        let h = GROUP_H + (if first { 0.0 } else { GROUP_SPACE }) + if s.group_note(group) == "" { 0.0 } else { GROUP_NOTE_H }
+        strips.push(Strip { key: "grupo $key", kind: StripKind.Head { group: group.clone(), count: mine.len(), failing, folded, first }, y, h })
+        y += h
+        if folded { continue }
+        // De los estables basta con uno, o los que hagan falta para que se vean cuatro. El resto se despliega.
+        let whole = s.latido.whole.contains(key)
+        let foldable = s.latido.only is .None && mine.len() >= 7
+        let shown = if foldable && !whole { std.num.max(4, mine.len() - calm + 1) } else { mine.len() }
+        shown = std.num.min(shown, mine.len())
+        for i in 0..shown {
+            let f = all[mine[i]]
+            strips.push(Strip { key: strip_key(f.subject.list, f.r#namespace, f.name), kind: StripKind.One { subject: f.subject }, y, h: STRIP_H })
+            y += STRIP_H
+        }
+        if shown < mine.len() || (foldable && whole && mine.len() - calm + 1 < mine.len()) {
+            strips.push(Strip { key: "resto $key", kind: StripKind.More { group: key.clone(), hidden: mine.len() - shown }, y, h: MORE_H })
+            y += MORE_H
+        }
+    }
+    s.latido.strips = strips
+    for h in held {
+        let .Some(i) = s.latido.index_of(h.key) else { continue }
+        s.latido.scroll = std.f32.max(s.latido.strips[i].y - h.y, 0.0)
+        break
+    }
+}
+
+fn strip_key(list: ListKind, ns: str, name: str) -> str { "${list_name(.En, list)} ${row_key(ns, name)}" }
+
+/// Las filas que no se pueden mover, por orden de preferencia: la del usuario si se ve y, si no, las primeras.
+/// Arriba del todo no hace falta ninguna: ahí se quiere ver lo que se acaba de romper.
+fn Latido.held(l: Latido) -> Vec<Held> {
+    let from: u64 = if l.selected_in_view() {
+        l.index_of(l.selected) ?? 0
+    } else if l.scroll > 0.0 && l.strips.len() > 0 {
+        l.strip_at(l.scroll)
+    } else {
+        return Vec.new()
+    }
+    [Held { key: l.strips[i].key.clone(), y: l.strips[i].y - l.scroll } for i in from..std.num.min(from + 20, l.strips.len())]
+}
+
+fn Latido.selected_in_view(l: Latido) -> bool {
+    let .Some(i) = l.index_of(l.selected) else { return false }
+    let y = l.strips[i].y - l.scroll
+    y > 0.0 - l.strips[i].h && y < l.height
+}
+
+/// La fila que hay a la altura `y` de la lista.
+fn Latido.strip_at(l: Latido, y: f32) -> u64 {
+    let low: u64 = 0
+    let high = l.strips.len()
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if l.strips[mid].y <= y { low = mid } else { high = mid }
+    }
+    low
+}
+
+fn Latido.bottom(l: Latido) -> f32 {
+    let n = l.strips.len()
+    if n == 0 { 0.0 } else { l.strips[n - 1].y + l.strips[n - 1].h }
+}
+
+/// Lo que se deja por debajo de la última fila.
+const LIST_END: f32 = 24.0
+
+fn Latido.clamp(l: Latido, y: f32, height: f32) -> f32 { std.f32.clamp(y, 0.0, std.f32.max(l.bottom() + LIST_END - height, 0.0)) }
+
+/// Cuánto subir la lista, moviéndola lo justo, para que se vea la fila `i`.
+fn Latido.reveal(l: Latido, i: u64, scroll: f32, height: f32) -> f32 {
+    let r = l.strips[i]
+    std.f32.min(std.f32.max(scroll, r.y + r.h - height), r.y)
+}
+
+fn Latido.window(l: Latido, scroll: f32, height: f32) -> ui.ListAt {
+    let anchor = l.strip_at(scroll)
+    ui.ListAt {
+        first: if anchor > OVERSCAN { anchor - OVERSCAN } else { 0 },
+        end: std.num.min(l.strip_at(scroll + height) + 1 + OVERSCAN, l.strips.len()),
+        anchor,
+        top: l.strips[anchor].y - scroll,
+        sticky: .None,
+        count: l.strips.len(),
+    }
+}
+
+// Lo que no va bien.
+
+/// Por qué no llega lo que enseña un grupo; vacío si llega. Con todo el clúster caído lo dice el aviso de arriba.
+fn State.group_note(s: State, g: Group) -> str {
+    let .List(list) = g else { return "" }
+    s.list_note(list)
+}
+
+fn State.list_note(s: State, list: ListKind) -> str {
+    if s.outage() is .Some(_) { return "" }
+    let own = s.list_info(list)
+    // Las ejecuciones salen de los Jobs, y la memoria, de metrics-server.
+    let other = match list {
+        .CronJobs => s.jobs.info(),
+        .Nodes => s.usage.info(),
+        _ => ListInfo {},
+    }
+    let info = if own.error is .Some(_) { own } else { other }
+    let .Some(e) = info.error else { return "" }
+    let why = if is_outage(e) { tr(s.lang, .ListSilent) } else { message(s.lang, e) }
+    // Lo que el clúster no tiene no va a llegar: la hora sobra.
+    if info.last_ok == 0 || e is .Missing { .. } { why } else { "$why ${data_age(s.lang, info.last_ok, s.now(), s.utc_offset)}." }
+}
+
+/// Lo que se dice encima de la lista: que el historial no se guarda y, si no se agrupa por tipo, qué listas fallan.
+fn State.latido_notes(s: State) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !s.history_saved { out.push(fill(tr(s.lang, .NotKept), [APP_NAME])) }
+    if s.latido.by == .Kind { return out }
+    for list in [ListKind.Deployments, .StatefulSets, .DaemonSets, .CronJobs, .Nodes] {
+        let note = s.list_note(list)
+        if note != "" { out.push("${list_name(s.lang, list)}: $note") }
+    }
+    out
+}
+
+// Lo que se recuerda para la próxima vez.
+
+/// Cómo ha dejado el usuario la pantalla. Los namespaces plegados no van: ahí no se escribe nada del clúster.
+fn Latido.look(l: Latido) -> str {
+    let only = match l.only { .None => "todo", .Some(h) => "${health_rank(h)}" }
+    let by = match l.by { .Kind => "tipo", .Namespace => "namespace", .State => "estado" }
+    let lines: Vec<str> = ["rango ${l.range}", "agrupar $by", "solo $only"]
+    for key in l.folded { if !key.starts_with("ns-") { lines.push("plegado $key") } }
+    for key in l.whole { if !key.starts_with("ns-") { lines.push("entero $key") } }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Lo que no se entienda se queda como viene de serie.
+fn Latido.from_look(text: str) -> Latido {
+    let out = Latido {}
+    for line in std.text.lines(text) {
+        let parts = std.text.split(line, " ")
+        if parts.len() < 2 { continue }
+        let value = line[parts[0].len + 1..line.len].clone()
+        match parts[0] {
+            "rango" => for r in RANGES { if "$r" == value { out.range = r } },
+            "agrupar" => match value {
+                "namespace" => out.by = .Namespace,
+                "estado" => out.by = .State,
+                _ => (),
+            },
+            "solo" => for h in [Health.Broken, .Rolling, .Healthy] { if "${health_rank(h)}" == value { out.only = .Some(h) } },
+            "plegado" => out.folded.push(value),
+            "entero" => out.whole.push(value),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Cómo quedó la última vez.
+fn last_look(dir: str) -> Latido needs { std.sys.Fs } {
+    if dir == "" { return Latido {} }
+    Latido.from_look(std.sys.Fs.read_text(look_path(dir)) ?? "")
+}

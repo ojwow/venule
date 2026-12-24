@@ -1,0 +1,431 @@
+/// La tabla de todas las listas, sin dibujarla: qué filas se ven, en qué orden y dónde está cada una. No sabe
+/// qué hay en ellas: cada lista lo dice con `TableRow` y sus columnas.
+namespace venule
+
+/// Una fila, con la raya de debajo.
+const ROW_H: f32 = 43.0
+/// El hueco entre columnas.
+const COLUMN_SPACE: f32 = 14.0
+
+@derive(Copy)
+struct Column {
+    title: Text,
+    /// Lo que mide como poco, y cuánto le toca de lo que sobra respecto a las demás.
+    min: f32,
+    share: f32 = 0.0,
+    /// Los números van a la derecha.
+    align: ui.TextAlign = .Left,
+    /// Si no caben todas, falta primero la del número más alto. La de 0 no falta nunca.
+    drop: u32 = 0,
+    /// El primer clic pone lo más grande delante.
+    big_first: bool = false,
+    /// Lo que pide lo que lleva dentro; 0 si le basta con `min`. Lo que sobra va antes a quien no llega.
+    want: f32 = 0.0,
+}
+
+/// Por qué se ordena una fila en una columna.
+enum SortKey {
+    Words(str),
+    Number(i64),
+    /// No se sabe: va detrás, se ordene como se ordene.
+    Unknown,
+}
+
+/// Una línea de una fila desplegada.
+struct Field {
+    name: str,
+    value: str,
+}
+
+/// Lo que la tabla necesita de cada fila. Las columnas se distinguen por su título.
+trait TableRow {
+    fn place(r: Self) -> str
+    fn name(r: Self) -> str
+    /// Su estado: de entrada va primero lo roto.
+    fn state(r: Self) -> Health
+    /// Lo que mira el filtro, además del nombre y del namespace.
+    fn image(r: Self) -> str
+    /// `now` es la hora, para lo que aún está en marcha.
+    fn sort_key(r: Self, column: Text, now: i64) -> SortKey
+    /// Su sitio mientras no se elija una columna: lo más pequeño, delante. Sin él, va por estado, namespace y nombre.
+    fn own_order(_r: Self) -> SortKey { .Unknown }
+    /// El texto de la columna por el que puede pedir más ancho; vacío si no lo pide.
+    fn wide_text(r: Self, column: Text) -> str { if column == .Name { clean(TableRow.name(r)) } else { "" } }
+    /// Una celda de ancho `w`, con la clave `key`.
+    fn draw_cell(r: Self, s: State, mut v: ui.View<Msg>, key: str, column: Text, w: f32, ink: ui.Color)
+    /// Se puede desplegar. Las que no, solo se abren.
+    fn unfolds(_r: Self) -> bool { true }
+    /// Todo lo que se sabe de ella, para cuando se despliega.
+    fn fields(r: Self, s: State) -> Vec<Field>
+}
+
+// El estado.
+
+@derive(Copy, Eq)
+struct Sort {
+    column: Text,
+    /// Lo más grande delante.
+    down: bool,
+}
+
+/// Lo que se sabe de la lista al dibujarla: cuánto está subida, cuánto se ve y lo que ocupa lo que lleva
+/// dentro la fila desplegada.
+@derive(Copy, Eq)
+struct Spot {
+    scroll: f32,
+    height: f32,
+    fold: f32 = 0.0,
+}
+
+/// Una fila que se enseña: su sitio en la lista que llegó y su clave.
+struct RowRef {
+    at: u32,
+    key: str,
+    /// Ya no está en la lista: `at` no vale. Sale mientras se mantiene el orden, para que no se muevan las demás.
+    gone: bool = false,
+}
+
+/// Lo que cuenta la lista de quien la está mirando.
+@derive(Eq)
+enum Touch {
+    /// El ratón entra, sigue moviéndose por ella o sale.
+    PointerIn, PointerOut,
+    /// El teclado llega a esta fila o sale de la lista.
+    KeysIn(str), KeysOut,
+}
+
+/// Sin tocar la lista este tiempo, ya no se está usando.
+const REST_NS: u64 = 10_000_000_000
+/// Moverse por ella con el ratón solo se cuenta cada tanto: cada aviso redibuja la ventana.
+const TOUCH_NS: u64 = 1_000_000_000
+
+/// Una lista como la tiene el usuario. Cada sección conserva la suya mientras Venule está abierta.
+struct Table {
+    filter: str = "",
+    /// Sin columna elegida: lo roto, lo que se mueve y lo estable, por namespace y nombre.
+    sort: Option<Sort> = .None,
+    /// La fila en la que está el usuario.
+    selected: str = "",
+    /// La fila desplegada, y lo que llevaba dentro la última vez, por si deja de existir.
+    unfolded: str = "",
+    last_fields: Vec<Field> = Vec.new(),
+    spot: Spot = Spot { scroll: 0.0, height: 0.0 },
+    /// Se acaba de desplegar una fila: la lista sube lo que haga falta para que se vea.
+    follow: bool = false,
+    /// Los textos que pueden ser los más anchos de cada columna que pide ancho. Se buscan al cambiar las filas y se
+    /// miden al dibujar.
+    longest: Vec<Longest> = Vec.new(),
+    /// Las que se enseñan, en orden.
+    rows: Vec<RowRef> = Vec.new(),
+    /// El ratón y el teclado están en la lista, y cuándo se tocó por última vez.
+    pointer: bool = false,
+    keys: bool = false,
+    touched_ns: u64 = 0,
+    /// Han llegado datos y las filas siguen en el orden de antes. `waiting`, cuántas nuevas esperan.
+    holding: bool = false,
+    waiting: u64 = 0,
+    /// Lo que mide cada fila, con la raya de debajo.
+    row_h: f32 = ROW_H,
+}
+
+struct Longest {
+    column: Text,
+    texts: Vec<str>,
+}
+
+/// Las letras no miden lo mismo: de cada columna se guardan unas pocas candidatas y se miden esas.
+const WIDEST_KEPT: u64 = 6
+
+/// Lo que mide un texto, más o menos, para elegir candidatas sin la ventana.
+fn rough_width(text: str) -> u64 {
+    let w: u64 = 0
+    for i in 0..text.len {
+        let b = std.text.byte(text, i)
+        w += if b == 'i' || b == 'l' || b == 'j' || b == 'I' || b == '.' || b == ':' || b == ' ' { 4 }
+            else if b == 'm' || b == 'w' || b == 'M' || b == 'W' { 13 }
+            else if b == 'f' || b == 't' || b == 'r' || b == '-' { 6 }
+            else if b >= 'A' && b <= 'Z' { 10 }
+            else if b >= 128 && b < 192 { 0 }
+            else { 8 }
+    }
+    w
+}
+
+/// Deja en `kept` las `WIDEST_KEPT` más anchas, de mayor a menor.
+fn keep_widest(mut kept: Vec<str>, move text: str) {
+    if text == "" || kept.contains(text) { return }
+    let w = rough_width(text)
+    if kept.len() >= WIDEST_KEPT && w <= rough_width(kept[kept.len() - 1]) { return }
+    kept.push(text)
+    kept.sort_by { (a: str, b: str) -> std.Ordering => rough_width(b).cmp(rough_width(a)) }
+    kept.truncate(std.num.min(kept.len(), WIDEST_KEPT))
+}
+
+fn longest_of<T: TableRow>(items: [T]) -> Vec<Longest> {
+    let wanted: [Text; 3] = [.Name, .Object, .Reason]
+    let out: Vec<Longest> = Vec.new()
+    for c in 0..wanted.len {
+        let texts: Vec<str> = Vec.new()
+        for i in 0..items.len { keep_widest(mut texts, TableRow.wide_text(items[i], wanted[c])) }
+        out.push(Longest { column: wanted[c], texts })
+    }
+    out
+}
+
+/// Alguien está usando la lista: ahora no se puede mover nada.
+fn Table.in_use(t: Table, now_ns: u64) -> bool { (t.pointer || t.keys) && now_ns < t.touched_ns + REST_NS }
+
+fn row_key(ns: str, name: str) -> str { "$ns/$name" }
+
+/// El nombre que hay en una clave de `row_key`: ni él ni el namespace llevan barras.
+fn name_of(key: str) -> str { std.text.split(key, "/")[1].clone() }
+
+fn Table.index_of(t: Table, key: str) -> Option<u64> {
+    if key == "" { return .None }
+    t.rows.find_index { r => r.key == key }
+}
+
+/// Las medidas de la lista: `spot` es la última que se conoce.
+fn Table.span(t: Table, spot: Spot) -> Span {
+    Span { count: t.rows.len(), open: t.index_of(t.unfolded), fold: spot.fold, height: spot.height, row_h: t.row_h }
+}
+
+/// La fila en la que está el usuario se ve en la lista.
+fn Table.selected_in_view(t: Table) -> bool {
+    let .Some(i) = t.index_of(t.selected) else { return false }
+    let y = t.span(t.spot).top(i) - t.spot.scroll
+    y > 0.0 - t.row_h && y < t.spot.height
+}
+
+/// Una fila que tiene que quedarse donde está, y a qué altura de lo que se ve.
+struct Held {
+    key: str,
+    y: f32,
+}
+
+/// Las que no se pueden mover al llegar datos nuevos, por orden de preferencia: la del usuario o, si no se
+/// ve, las primeras. Arriba del todo no hace falta ninguna: ahí se quiere ver lo que se acaba de romper.
+fn Table.held(t: Table) -> Vec<Held> {
+    let span = t.span(t.spot)
+    let from = if t.selected_in_view() {
+        t.index_of(t.selected) ?? 0
+    } else if t.spot.scroll > 0.0 && t.rows.len() > 0 {
+        span.first_whole(t.spot.scroll)
+    } else {
+        return Vec.new()
+    }
+    [Held { key: t.rows[i].key.clone(), y: span.top(i) - t.spot.scroll } for i in from..std.num.min(from + 20, t.rows.len())]
+}
+
+/// Pone en `t` las filas de `items` que pasan los filtros, en su orden. Con `fresh`, los datos son nuevos y
+/// el usuario no ha tocado nada: la fila en la que está no se mueve.
+fn arrange_rows<T: TableRow>(mut t: Table, items: [T], ns: str, fresh: bool, now: i64) {
+    let held: Vec<Held> = if fresh { t.held() } else { Vec.new() }
+    let was_at = t.index_of(t.selected)
+    let wanted = std.text.lower(t.filter.trim())
+    t.holding = false
+    t.waiting = 0
+    t.longest = longest_of(items)
+    let found: Vec<Ranked> = Vec.new()
+    for i in 0..items.len {
+        let r = items[i]
+        if !passes(r, ns, wanted) { continue }
+        let key = match t.sort {
+            .Some(sort) => TableRow.sort_key(r, sort.column, now),
+            .None => TableRow.own_order(r),
+        }
+        found.push(Ranked { at: i.to_u32(), rank: health_rank(TableRow.state(r)), key })
+    }
+    let down = t.sort is .Some(sort) && sort.down
+    found.sort_by { (a: Ranked, b: Ranked) -> std.Ordering =>
+        compare_keys(a.key, b.key, down).then(a.rank.cmp(b.rank)).then(compare_names(items[a.at.to_u64()], items[b.at.to_u64()]))
+    }
+    let before = std.mem.take(mut t.rows)
+    for f in found {
+        let r = items[f.at.to_u64()]
+        t.rows.push(RowRef { at: f.at, key: row_key(TableRow.place(r), TableRow.name(r)) })
+    }
+
+    let span = t.span(t.spot)
+    for h in held {
+        let .Some(i) = t.index_of(h.key) else { continue }
+        t.spot.scroll = std.f32.max(span.top(i) - h.y, 0.0)
+        break
+    }
+    // Si la suya ha desaparecido, el usuario pasa a la que ocupa su sitio.
+    if fresh && was_at is .Some(i) && t.index_of(t.selected) is .None && t.rows.len() > 0 {
+        t.selected = t.heir(before, i)
+    }
+}
+
+/// La que ocupa el sitio de la fila `i` de las de antes: la siguiente que siga estando o, si no, la anterior.
+fn Table.heir(t: Table, before: Vec<RowRef>, i: u64) -> str {
+    for d in 1..50u64 {
+        if i + d < before.len() && t.index_of(before[i + d].key) is .Some(_) { return before[i + d].key.clone() }
+    }
+    for d in 1..50u64 {
+        if d <= i && t.index_of(before[i - d].key) is .Some(_) { return before[i - d].key.clone() }
+    }
+    t.rows[std.num.min(i, t.rows.len() - 1)].key.clone()
+}
+
+/// Lo mismo con la lista en uso: cada fila se queda donde está y cambia lo que dice. Las que ya no existen
+/// se quedan marcadas, y las nuevas esperan.
+fn hold_rows<T: TableRow>(mut t: Table, items: [T], ns: str) {
+    let wanted = std.text.lower(t.filter.trim())
+    let places: std.Map<str, u32> = std.Map.new()
+    for i in 0..items.len {
+        places.insert(row_key(TableRow.place(items[i]), TableRow.name(items[i])), i.to_u32())
+    }
+    for row in mut t.rows {
+        row.gone = true
+        // Las que quedan al final son las nuevas.
+        if places.remove(row.key) is .Some(at) {
+            row.at = at
+            row.gone = false
+        }
+    }
+    t.waiting = 0
+    places.for_each { _key, at => if passes(items[at.to_u64()], ns, wanted) { t.waiting += 1 } }
+    t.holding = true
+    t.longest = longest_of(items)
+}
+
+fn passes<T: TableRow>(r: T, ns: str, wanted: str) -> bool {
+    (ns == "" || TableRow.place(r) == ns) && (wanted == "" || matches(r, wanted))
+}
+
+fn matches<T: TableRow>(r: T, wanted: str) -> bool {
+    std.text.lower(TableRow.name(r)).contains(wanted)
+        || std.text.lower(TableRow.place(r)).contains(wanted)
+        || std.text.lower(TableRow.image(r)).contains(wanted)
+}
+
+struct Ranked {
+    at: u32,
+    rank: u8,
+    key: SortKey,
+}
+
+fn compare_names<T: TableRow>(a: T, b: T) -> std.Ordering {
+    TableRow.place(a).cmp(TableRow.place(b)).then(TableRow.name(a).cmp(TableRow.name(b)))
+}
+
+fn compare_keys(a: SortKey, b: SortKey, down: bool) -> std.Ordering {
+    let order = match a {
+        .Words(x) => match b {
+            .Words(y) => x.cmp(y),
+            _ => return .Less,
+        },
+        .Number(x) => match b {
+            .Number(y) => x.cmp(y),
+            _ => return .Less,
+        },
+        .Unknown => return if b is .Unknown { .Equal } else { .Greater },
+    }
+    if down { order.reverse() } else { order }
+}
+
+// Las medidas.
+
+/// Filas iguales, menos una que puede estar desplegada y ocupa `fold` más.
+@derive(Copy)
+struct Span {
+    count: u64,
+    open: Option<u64>,
+    fold: f32,
+    height: f32,
+    row_h: f32 = ROW_H,
+}
+
+fn Span.top(p: Span, i: u64) -> f32 {
+    let above = if p.open is .Some(o) && o < i { p.fold } else { 0.0 }
+    i.to_f32() * p.row_h + above
+}
+
+fn Span.bottom(p: Span, i: u64) -> f32 { p.top(i) + p.row_h + if p.open == .Some(i) { p.fold } else { 0.0 } }
+
+fn Span.clamp(p: Span, y: f32) -> f32 {
+    let all = if p.count == 0 { 0.0 } else { p.bottom(p.count - 1) }
+    std.f32.clamp(y, 0.0, std.f32.max(all - p.height, 0.0))
+}
+
+/// La fila que está a la altura `y` de la lista.
+fn Span.row_at(p: Span, y: f32) -> u64 {
+    let i = (std.f32.max(y, 0.0) / p.row_h).to_u64()
+    if p.open is .Some(o) && i > o {
+        i = std.num.max((std.f32.max(y - p.fold, 0.0) / p.row_h).to_u64(), o)
+    }
+    std.num.min(i, p.count - 1)
+}
+
+/// La primera fila que se ve entera por arriba.
+fn Span.first_whole(p: Span, scroll: f32) -> u64 {
+    let i = p.row_at(scroll)
+    if p.top(i) < scroll && i + 1 < p.count { i + 1 } else { i }
+}
+
+/// Cuánto subir la lista, moviéndola lo justo, para que se vea la fila `i` con lo que lleve desplegado. Si
+/// no cabe, su principio.
+fn Span.reveal(p: Span, i: u64, scroll: f32) -> f32 {
+    std.f32.min(std.f32.max(scroll, p.bottom(i) - p.height), p.top(i))
+}
+
+/// Qué filas se dibujan.
+fn Span.window(p: Span, scroll: f32) -> ui.ListAt {
+    let anchor = p.row_at(scroll)
+    ui.ListAt {
+        first: if anchor > OVERSCAN { anchor - OVERSCAN } else { 0 },
+        end: std.num.min(p.row_at(scroll + p.height) + 1 + OVERSCAN, p.count),
+        anchor,
+        top: p.top(anchor) - scroll,
+        sticky: .None,
+        count: p.count,
+    }
+}
+
+/// El hueco de detrás de una columna: doble si va a la derecha, para que el número no se junte con lo
+/// que sigue.
+fn Column.gap(c: Column) -> f32 { if c.align == .Right { 2.0 * COLUMN_SPACE } else { COLUMN_SPACE } }
+
+/// Los anchos de las columnas en un ancho `room`; 0 en las que no caben.
+fn column_widths(columns: Vec<Column>, room: f32) -> Vec<f32> {
+    let widths = [c.min for c in columns]
+    loop {
+        let used: f32 = 0.0
+        let gap: f32 = 0.0
+        let shares: f32 = 0.0
+        let last: u64 = 0
+        for i in 0..columns.len() {
+            if widths[i] == 0.0 { continue }
+            used += gap + widths[i]
+            gap = columns[i].gap()
+            shares += columns[i].share
+            if columns[i].drop > columns[last].drop || widths[last] == 0.0 { last = i }
+        }
+        if used > room && columns[last].drop > 0 {
+            widths[last] = 0.0
+            continue
+        }
+        let spare = std.f32.max(room - used, 0.0)
+        // Primero, a las que no llegan a lo que piden, a cada una según lo que le falta.
+        let short: f32 = 0.0
+        for i in 0..columns.len() {
+            if widths[i] > 0.0 { short += std.f32.max(columns[i].want - widths[i], 0.0) }
+        }
+        if short > 0.0 {
+            let given = std.f32.min(spare, short)
+            for i in 0..columns.len() {
+                if widths[i] > 0.0 { widths[i] += given * std.f32.max(columns[i].want - widths[i], 0.0) / short }
+            }
+            spare -= given
+        }
+        for i in 0..columns.len() {
+            if widths[i] == 0.0 { continue }
+            let extra = if shares > 0.0 { spare * columns[i].share / shares } else { 0.0 }
+            widths[i] = std.f32.floor(widths[i] + extra)
+        }
+        return widths
+    }
+    widths
+}

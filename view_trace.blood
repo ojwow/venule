@@ -1,0 +1,191 @@
+/// Un trazo en pantalla, del tamaño que se pida: el de una carga, el de un nodo o las ejecuciones de un CronJob.
+/// Las cuentas están en `trace.blood`.
+namespace venule
+
+/// El grueso de la línea.
+const TRACE_LINE: f32 = 1.6
+
+/// Lo que se vio en las columnas de `a`. La memoria de un nodo solo se sabe mientras llega su uso, que va por su lado:
+/// que el nodo se siga leyendo no la alarga.
+fn History.columns(h: History, key: str, a: TimeAxis, now: i64) -> Vec<Option<Seen>> {
+    let track = track_of_letter(std.text.byte(key, 0)) ?? 0
+    let out = h.ready_between(key, a.from, a.step, a.count, h.live_until(track, now))
+    if TRACKED[track] != .Nodes { return out }
+    let usage = track_of(.NodeUsage) ?? 0
+    let read = h.read_between(usage, a.from, a.step, a.count, h.live_until(usage, now))
+    for i in 0..out.len() {
+        if !read[i] && out[i] is .Some(.Node { health, .. }) { out[i] = .Some(Seen.Node { memory: .None, cpu: .None, health }) }
+    }
+    out
+}
+
+/// Mezcla números para saber si algo de lo que depende un dibujo ha cambiado.
+fn mixed(all: [u64]) -> u64 {
+    let out: u64 = 0xcbf29ce484222325
+    for n in all { out = (out ^ n).wrapping_mul(0x100000001b3) ^ (out >> 29) }
+    out
+}
+
+/// Lo que puede cambiar de los ratos leídos de una lista.
+fn History.reads_stamp(h: History, track: u64, now: i64) -> u64 {
+    let covers = h.covers[track]
+    let live = h.live_until(track, now)
+    mixed([covers.len(), if covers.len() == 0 { 0 } else { covers[covers.len() - 1].since.to_u64() }, if live >= now { 0 } else { live.to_u64() }])
+}
+
+/// Un número distinto para cada cosa que se puede ver.
+fn seen_stamp(seen: Seen) -> u64 {
+    match seen {
+        .Replicas { ready, desired, health } => mixed([1, ready.to_u64(), desired.to_u64(), health_rank(health).to_u64()]),
+        .Node { memory, cpu, health } => mixed([2, (memory ?? 255).to_u64(), (cpu ?? 255).to_u64(), health_rank(health).to_u64()]),
+        .Gone => 3,
+    }
+}
+
+/// Cambia solo si cambia el trazo: los datos, el rato que se ve, el tamaño o los colores.
+fn State.trace_stamp(s: State, b: Beat, w: f32, h: f32, axis: TimeAxis) -> u64 {
+    let track = track_of_letter(std.text.byte(b.key, 0)) ?? 0
+    let marks: u64 = 0
+    let last: u64 = 0
+    if s.history.marks[track].index_of_str_opt(b.key) is .Some(i) {
+        let list = s.history.marks[track].values_view()[i]
+        marks = list.len()
+        // Un apunte del mismo segundo cambia el último sin que haya uno más.
+        if marks > 0 { last = mixed([list[marks - 1].at.to_u64(), seen_stamp(list[marks - 1].seen)]) }
+    }
+    let runs = s.runs_of(b.key)
+    let usage = if TRACKED[track] == .Nodes { s.history.reads_stamp(track_of(.NodeUsage) ?? 0, s.now()) } else { 0 }
+    mixed([
+        (axis.from / axis.step).to_i64().to_u64(), s.latido.range.to_u64(), w.to_u64(), h.to_u64(), s.history.reads_stamp(track, s.now()), usage,
+        marks, last, runs.len, if runs.len == 0 { 0 } else { runs[runs.len - 1].end.to_u64() }, s.history_cut.to_u64(),
+        health_rank(b.health).to_u64(), if b.measure == .Memory { 1 } else { 0 }, if s.theme.dark { 1 } else { 0 }, if s.lang == .Es { 1 } else { 0 },
+    ])
+}
+
+/// El trazo y, por debajo, la raya del instante señalado. Lo que cuesta se guarda y solo se rehace si cambia `stamp`.
+fn draw_trace(s: State, mut v: ui.View<Msg>, t: Theme, b: Beat, stamp: u64, w: f32, h: f32, axis: TimeAxis, column: Option<u64>) {
+    v.stack("trace", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if column is .Some(c) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.to_f32(), 0.0, 1.0, h), fill: t.muted })
+        }
+        v.memo("drawn", stamp) { mut v =>
+            if std.text.byte(b.key, 0) == 'J' { draw_runs(s, mut v, t, b, w, h, axis) } else { draw_line(s, mut v, t, b, w, h, axis) }
+        }
+        v.decorative()
+    }
+}
+
+/// El color de un trazo, algo apagado: la línea ocupa dos píxeles enteros, un poco más de lo que mide.
+fn Theme.trace(t: Theme, h: Health) -> ui.Color { ui.Color.mix_srgb(t.bg, if h == .Healthy { t.beat } else { t.status(h) }, 0.8) }
+
+fn paint(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill }) }
+
+/// Una raya de puntos.
+fn paint_dots(mut v: ui.View<Msg>, from: f32, to: f32, y: f32, on: f32, off: f32, ink: ui.Color) {
+    let x = std.f32.ceil(from / (on + off)) * (on + off)
+    while x + on <= to {
+        paint(mut v, x, y, on, 1.0, ink)
+        x += on + off
+    }
+}
+
+/// Donde no se sabe nada: puntos, y nunca una línea.
+fn paint_gaps(mut v: ui.View<Msg>, t: Theme, gaps: Vec<Stretch>) { for g in gaps { paint_dots(mut v, g.from, g.to, g.y, 2.0, 4.0, t.line) } }
+
+/// El trazo de una carga o de un nodo.
+fn draw_line(s: State, mut v: ui.View<Msg>, t: Theme, b: Beat, w: f32, h: f32, axis: TimeAxis) {
+    let trace = trace_points(s.history.columns(b.key, axis, s.now()), b.measure, h)
+    let ink = t.trace(b.health)
+    v.stack("line", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        paint_gaps(mut v, t, trace.gaps)
+        if b.measure == .Memory {
+            let limit = std.f32.floor(USAGE_PAD + (h - 2.0 * USAGE_PAD) * (1.0 - MEMORY_LIMIT.to_f32() / 100.0))
+            paint_dots(mut v, 0.0, w, limit, 3.0, 4.0, t.line)
+            draw_curve(mut v, trace.stretches, w, h, ink)
+        } else {
+            paint_steps(mut v, t, trace.stretches, ink)
+        }
+    }
+}
+
+/// Escalones: lo que falta se ve relleno.
+fn paint_steps(mut v: ui.View<Msg>, t: Theme, all: Vec<Stretch>, ink: ui.Color) {
+    let half = TRACE_LINE / 2.0
+    for r in all { if r.y > TRACE_PAD { paint(mut v, r.from, TRACE_PAD, r.to - r.from, r.y - TRACE_PAD, t.loss) } }
+    for i in 0..all.len() {
+        let r = all[i]
+        let before: Option<Stretch> = if i > 0 && all[i - 1].to == r.from { .Some(all[i - 1]) } else { .None }
+        // Una caída de una sola columna es una raya, y no dos pegadas.
+        if is_spike(all, i) {
+            let top = std.f32.min(all[i - 1].y, all[i + 1].y) - half
+            paint(mut v, r.from - 0.5, top, 2.0, r.y + half - top, ink)
+            continue
+        }
+        // Los primeros segundos de historial son menos de un píxel: que se vean.
+        let least: f32 = if all.len() == 1 { 2.0 } else { 0.0 }
+        paint(mut v, r.from, r.y - half, std.f32.max(r.to - r.from, least), TRACE_LINE, ink)
+        if before is .Some(p) && !is_spike(all, i - 1) {
+            let (top, bottom) = (std.f32.min(p.y, r.y), std.f32.max(p.y, r.y))
+            paint(mut v, r.from - half, top - half, TRACE_LINE, bottom - top + TRACE_LINE, ink)
+        }
+    }
+}
+
+/// Un tramo de una columna que cae entre otros dos.
+fn is_spike(all: Vec<Stretch>, i: u64) -> bool {
+    if i == 0 || i + 1 >= all.len() || all[i].to - all[i].from > 1.0 { return false }
+    all[i - 1].to == all[i].from && all[i + 1].from == all[i].to && all[i].y > all[i - 1].y && all[i].y > all[i + 1].y
+}
+
+/// Lo que tarda en pasar de una altura a otra, para que la memoria no vaya a saltos.
+const CURVE_W: f32 = 6.0
+
+/// La memoria de un nodo, sin escalones. Son dos trazos por tramo como mucho, así que se reparten en varios lienzos.
+fn draw_curve(mut v: ui.View<Msg>, all: Vec<Stretch>, w: f32, h: f32, ink: ui.Color) {
+    let style = ui.canvas.StrokeStyle { width: TRACE_LINE, ..ui.canvas.StrokeStyle.plain(ink) }
+    let per = ui.canvas.CTX_STROKES / 2
+    for part in 0..(all.len() + per - 1) / per {
+        v.canvas_static("curve-$part", ui.Size { w, h }) { mut c =>
+            for i in part * per..std.num.min((part + 1) * per, all.len()) {
+                let r = all[i]
+                let next: Option<Stretch> = if i + 1 < all.len() && all[i + 1].from == r.to { .Some(all[i + 1]) } else { .None }
+                let bend = if next is .None { r.to } else { std.f32.max(r.from, r.to - CURVE_W) }
+                c.line(ui.canvas.Pt.new(r.from, r.y), ui.canvas.Pt.new(bend, r.y), style)
+                if next is .Some(n) { c.line(ui.canvas.Pt.new(bend, r.y), ui.canvas.Pt.new(n.from, n.y), style) }
+            }
+        }
+    }
+}
+
+/// Las ejecuciones de un CronJob, sobre una raya donde se ha estado mirando. Las que fallaron, con un aspa.
+fn draw_runs(s: State, mut v: ui.View<Msg>, t: Theme, b: Beat, w: f32, h: f32, axis: TimeAxis) {
+    let marks = run_marks(s.runs_of(b.key), axis)
+    let track = track_of(.Jobs) ?? 0
+    let read = s.history.read_between(track, axis.from, axis.step, axis.count, s.history.live_until(track, s.now()))
+    let y = std.f32.floor(h / 2.0)
+    v.stack("line", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let watched: Vec<Stretch> = Vec.new()
+        let gaps: Vec<Stretch> = Vec.new()
+        for i in 0..read.len() {
+            let r = Stretch { from: i.to_f32(), to: (i + 1).to_f32(), y }
+            if read[i] { extend(mut watched, r) } else { extend(mut gaps, r) }
+        }
+        paint_gaps(mut v, t, gaps)
+        for r in watched { paint(mut v, r.from, y, r.to - r.from, 1.0, t.line) }
+        for m in marks {
+            if m.ok { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.f32.floor(m.x) - 3.0, y - 5.0, 6.0, 10.0), fill: t.beat, radius: 1.0 }) }
+        }
+        let failed = [m.x for m in marks if !m.ok]
+        let style = ui.canvas.StrokeStyle { width: 2.0, ..ui.canvas.StrokeStyle.plain(t.bad) }
+        let per = ui.canvas.CTX_STROKES / 2
+        for part in 0..(failed.len() + per - 1) / per {
+            v.canvas_static("failed-$part", ui.Size { w, h }) { mut c =>
+                for i in part * per..std.num.min((part + 1) * per, failed.len()) {
+                    let x = failed[i]
+                    c.line(ui.canvas.Pt.new(x - 4.0, y - 4.0), ui.canvas.Pt.new(x + 4.0, y + 4.0), style)
+                    c.line(ui.canvas.Pt.new(x + 4.0, y - 4.0), ui.canvas.Pt.new(x - 4.0, y + 4.0), style)
+                }
+            }
+        }
+    }
+}

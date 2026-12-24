@@ -1,0 +1,116 @@
+/// Tests de los horarios de los CronJobs: con palabras solo cuando es seguro, y la próxima vez.
+namespace venule
+
+fn words(expr: str) -> str { cron_words(.Es, expr) }
+
+test "schedules with an exact name are said in words" {
+    assert words("* * * * *") == "cada minuto"
+    assert words("*/1 * * * *") == "cada minuto"
+    assert words("*/30 * * * *") == "cada 30 min"
+    assert words("0 * * * *") == "cada hora"
+    assert words("@hourly") == "cada hora"
+    assert words("15 * * * *") == "cada hora, en el minuto 15"
+    assert words("0 */2 * * *") == "cada 2 h"
+    assert words("5 */6 * * *") == "cada 6 h, en el minuto 5"
+    assert words("0 3 * * *") == "cada día a las 03:00"
+    assert words("30 1 * * *") == "cada día a la 01:30"
+    assert words("@daily") == "cada día a las 00:00"
+    assert words("0 7 1 * *") == "el día 1 de cada mes a las 07:00"
+    assert words("0 7 * * 1") == "los lunes a las 07:00"
+    assert words("0 7 * * 0") == "los domingos a las 07:00"
+    assert words("  0  9 * * 1-5 ") == "de lunes a viernes a las 09:00"
+    assert cron_words(.En, "0 1 * * 3") == "on Wednesdays at 01:00"
+    assert cron_words(.En, "0 7 1 * *") == "on day 1 of each month at 07:00"
+}
+
+test "a schedule that has no exact name is not said" {
+    // Cada 7 minutos no sería verdad: del 56 salta al 0.
+    let odd: Vec<str> = [
+        "*/7 * * * *", "0 */5 * * *", "*/60 * * * *", "0 */24 * * *", "0,30 * * * *", "0 9-17 * * *", "10-20 * * * *",
+        // El 31 no es de todos los meses.
+        "0 0 31 * *", "0 0 29 * *", "0 0 1 1 *", "0 0 1 * 1", "0 0 * * 6,0", "0 0 */2 * *", "*/5 3 * * *",
+        "@every 90m", "@yearly", "CRON_TZ=Europe/Madrid 0 3 * * *", "TZ=UTC 0 3 * * *", "60 * * * *", "0 24 * * *",
+        "0 0 * * 8", "0 0 0 * *", "", "hola", "0 3 * *", "+5 * * * *", "0 3 * * MON", "*/0 * * * *", "99999999999999999999999 * * * *",
+    ]
+    for expr in odd { assert words(expr) == "" }
+}
+
+fn cron_at(schedule: str, zone: str, last: str) -> CronRow {
+    CronRow {
+        r#namespace: "tienda", name: "c", schedule: schedule.clone(), time_zone: zone.clone(), suspended: false, active: 0,
+        last_at: if last == "" { .None } else { .Some(when(last)) }, last_ok_at: .None, health: .Healthy,
+    }
+}
+
+fn when(text: str) -> i64 { seconds(.Some(text.clone())) }
+
+/// Cuándo le toca, visto a las 10:00 UTC del 23/12/2026 (`NOW`).
+fn next_text(schedule: str, zone: str, last: str) -> str needs { std.sys.Fs } {
+    match next_run(cron_at(schedule, zone, last), NOW) {
+        .Some(at) => std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 }),
+        .None => "-",
+    }
+}
+
+test "the next run is computed in the time zone of the cronjob" {
+    provide { std.sys.SystemFs } {
+        assert next_text("0 3 * * *", "UTC", "") == "2026-12-24T03:00:00Z"
+        assert next_text("0 3 * * *", "Etc/UTC", "") == "2026-12-24T03:00:00Z"
+        assert next_text("0 12 * * *", "Europe/Madrid", "") == "2026-12-23T11:00:00Z"
+        // Justo ahora ya no cuenta.
+        assert next_text("0 * * * *", "UTC", "") == "2026-12-23T11:00:00Z"
+        for bad in ["Marte/Base", "../../../etc/passwd", "/etc/localtime"] { assert next_text("0 3 * * *", bad, "") == "-" }
+    }
+}
+
+test "in summer the next run follows the clock of its zone" {
+    provide { std.sys.SystemFs } {
+        // El 28/03/2027 a las 2:00 pasan a ser las 3:00 en Madrid.
+        let before = when("2027-03-27T12:00:00Z")
+        assert next_run(cron_at("0 9 * * *", "Europe/Madrid", ""), before) == .Some(when("2027-03-28T07:00:00Z"))
+        // Las 2:30 de ese día no existen.
+        assert next_run(cron_at("30 2 * * *", "Europe/Madrid", ""), before) == .Some(when("2027-03-29T00:30:00Z"))
+    }
+}
+
+test "without a time zone, the next run is said only if it is the same wherever the cluster is" {
+    provide { std.sys.SystemFs } {
+        assert next_text("* * * * *", "", "") == "2026-12-23T10:01:00Z"
+        assert next_text("*/5 * * * *", "", "2026-12-23T09:55:00Z") == "2026-12-23T10:05:00Z"
+        assert next_text("*/15 * * * *", "", "") == "2026-12-23T10:15:00Z"
+        assert next_text("7,22,37,52 * * * *", "", "") == "2026-12-23T10:07:00Z"
+        let unsure: Vec<str> = ["0 9-17 * * *", "0 3 * * *", "0 3,4 * * *", "0 0 * * 1-5", "*/15 * * * 1"]
+        for schedule in unsure { assert next_text(schedule, "", "2026-12-22T15:00:00Z") == "-" }
+        // A y media o a menos cuarto, según el clúster.
+        for schedule in ["0 * * * *", "*/30 * * * *"] { assert next_text(schedule, "", "") == "-" }
+    }
+}
+
+test "the last run tells which time zones the cluster can be in" {
+    provide { std.sys.SystemFs } {
+        assert next_text("0 * * * *", "", "2026-12-23T09:00:00Z") == "2026-12-23T11:00:00Z"
+        // Un clúster a media hora de los demás.
+        assert next_text("0 * * * *", "", "2026-12-23T09:30:00Z") == "2026-12-23T10:30:00Z"
+        assert next_text("*/30 * * * *", "", "2026-12-23T09:30:00Z") == "2026-12-23T10:30:00Z"
+        assert next_text("20 * * * 1-5", "", "2026-12-23T09:20:00Z") == "2026-12-23T10:20:00Z"
+        // En un clúster dos horas por delante, las 17:00 son las 15:00 UTC: cuadra, y no es UTC.
+        assert next_text("0 9-17 * * *", "", "2026-12-22T15:00:00Z") == "-"
+        // Solo cuadra una, pero puede haber cambiado de hora desde entonces.
+        assert next_text("0 3 * * *", "", "2026-12-23T03:00:00Z") == "-"
+        // No cuadra ninguna, porque el horario se ha cambiado después: no dice nada.
+        assert next_text("0 * * * *", "", "2026-12-23T09:07:00Z") == "-"
+        assert next_text("*/15 * * * *", "", "2026-12-23T09:07:00Z") == "2026-12-23T10:15:00Z"
+    }
+}
+
+test "when nobody can tell, there is no next run" {
+    provide { std.sys.SystemFs } {
+        // Kubernetes y cron no juntan igual el día del mes y el de la semana.
+        assert next_text("0 0 1 * 1", "UTC", "") == "-"
+        assert next_text("0 0 */2 * 1", "UTC", "") == "-"
+        assert next_text("0 0 1 * ?", "UTC", "") == "2027-01-01T00:00:00Z"
+        assert next_text("@every 1h", "UTC", "") == "-"
+        assert next_text("0 0 30 2 *", "UTC", "") == "-"
+        assert next_run(CronRow { suspended: true, ..cron_at("0 * * * *", "UTC", "") }, NOW) is .None
+    }
+}

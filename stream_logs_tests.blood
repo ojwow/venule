@@ -1,0 +1,251 @@
+/// Tests de las tareas de los logs, con un servidor de mentira que escucha en un socket de verdad.
+namespace venule
+
+/// Lo que contesta el servidor y lo que le han pedido.
+struct Book {
+    /// El JSON de cada pregunta por los pods; el último se repite.
+    pods: Vec<str> = Vec.new(),
+    /// La respuesta entera de cada log que se pide, en orden. Después de la última, se queda callado.
+    logs: Vec<str> = Vec.new(),
+    asked: Vec<str> = Vec.new(),
+    /// Las conexiones que ha cortado el otro lado estando abiertas.
+    cut: u64 = 0,
+}
+
+fn ok_log(text: str) -> str { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${hex(text.len)}\r\n$text\r\n" }
+
+fn hex(n: u64) -> str { std.text.fmt_hex_u64(n, 1) }
+
+const LAST_CHUNK: str = "0\r\n\r\n"
+
+fn no_log(status: str, message: str) -> str {
+    let body = r#"{"kind":"Status","message":"MSG"}"#.replace("MSG", message)
+    "HTTP/1.1 $status\r\nContent-Length: ${body.len}\r\n\r\n$body"
+}
+
+fn pods_json(names: [str]) -> str {
+    let items: Vec<str> = [r#"{"metadata":{"name":"NAME"},"spec":{"containers":[{"name":"app"}]},"status":{"containerStatuses":[{"name":"app","state":{"running":{}}}]}}"#.replace("NAME", n) for n in names]
+    r#"{"items":[ITEMS]}"#.replace("ITEMS", std.text.join(items, ","))
+}
+
+/// Atiende conexiones, una detrás de otra, hasta que le piden `/fin`.
+fn serve_book(listener: std.os.Fd, book: std.sync.Mutex<Book>) needs { std.sys.Net } {
+    loop {
+        let done = try {
+            let peer = provide { std.sys.Unix.Live } { std.sys.Unix.accept(listener)? }
+            defer std.sys.Net.close_quiet(move peer)
+            let bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(peer, mut bytes)?
+            let asked = std.text.split(std.text.from_utf8_lossy(bytes.view_of()), " ")[1].clone()
+            if asked == "/fin" { true } else {
+                let reply = book.with { mut b => b.answer(asked) }
+                if reply != "" { std.sys.Net.send(peer, reply)? }
+                if asked.contains("/log?") && !reply.ends_with(LAST_CHUNK) && !reply.contains("Content-Length") {
+                    // Sigue abierta hasta que cuelgue quien ha llamado.
+                    bytes.clear()
+                    let _ = std.sys.Net.recv(peer, mut bytes)?
+                    book.with { mut b => b.cut += 1 }
+                }
+                false
+            }
+        } catch { std.sys.IoError { .. } => false }
+        if done { return }
+    }
+}
+
+fn Book.answer(mut b: Book, asked: str) -> str {
+    b.asked.push(asked.clone())
+    if asked.contains("/log?") {
+        if b.logs.len() == 0 { return ok_log("2026-12-24T18:45:09Z callado\n") }
+        return b.logs.try_remove(0) ?? ""
+    }
+    let body = if b.pods.len() > 1 { b.pods.try_remove(0) ?? "" } else { b.pods[0].clone() }
+    if body.starts_with("HTTP/") { return body }
+    "HTTP/1.1 200 OK\r\nContent-Length: ${body.len}\r\n\r\n$body"
+}
+
+/// Lo que ha pasado: las líneas, cómo ha quedado cada contenedor, lo que se ha pedido y lo que ha tardado en cortarse.
+struct LogWatch {
+    lines: str,
+    board: str,
+    asked: Vec<str>,
+    cut: u64,
+    stop_ns: u64,
+}
+
+/// Lee logs contra ese servidor hasta que `enough` líneas hayan llegado o pasen 8 segundos, y luego deja de mirar.
+fn watch_book(move book: Book, ask: LogAsk, enough: u64) -> LogWatch
+    needs { std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let place = test_place()?
+    let path = socket_path(place)
+    let listener = std.sys.Unix.listen(path, 32)?
+    let shared = std.sync.Mutex.new(move book)
+    let scribe = new_scribe()
+    let out = LogWatch { lines: "", board: "", asked: Vec.new(), cut: 0, stop_ns: 0 }
+    scribe.with { mut s => s.logs.start(ask) }
+    scope {
+        let a = fork { serve_book(listener, shared) }
+        let b = fork { serve_book(listener, shared) }
+        let c = fork { serve_book(listener, shared) }
+        provide { UnixClient(path) } {
+            scope {
+                let reader = fork { run_logs(path, scribe) }
+                let end = std.perf.now_ns() + 8_000_000_000
+                while std.perf.now_ns() < end {
+                    std.time.sleep(std.time.millis(20))
+                    let count = scribe.with { mut s => s.logs.lines.len() }
+                    let over = scribe.with { mut s => s.logs.board.sources.len() > 0 && s.logs.board.sources.all { x => !x.claimed && x.state == .Denied } }
+                    if count >= enough || over { break }
+                }
+                let _ = scribe.with { mut s => { out.lines = seen_lines(s.logs.lines); out.board = board_text(s.logs.board) } }
+                let start = std.perf.now_ns()
+                scribe.with { mut s => s.logs.stop() }
+                // Al dejar de mirar se corta lo que esté abierto, aunque la tarea siga.
+                std.time.sleep(std.time.millis(150))
+                out.cut = shared.with { mut b => b.cut }
+                out.stop_ns = std.perf.now_ns() - start
+                reader.cancel()
+            }
+            for _ in 0..3u64 { let _ = get_text("$API/fin") }
+        }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+    }
+    out.asked = shared.with { mut b => b.asked.clone() }
+    let _ = std.sync.Mutex.into_inner(move shared)
+    let _ = std.sync.Mutex.into_inner(move scribe)
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Fs.remove_tree(place)?
+    out
+}
+
+fn seen_lines(lines: Vec<LogLine>) -> str {
+    std.text.join([match l.note { .Some(.Ended(why, code)) => "[acaba $why $code]", .Some(.Restarted) => "[reinicio]", .Some(.PodGone) => "[no existe]", .Some(.Missed(n)) => "[faltan $n]", .None => l.text.clone() } for l in lines], "|")
+}
+
+test "a log is followed line by line and cut as soon as nobody looks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let book = Book { pods: [pods_json(["web-5d9f-a1"])], logs: [ok_log("2026-12-24T18:45:00Z uno\n2026-12-24T18:45:01Z dos\n")] }
+        let w = watch_book(move book, ask_for(.Main, false), 2)?
+        assert w.lines == "uno|dos"
+        assert w.board == "a1:leyendo"
+        assert w.cut == 1 && w.stop_ns < 400_000_000
+        assert w.asked[0] == "/api/v1/namespaces/tienda/pods?limit=500&labelSelector=app%3Dweb"
+        assert w.asked[1] == "/api/v1/namespaces/tienda/pods/web-5d9f-a1/log?timestamps=true&container=app&follow=true&tailLines=1000"
+        assert w.asked.len() == 2
+    }
+}
+
+test "a stream that is cut goes on where it was, with no line twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = "2026-12-24T18:45:00.1Z uno\n2026-12-24T18:45:00.2Z dos\n2026-12-24T18:45:00.2Z tres\n"
+        let book = Book {
+            pods: [pods_json(["web-5d9f-a1"])],
+            logs: [
+                "${ok_log(first)}$LAST_CHUNK",
+                ok_log("${first}2026-12-24T18:45:00.2Z cuatro\n2026-12-24T18:45:03Z cinco\n"),
+            ],
+        }
+        let w = watch_book(move book, ask_for(.Main, false), 5)?
+        assert w.lines == "uno|dos|tres|cuatro|cinco"
+        assert (w.asked.any { a => a.contains("&sinceTime=2026-12-24T18%3A45%3A00Z") })
+    }
+}
+
+test "a cut in the middle of a line does not leave it cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Anuncia más de lo que manda y cuelga: ni el trozo ni la hora de esa línea valen.
+        let text = "2026-12-24T18:45:00.1Z uno\n2026-12-24T18:45:00.2Z ente"
+        let broken = "HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n$text"
+        let book = Book { pods: [pods_json(["web-5d9f-a1"])], logs: [broken.clone(), ok_log("2026-12-24T18:45:00.1Z uno\n2026-12-24T18:45:00.2Z entera\n")] }
+        let w = watch_book(move book, ask_for(.Main, false), 2)?
+        assert w.lines == "uno|entera"
+        // Ni aunque el servidor cierre como si no hubiera más.
+        let closed = Book { pods: [pods_json(["web-5d9f-a1"])], logs: ["${ok_log(text)}$LAST_CHUNK", ok_log("2026-12-24T18:45:00.2Z entera\n")] }
+        assert watch_book(move closed, ask_for(.Main, false), 2)?.lines == "uno|entera"
+        // El mismo corte en el intento anterior tampoco es su final.
+        let pods = pods_json(["web-5d9f-a1"]).replace("\"name\":\"app\",\"state\"", "\"name\":\"app\",\"restartCount\":1,\"lastState\":{\"terminated\":{\"reason\":\"Error\",\"exitCode\":1}},\"state\"")
+        let whole = "${ok_log("2026-12-24T18:45:00.1Z uno\n2026-12-24T18:45:00.2Z entera")}$LAST_CHUNK"
+        let old = watch_book(Book { pods: [pods], logs: [broken, whole] }, ask_for(.Main, true), 3)?
+        assert old.lines == "uno|entera|[acaba Error 1]"
+    }
+}
+
+test "a pod that joins is read and one that goes says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let book = Book {
+            pods: [pods_json(["web-5d9f-a1"]), pods_json(["web-5d9f-b2"])],
+            logs: ["${ok_log("2026-12-24T18:45:00Z viejo\n")}$LAST_CHUNK", ok_log("2026-12-24T18:45:05Z nuevo\n")],
+        }
+        let w = watch_book(move book, ask_for(.Main, false), 3)?
+        assert w.lines == "viejo|[no existe]|nuevo"
+        assert w.board == "a1:ya-no-existe b2:leyendo"
+    }
+}
+
+test "every refusal is told apart, and reading the others goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let book = Book { pods: [pods_json(["web-5d9f-a1", "web-5d9f-b2"])], logs: [no_log("403 Forbidden", "no"), no_log("403 Forbidden", "no")] }
+        let denied = watch_book(move book, ask_for(.Main, false), 1)?
+        assert denied.board == "a1:sin-permiso b2:sin-permiso" && denied.lines == ""
+        let lost = Book { pods: [no_log("403 Forbidden", "no")], logs: [ok_log("2026-12-24T18:45:00Z hola\n")] }
+        // Sin permiso para ver los pods, el de uno conocido se lee igual.
+        let one = LogAsk { subject: LogSubject.Pod { r#namespace: "tienda", name: "suelto" }, ..ask_for(.Main, false) }
+        let w = watch_book(move lost, one, 1)?
+        assert w.lines == "hola" && w.board == "suelto:leyendo"
+        assert w.asked[0].ends_with("&fieldSelector=metadata.name%3Dsuelto")
+    }
+}
+
+test "a line of 1 MB without a jump arrives cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let long = "2026-12-24T18:45:00Z ${std.text.repeat("x", 1024 * 1024)}\n2026-12-24T18:45:01Z fin\n"
+        let book = Book { pods: [pods_json(["web-5d9f-a1"])], logs: [ok_log(long)] }
+        let w = watch_book(move book, ask_for(.Main, false), 2)?
+        assert w.lines == "${std.text.repeat("x", LOG_LINE_MAX)}|fin"
+    }
+}
+
+test "a file is new, private and never written over" {
+    provide { std.sys.Host } {
+        let place = test_place()?
+        let job = SaveJob { dir: place.clone(), name: "web-20261224-194500", text: "hola\n" }
+        let one = save_new(job)?
+        let two = save_new(SaveJob { text: "otra\n", ..job.clone() })?
+        assert one == "$place/web-20261224-194500.log" && two == "$place/web-20261224-194500-2.log"
+        assert std.sys.Fs.read_text(one)? == "hola\n" && std.sys.Fs.read_text(two)? == "otra\n"
+        assert std.sys.Fs.stat(one)?.mode & 511 == 384
+        // Un enlace que ya estuviera ahí tampoco se sigue.
+        std.sys.Fs.symlink("$place/victima", "$place/enlace.log")?
+        assert save_new(SaveJob { name: "enlace", ..job.clone() })? == "$place/enlace-2.log"
+        assert !std.sys.Fs.exists("$place/victima")?
+        assert (try save_new(SaveJob { dir: "$place/no-existe", ..job })) is .Err(_)
+        std.sys.Fs.remove_tree(place)?
+    }
+}
+
+test "the downloads folder is the one of the desktop" {
+    assert downloads_in("# x\nXDG_DESKTOP_DIR=\"$$HOME/Escritorio\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Descargas\"\n", "/home/ana") == "/home/ana/Descargas"
+    assert downloads_in("XDG_DOWNLOAD_DIR=\"/datos/bajadas\"", "/home/ana") == "/datos/bajadas"
+    assert downloads_in("", "/home/ana") == ""
+    assert log_file_name(WEB, 1_798_137_900, 3600) == "web-20261224-194500"
+    // Un nombre no puede llevar a otra carpeta.
+    assert log_file_name(LogSubject.Pod { r#namespace: "x", name: "a/../b" }, 1_798_137_900, 3600) == "a_.._b-20261224-194500"
+    // Y cabe en el límite del disco, con lo que se le pone detrás.
+    assert log_file_name(LogSubject.Pod { r#namespace: "x", name: std.text.repeat("a", 253) }, 1_798_137_900, 3600).len < 240
+    provide { std.sys.Host } {
+        let place = test_place()?
+        std.sys.Fs.make_dir_all("$place/.config")?
+        let env = std.sys.EnvMap.from([("HOME", place.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert downloads_dir() == place
+            std.sys.Fs.make_dir_all("$place/Bajadas")?
+            std.sys.Fs.write_atomic("$place/.config/user-dirs.dirs", "XDG_DOWNLOAD_DIR=\"$$HOME/Bajadas\"\n")?
+            assert downloads_dir() == "$place/Bajadas"
+        }
+        std.sys.Fs.remove_tree(place)?
+    }
+}

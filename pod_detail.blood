@@ -1,0 +1,311 @@
+/// Un pod entero, como lo enseña el detalle de su carga: contenedores, condiciones y eventos. Las listas de miles de pods
+/// no lo necesitan y usan solo `PodRow`.
+namespace venule
+
+struct PodDetail {
+    row: PodRow,
+    labels: Vec<Label> = Vec.new(),
+    phase: str = "",
+    /// Lo que dice Kubernetes del pod entero, como por qué lo ha expulsado.
+    message: str = "",
+    /// Primero los normales y luego los de arranque.
+    containers: Vec<ContainerRow> = Vec.new(),
+    conditions: Vec<Condition> = Vec.new(),
+}
+
+@derive(Copy, Eq)
+enum ContainerRole {
+    Main,
+    /// De arranque: acaba antes de que empiecen los normales.
+    Init,
+    /// De arranque, pero sigue en marcha con ellos.
+    Sidecar,
+}
+
+struct ContainerRow {
+    name: str,
+    role: ContainerRole = .Main,
+    image: str = "",
+    ready: bool = false,
+    restarts: u32 = 0,
+    /// Los que llevaba cuando su pod estuvo listo por última vez, o cuando Venule empezó a mirarlo: ver `Watched`.
+    base: Option<u32> = .None,
+    state: ContainerState = .Unknown,
+    /// Cómo acabó la vez anterior.
+    last: Option<Ending> = .None,
+    /// Lo que pide y lo que puede usar como mucho: recurso y cantidad.
+    requests: Vec<Label> = Vec.new(),
+    limits: Vec<Label> = Vec.new(),
+}
+
+enum ContainerState {
+    /// Kubernetes aún no ha dicho nada de él.
+    Unknown,
+    Waiting { reason: str, message: str },
+    Running { since: Option<i64> },
+    Ended(Ending),
+}
+
+/// Cómo acabó un contenedor.
+struct Ending {
+    reason: str,
+    exit: i64,
+    message: str,
+    at: Option<i64>,
+}
+
+struct Condition {
+    name: str,
+    status: str,
+    reason: str,
+    message: str,
+    since: Option<i64>,
+}
+
+fn PodDetail.of(row: PodRow) -> PodDetail { PodDetail { row: row.clone() } }
+
+fn PodDetail.condition(p: PodDetail, name: str) -> Option<Condition> {
+    for c in p.conditions { if c.name == name { return .Some(c.clone()) } }
+    .None
+}
+
+// Cómo está.
+
+/// Lo que se tarda como mucho en apuntar que un pod ha dejado de estar listo.
+const LATE_SECS: i64 = 5
+/// Un contenedor que se ha reiniciado estas veces sin llegar a estar listo está roto, aunque ahora esté en marcha.
+const TOO_MANY_RESTARTS: u32 = 3
+
+/// Lo que cuenta un pod en el mapa.
+@derive(Copy, Eq)
+enum PodClass {
+    Broken,
+    /// Arranca, espera o se cierra.
+    Waiting,
+    /// Recibe tráfico.
+    Ready,
+    /// Ha terminado bien y se ha quedado ahí, como los que deja un nodo al apagarse. No es una réplica.
+    Finished,
+}
+
+fn PodDetail.class(p: PodDetail) -> PodClass {
+    if p.row.finished { return .Finished }
+    match p.standing().0 {
+        .Broken => .Broken,
+        .Rolling => .Waiting,
+        .Healthy => .Ready,
+    }
+}
+
+/// Cómo está un pod y la palabra de Kubernetes que lo dice; vacía si está listo. Sabe más que `pod_health`: puede no estar
+/// listo con todos sus contenedores listos, a uno que espera un nodo se le puede haber dicho que no hay ninguno, y uno
+/// que está en marcha puede llevar varios cierres seguidos.
+fn PodDetail.standing(p: PodDetail) -> (Health, str) {
+    let row = p.row
+    if row.finished { return (.Healthy, pod_word(row)) }
+    if row.healthy {
+        // Los Services miran esta condición, que puede pedir más que los contenedores (`readinessGates`).
+        let .Some(c) = p.condition("Ready") else { return (.Healthy, "") }
+        if c.status == "True" { return (.Healthy, "") }
+        return (.Rolling, if c.reason == "" { "NotReady" } else { c.reason.clone() })
+    }
+    if pod_health(row) == .Broken { return (.Broken, pod_word(row)) }
+    if row.reason != "Terminating" {
+        for c in p.containers {
+            if crashed_before(c) is .Some(end) && p.restarts_unready(c) >= TOO_MANY_RESTARTS {
+                return (.Broken, if end.reason == "" { "Error" } else { end.reason.clone() })
+            }
+        }
+    }
+    if row.reason == "Pending" && p.condition("PodScheduled") is .Some(c) && c.status == "False" && c.reason != "" {
+        return (.Rolling, c.reason.clone())
+    }
+    (.Rolling, pod_word(row))
+}
+
+/// Cómo se cerró un contenedor que falló y ha vuelto a arrancar, si aún no está listo.
+fn crashed_before(c: ContainerRow) -> Option<Ending> {
+    if c.ready || c.restarts == 0 || !(c.state is .Running { .. }) { return .None }
+    let .Some(end) = c.last else { return .None }
+    if end.exit == 0 { .None } else { .Some(end.clone()) }
+}
+
+/// El último cierre de un pod que arranca después de haber fallado.
+fn PodDetail.crash(p: PodDetail) -> Option<Ending> {
+    if p.class() != .Waiting || p.row.reason == "Terminating" { return .None }
+    for c in p.containers { if crashed_before(c) is .Some(end) { return .Some(end) } }
+    .None
+}
+
+/// Las veces que se ha reiniciado un contenedor desde que su pod estuvo listo, al menos: el clúster solo da el total, así
+/// que cuentan todas si nunca lo ha estado y, si no, las que ha visto Venule.
+fn PodDetail.restarts_unready(p: PodDetail, c: ContainerRow) -> u32 {
+    if p.never_ready() { return c.restarts }
+    let .Some(base) = c.base else { return std.num.min(c.restarts, 1) }
+    if c.restarts > base { c.restarts - base } else { 0 }
+}
+
+/// `Ready` no ha cambiado desde que el pod llegó a su nodo.
+fn PodDetail.never_ready(p: PodDetail) -> bool {
+    let .Some(ready) = p.condition("Ready") else { return false }
+    let .Some(since) = ready.since else { return false }
+    let placed = if p.condition("PodScheduled") is .Some(c) { c.since ?? 0 } else { 0 }
+    ready.status != "True" && since <= std.num.max(p.row.created_at, placed) + LATE_SECS
+}
+
+/// Lo que se recuerda de un contenedor de un mapa al siguiente, para contar sus reinicios: los que llevaba la última vez
+/// que su pod estuvo listo o, si no se vio, la primera vez que se le vio sin estarlo.
+struct Watched {
+    /// El pod y el contenedor.
+    key: str,
+    restarts: u32,
+    /// Desde cuándo no está listo su pod; `.None` si lo está.
+    lost: Option<i64>,
+}
+
+/// Pone en cada contenedor sus reinicios de partida y devuelve lo que hay que recordar para la próxima vez.
+fn watch_restarts(mut pods: Vec<PodDetail>, before: Vec<Watched>) -> Vec<Watched> {
+    let known: std.Map<str, u64> = std.Map.new()
+    for i in 0..before.len() { let _ = known.ensure(before[i].key.clone(), i) }
+    let out: Vec<Watched> = Vec.new()
+    for i in 0..pods.len() {
+        let ready = pods[i].condition("Ready")
+        let lost: Option<i64> = if ready is .Some(c) && c.status != "True" { c.since } else { .None }
+        for k in 0..pods[i].containers.len() {
+            let restarts = pods[i].containers[k].restarts
+            let key = "${pods[i].row.name}/${pods[i].containers[k].name}"
+            let base = restarts
+            if lost is .Some(_) && known.index_of_str_opt(key) is .Some(at) {
+                let old = before[known.values_view()[at]]
+                // Con otra hora, entre medias volvió a estar listo.
+                if old.lost is .None || old.lost == lost { base = std.num.min(old.restarts, restarts) }
+            }
+            pods[i].containers[k].base = .Some(base)
+            out.push(Watched { key, restarts: base, lost })
+        }
+    }
+    out
+}
+
+/// Cuándo volverá a arrancar un contenedor en CrashLoopBackOff: Kubernetes cuenta la espera desde que se cerró.
+fn ContainerRow.retry_at(c: ContainerRow) -> Option<i64> {
+    let .Waiting { reason, message } = c.state else { return .None }
+    if reason != "CrashLoopBackOff" { return .None }
+    let .Some(end) = c.last else { return .None }
+    let .Some(at) = end.at else { return .None }
+    let .Some(wait) = back_off(message) else { return .None }
+    .Some(at + wait)
+}
+
+/// Los segundos de `back-off 2m40s restarting failed container…`.
+fn back_off(message: str) -> Option<i64> {
+    let head = "back-off "
+    if !message.starts_with(head) { return .None }
+    let total: i64 = 0
+    let n: i64 = 0
+    for i in head.len..message.len {
+        let c = std.text.byte(message, i)
+        match c {
+            _ if c >= '0' && c <= '9' => n = n * 10 + (c - '0').to_i64(),
+            'h' => { total += n * 3600; n = 0 },
+            'm' => { total += n * 60; n = 0 },
+            's' => { total += n; n = 0 },
+            _ => return if c == ' ' && total > 0 { .Some(total) } else { .None },
+        }
+        if total > 86_400 || n > 86_400 { return .None }
+    }
+    .None
+}
+
+// Del JSON de la API.
+
+fn parse_pod_details(json: str) -> Vec<PodDetail> fails { ParseError } {
+    let body: ApiList<ApiPod> = decode_list<ApiPod>(json)?
+    [to_detail(p) for p in body.items.all]
+}
+
+fn to_detail(p: ApiPod) -> PodDetail {
+    let spec = p.spec ?? ApiPodSpec {}
+    let status = p.status ?? ApiPodStatus {}
+    let meta = p.metadata ?? ApiMeta {}
+    let containers: Vec<ContainerRow> = Vec.new()
+    let mains: Vec<ApiContainerStatus> = status.containerStatuses ?? Vec.new()
+    let inits: Vec<ApiContainerStatus> = status.initContainerStatuses ?? Vec.new()
+    for c in spec.containers ?? Vec.new() { containers.push(to_container(c, .Main, mains)) }
+    for c in spec.initContainers ?? Vec.new() {
+        containers.push(to_container(c, if (c.restartPolicy ?? "") == "Always" { .Sidecar } else { .Init }, inits))
+    }
+    PodDetail {
+        row: to_pod(p),
+        labels: to_labels(meta.labels),
+        phase: status.phase ?? "",
+        message: status.message ?? "",
+        containers,
+        conditions: [to_condition(c) for c in status.conditions ?? Vec.new()],
+    }
+}
+
+fn to_condition(c: ApiCondition) -> Condition {
+    Condition {
+        name: c.kind.clone() ?? "",
+        status: c.status.clone() ?? "",
+        reason: c.reason.clone() ?? "",
+        message: c.message.clone() ?? "",
+        since: instant(c.lastTransitionTime),
+    }
+}
+
+fn to_container(c: ApiContainer, role: ContainerRole, all: Vec<ApiContainerStatus>) -> ContainerRow {
+    let name = c.name ?? ""
+    let resources = c.resources ?? ApiNeeds {}
+    let out = ContainerRow {
+        name: name.clone(), role, image: short_image(c.image ?? ""), requests: to_amounts(resources.requests), limits: to_amounts(resources.limits),
+    }
+    for s in all {
+        if (s.name ?? "") != name { continue }
+        out.ready = s.ready ?? false
+        out.restarts = s.restartCount ?? 0
+        out.state = to_state(s.state ?? ApiContainerState {})
+        let last = s.lastState ?? ApiContainerState {}
+        if last.terminated is .Some(end) { out.last = .Some(to_ending(end)) }
+    }
+    out
+}
+
+fn to_state(s: ApiContainerState) -> ContainerState {
+    if s.waiting is .Some(w) { return ContainerState.Waiting { reason: w.reason.clone() ?? "", message: w.message.clone() ?? "" } }
+    if s.running is .Some(r) { return ContainerState.Running { since: instant(r.startedAt) } }
+    if s.terminated is .Some(end) { ContainerState.Ended(to_ending(end)) } else { .Unknown }
+}
+
+fn to_ending(e: ApiStateDetail) -> Ending {
+    Ending { reason: e.reason.clone() ?? "", exit: e.exitCode ?? 0, message: e.message.clone() ?? "", at: instant(e.finishedAt) }
+}
+
+/// Siempre en el mismo orden: el JSON no lo asegura.
+fn to_amounts(all: Option<std.Map<str, ApiWord>>) -> Vec<Label> {
+    let out: Vec<Label> = Vec.new()
+    if all is .Some(map) { map.for_each { key, value => out.push(Label { key: key.clone(), value: value.text.clone() }) } }
+    out.sort_by { (a: Label, b: Label) -> std.Ordering => a.key.cmp(b.key) }
+    out
+}
+
+/// Algo que la API da como número o como texto, igual que un puerto o una cantidad.
+struct ApiWord {
+    text: str,
+}
+
+impl std.Json for ApiWord {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.text, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> ApiWord fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ApiWord fails { std.json.Bad } {
+        while at < bytes.len && bytes[at] <= ' ' { at += 1 }
+        if at < bytes.len && bytes[at] == '"' {
+            let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+            return ApiWord { text }
+        }
+        let n: f64 = std.Json.from_json_at(bytes, mut at, depth)?
+        ApiWord { text: if n == std.f64.floor(n) { "${n.to_i64()}" } else { "$n" } }
+    }
+    fn absent() -> ApiWord fails { std.json.Bad } { ApiWord { text: "" } }
+}

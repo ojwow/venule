@@ -1,0 +1,130 @@
+/// Jobs y CronJobs, del JSON de la API al modelo.
+namespace venule
+
+fn parse_jobs(json: str) -> Vec<JobRow> fails { ParseError } {
+    let body: ApiList<ApiJob> = decode_list<ApiJob>(json)?
+    [to_job(item) for item in body.items.all]
+}
+
+fn parse_cronjobs(json: str) -> Vec<CronRow> fails { ParseError } {
+    let body: ApiList<ApiCronJob> = decode_list<ApiCronJob>(json)?
+    [to_cronjob(item) for item in body.items.all]
+}
+
+fn to_job(j: ApiJob) -> JobRow {
+    let meta = j.metadata ?? ApiMeta {}
+    let spec = j.spec ?? ApiJobSpec {}
+    let status = j.status ?? ApiJobStatus {}
+    let state: JobState = .Running
+    let reason = ""
+    let ended_at = instant(status.completionTime)
+    for c in status.conditions ?? Vec.new() {
+        if !is_true(c) { continue }
+        match c.kind ?? "" {
+            "Complete" => state = .Complete,
+            "Failed" => {
+                state = .Failed
+                reason = c.reason.clone() ?? ""
+                // `completionTime` solo lo llevan los que acaban bien.
+                ended_at = instant(c.lastTransitionTime)
+            },
+            "Suspended" => state = .Suspended,
+            // `FailureTarget` y `SuccessCriteriaMet` son el aviso de que va a acabar: aún no ha acabado.
+            _ => {}
+        }
+    }
+    let cron = ""
+    for o in meta.ownerReferences ?? Vec.new() {
+        if (o.kind ?? "") == "CronJob" { cron = o.name.clone() ?? "" }
+    }
+    JobRow {
+        r#namespace: meta.r#namespace ?? "",
+        name: meta.name ?? "",
+        cron,
+        state,
+        health: job_health(state),
+        succeeded: status.succeeded ?? 0,
+        completions: spec.completions ?? 1,
+        failed: status.failed ?? 0,
+        reason,
+        started_at: instant(status.startTime),
+        ended_at,
+        image: template_image(spec),
+    }
+}
+
+fn template_image(spec: ApiJobSpec) -> str {
+    let template = spec.template ?? ApiTemplate {}
+    first_image(template.spec ?? ApiPodSpec {})
+}
+
+fn to_cronjob(c: ApiCronJob) -> CronRow {
+    let meta = c.metadata ?? ApiMeta {}
+    let spec = c.spec ?? ApiCronSpec {}
+    let status = c.status ?? ApiCronStatus {}
+    let running: Vec<ApiOwner> = status.active ?? Vec.new()
+    let active = running.len().to_u32()
+    let last_at = instant(status.lastScheduleTime)
+    let last_ok_at = instant(status.lastSuccessfulTime)
+    CronRow {
+        r#namespace: meta.r#namespace ?? "",
+        name: meta.name ?? "",
+        schedule: spec.schedule ?? "",
+        time_zone: spec.timeZone ?? "",
+        suspended: spec.suspend ?? false,
+        active,
+        last_at,
+        last_ok_at,
+        health: cron_health(active, last_at, last_ok_at),
+        image: template_image((spec.jobTemplate ?? ApiJobTemplate {}).spec ?? ApiJobSpec {}),
+    }
+}
+
+@derive(std.Json)
+struct ApiJob {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiJobSpec> = .None,
+    status: Option<ApiJobStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiJobSpec {
+    completions: Option<u32> = .None,
+    template: Option<ApiTemplate> = .None,
+}
+
+@derive(std.Json)
+struct ApiJobStatus {
+    startTime: Option<str> = .None,
+    completionTime: Option<str> = .None,
+    succeeded: Option<u32> = .None,
+    failed: Option<u32> = .None,
+    conditions: Option<Vec<ApiCondition>> = .None,
+}
+
+@derive(std.Json)
+struct ApiCronJob {
+    metadata: Option<ApiMeta> = .None,
+    spec: Option<ApiCronSpec> = .None,
+    status: Option<ApiCronStatus> = .None,
+}
+
+@derive(std.Json)
+struct ApiCronSpec {
+    schedule: Option<str> = .None,
+    timeZone: Option<str> = .None,
+    suspend: Option<bool> = .None,
+    jobTemplate: Option<ApiJobTemplate> = .None,
+}
+
+@derive(std.Json)
+struct ApiJobTemplate {
+    spec: Option<ApiJobSpec> = .None,
+}
+
+@derive(std.Json)
+struct ApiCronStatus {
+    active: Option<Vec<ApiOwner>> = .None,
+    lastScheduleTime: Option<str> = .None,
+    lastSuccessfulTime: Option<str> = .None,
+}

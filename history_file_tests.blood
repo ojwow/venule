@@ -1,0 +1,489 @@
+/// Tests del archivo del historial, en una carpeta temporal de verdad.
+namespace venule
+
+/// Una carpeta nueva dentro de la temporal; dentro irá la de Venule, que aún no existe.
+fn fresh_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let home = "${std.sys.temp_dir()}/venule-historial-${random_name() ?? "x"}"
+    std.sys.Fs.create_dir_mode(home, PRIVATE_MODE) ?? ()
+    home
+}
+
+/// Los plazos de siempre, sin las esperas largas.
+fn brisk() -> Pace { Pace { turn_ms: 500, broken_ms: 500 } }
+
+fn mode_of(path: str) -> u32 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.mode.to_u32() % 512 } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Llega una lista de Deployments leída a la hora `at`.
+fn sees(scribe: std.sync.Mutex<Scribe>, ready: u32, at: i64) {
+    let reply = deploys_listed([load_of("pagos", ready, 3)], at, "")
+    scribe.with { mut s => s.note(reply) }
+}
+
+/// La historia que da a la ventana al abrir, y lo que dice después hasta que calla.
+fn first_history(out: std.sync.Channel<Reply>) -> History {
+    let .Ok(.HistoryReady { history, .. }) = out.recv_timeout(3_000 * MS) else { return History {} }
+    history
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Los apuntes del archivo, sin las lecturas.
+fn changes_in(path: str) -> str needs { std.sys.Fs } {
+    std.text.join([line.clone() for line in std.text.lines(text_of(path)) if line != "" && !line.contains(" + ")], "\n")
+}
+
+test "what is noted is written at once, private, and read the next time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let dir = "$home/estado/venule"
+        let path = history_path(dir, "https://uno:6443", "casa")
+        let now = wall_seconds()
+        for turn in 0..2i64 {
+            let scribe = new_scribe()
+            let out = std.sync.Channel.new<Reply>(4)
+            scope {
+                let writer = fork { run_history(dir, path, scribe, out) }
+                let before = first_history(out)
+                assert before.size() == if turn == 0 { 0 } else { 2 }
+                sees(scribe, 3, now - 20 + turn * 10)
+                sees(scribe, 3, now - 15 + turn * 10)
+                std.time.sleep(std.time.millis(1_300))
+                // Lo leído seguido se escribe una vez por minuto; lo que cambia, enseguida.
+                assert std.text.count(text_of(path), "$PAGOS 3 3 v") == (turn + 1).to_u64()
+                writer.cancel()
+            }
+            assert out.len() == 0
+            let _ = std.sync.Mutex.into_inner(move scribe)
+            std.sync.Channel.release(move out)
+        }
+        assert mode_of(dir) == 448 && mode_of(path) == 384 && mode_of("$path.cerrojo") == 384
+        let read = load_history(path, now)?
+        assert seen_between(read.reading.history, now - 20, now - 5, 15) == "3/3x15"
+        assert !read.untidy
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "each cluster has its own file, and its name does not tell which" {
+    let one = history_path("/x", "https://uno:6443", "casa")
+    assert one != history_path("/x", "https://dos:6443", "casa")
+    assert one != history_path("/x", "https://uno:6443", "trabajo")
+    assert one == history_path("/x", "https://uno:6443", "casa")
+    assert !one.contains("uno") && !one.contains("casa")
+    assert history_path("", "https://uno:6443", "casa") == ""
+}
+
+test "two venules on the same cluster: one writes, and the other takes over when it closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds() - 60
+        let first = new_scribe()
+        let second = new_scribe()
+        let out = std.sync.Channel.new<Reply>(4)
+        let other = std.sync.Channel.new<Reply>(4)
+        scope {
+            let writer = fork { write_history(home, path, brisk(), first, out) }
+            let _ = first_history(out)
+            sees(first, 3, now)
+            std.time.sleep(std.time.millis(700))
+            let reader = fork { write_history(home, path, brisk(), second, other) }
+            // Lee lo que había.
+            assert first_history(other).size() == 2
+            sees(second, 3, now + 1)
+            sees(first, 2, now + 5)
+            sees(second, 2, now + 6)
+            std.time.sleep(std.time.millis(1_300))
+            assert changes_in(path) == "$HISTORY_HEAD\n$now * D\n$now $PAGOS 3 3 v\n${now + 5} $PAGOS 2 3 x"
+            // `cancel` cortaría también a la otra: las dos son del mismo `scope`.
+            std.sync.Channel.close(out)
+            writer.join_ok()
+            // Ahora le toca a la otra, con lo que sabe.
+            sees(second, 1, now + 11)
+            std.time.sleep(std.time.millis(2_000))
+            assert changes_in(path).contains("${now + 11} $PAGOS 1 3 x")
+            reader.cancel()
+        }
+        // Que escriba la otra no es un fallo: nadie dice nada.
+        assert out.len() == 0 && other.len() == 0
+        let _ = std.sync.Mutex.into_inner(move first)
+        let _ = std.sync.Mutex.into_inner(move second)
+        std.sync.Channel.release(move out)
+        std.sync.Channel.release(move other)
+        let read = load_history(path, now)?
+        assert seen_between(read.reading.history, now, now + 12, 12) == "3/3x5 2/3x6 1/3"
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+/// Un disco lleno: se abre todo y no se escribe nada.
+layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, "") }
+    ..
+}
+
+/// Corre `run_history` un segundo y dice qué ha contado después del historial.
+fn told_in(dir: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let scribe = new_scribe()
+    let out = std.sync.Channel.new<Reply>(4)
+    let said = ""
+    scope {
+        let writer = fork { run_history(dir, path, scribe, out) }
+        let _ = first_history(out)
+        sees(scribe, 3, wall_seconds())
+        said = replies_until_quiet(out, 1_300)
+        writer.cancel()
+    }
+    let _ = std.sync.Mutex.into_inner(move scribe)
+    std.sync.Channel.release(move out)
+    said
+}
+
+test "without a place to write it works from memory and says so once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        // Donde tendría que haber una carpeta hay un archivo; nadie, tampoco root, puede escribir dentro.
+        std.sys.Fs.write_atomic("$home/archivo", "x")?
+        assert told_in("$home/archivo", "$home/archivo/latido") == "solo en memoria"
+        assert told_in("", "") == "solo en memoria"
+        provide { FullDisk } { assert told_in(home, "$home/lleno") == "solo en memoria" }
+        assert told_in(home, "$home/bien") == ""
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a cut line costs only itself, also when writing goes on after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds()
+        private_file(path)?
+        let old = "$HISTORY_HEAD\n${now - 60} + ${now - 90} D\n${now - 90} $PAGOS 2 3 x\n${now - 60} D tienda we"
+        replace_file(path, old)?
+        assert told_in(home, path) == ""
+        let read = load_history(path, now)?
+        assert read.reading.known && read.reading.history.marks[0].len() == 1
+        assert seen_between(read.reading.history, now - 90, now - 60, 3) == "2/3x3"
+        assert text_of(path).contains("D tienda we\n")
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a file with too much, open to others or of another version is written again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds()
+        let day: i64 = 86_400
+        // De hace nueve días a hoy, con una lectura por minuto.
+        let long = std.bytes.Bytes.new()
+        long.push_str("$HISTORY_HEAD\n${now - 9 * day} $PAGOS 3 3 v\n${now - 8 * day} $PAGOS 2 3 x\n${now - day} $PAGOS 3 3 v\n")
+        for i in 0..9 * 1440i64 { Entry.write(Entry.Read { track: 0, since: now - 9 * day + i * 60, at: now - 9 * day + i * 60 + 60 }, mut long) }
+        std.sys.Fs.write(path, long.into_vec())?
+        let before = std.sys.Fs.stat(path)?.len
+        let old = load_history(path, now)?
+        assert old.untidy
+        tidy_history(path, now)?
+        assert std.sys.Fs.stat(path)?.len * 100 < before
+        assert mode_of(path) == 384
+        let fresh = load_history(path, now)?
+        assert !fresh.untidy
+        assert file_text(fresh.reading.history) == file_text(old.reading.history)
+        assert seen_between(fresh.reading.history, now - 8 * day, now, 8) == "- 2/3x6 3/3"
+        // Una que ya está bien no se toca.
+        let inode = std.sys.Fs.stat(path)?.inode
+        tidy_history(path, now)?
+        assert std.sys.Fs.stat(path)?.inode == inode
+        // La de otra versión se guarda entera y se aprovecha lo que se entiende.
+        let newer = "venule-latido 7\n$now $PAGOS 1 3 x\n$now ? algo nuevo\n"
+        std.sys.Fs.write_atomic(path, newer)?
+        assert told_in(home, path) == ""
+        assert text_of("$path.antes") == newer
+        assert text_of(path).starts_with(HISTORY_HEAD) && text_of(path).contains("$now $PAGOS 1 3 x")
+        assert !std.sys.Fs.exists("$path.nuevo")?
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "of an enormous file only the end is read, and what is left out is not kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds()
+        let huge = std.bytes.Bytes.new()
+        huge.push_str("$HISTORY_HEAD\n$now $PAGOS 1 3 x\n")
+        huge.resize(MAX_HISTORY + 1000, 'x')
+        huge.push_str("\n$now D tienda web 2 2 v\n")
+        replace_file(path, huge.view_of())?
+        let read = load_history(path, now)?
+        assert read.untidy && read.reading.lines == 1
+        tidy_history(path, now)?
+        assert std.sys.Fs.stat(path)?.len < 100 && changes_in(path).contains("D tienda web 2 2 v")
+        assert !std.sys.Fs.exists("$path.antes")?
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a file deleted while it is being written starts again with all that is known" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds()
+        let scribe = new_scribe()
+        let out = std.sync.Channel.new<Reply>(4)
+        scope {
+            let writer = fork { write_history(home, path, brisk(), scribe, out) }
+            let _ = first_history(out)
+            sees(scribe, 3, now)
+            std.time.sleep(std.time.millis(1_000))
+            std.sys.Fs.remove(path) ?? ()
+            sees(scribe, 2, now + 5)
+            std.time.sleep(std.time.millis(2_500))
+            assert changes_in(path).contains("$PAGOS 2 3 x") && text_of(path).starts_with(HISTORY_HEAD)
+            writer.cancel()
+        }
+        assert out.len() == 0
+        let _ = std.sync.Mutex.into_inner(move scribe)
+        std.sync.Channel.release(move out)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "how the screen was left is kept, also while another venule writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        assert save_looks(home, [Ink.Look("a"), Ink.Note(Entry.Start { track: 0, at: T0 }), Ink.Look("b")]).len() == 1
+        assert text_of(look_path(home)) == "b"
+        let _ = save_looks("", [Ink.Look("c")])
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+/// Un disco que se llena mientras exista el archivo `flag`: de cada escritura entra la mitad.
+layer FillingDisk(flag: str): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if !(std.sys.Fs.exists(flag) ?? false) { return std.sys.Fs.write_all(fd, bytes)? }
+        std.sys.Fs.write_all(fd, bytes[0..bytes.len / 2])?
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+/// Una lectura cada 5 s de `from` a `to`, con las réplicas que diga `ready`.
+fn sees_all(scribe: std.sync.Mutex<Scribe>, from: i64, to: i64, ready: |i64| -> u32) {
+    let at = from
+    while at <= to {
+        sees(scribe, ready(at), at)
+        at += 5
+    }
+}
+
+/// Lo que ha visto la ventana, que es la verdad.
+fn window_of(scribe: std.sync.Mutex<Scribe>) -> History {
+    let h = History {}
+    let seen = scribe.with { mut s => std.mem.take(mut s.trail) }
+    for e in seen { h.apply(e.clone()) }
+    h
+}
+
+fn history_in(path: str, now: i64) -> History needs { std.sys.Fs } {
+    try { load_history(path, now)?.reading.history } catch { std.sys.IoError { .. } => History {} }
+}
+
+/// Escribe diez minutos con todo listo, llena el disco una hora en la que casi todo está caído, lo vacía y sigue. Devuelve
+/// lo que cuenta el archivo y lo que vio la ventana, en columnas de 5 s, y lo que se ha dicho.
+fn after_outage(pace: Pace) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let home = fresh_home()
+    let path = "$home/latido"
+    let flag = "$home/lleno"
+    let start = wall_seconds() - 6_000
+    let scribe = new_scribe()
+    let out = std.sync.Channel.new<Reply>(8)
+    let said = ""
+    provide { FillingDisk(flag) } {
+        scope {
+            let writer = fork { write_history(home, path, pace, scribe, out) }
+            let _ = first_history(out)
+            sees_all(scribe, start, start + 600) { _at => 3 }
+            std.time.sleep(std.time.millis(1_200))
+            private_file(flag) ?? ()
+            // Varias tandas, para que falle más de una vez.
+            for part in 0..3i64 {
+                sees_all(scribe, start + 605 + part * 1_200, start + 1_800 + part * 1_200) { at => if at % 600 < 120 { 3 } else { 0 } }
+                std.time.sleep(std.time.millis(1_200))
+            }
+            std.sys.Fs.remove(flag) ?? ()
+            sees_all(scribe, start + 4_205, start + 4_800) { _at => 3 }
+            std.time.sleep(std.time.millis(1_800))
+            said = replies_until_quiet(out, 100)
+            writer.cancel()
+        }
+    }
+    let read = history_in(path, wall_seconds())
+    let truth = window_of(scribe)
+    std.sys.Fs.remove_tree(home) ?? ()
+    let _ = std.sync.Mutex.into_inner(move scribe)
+    std.sync.Channel.release(move out)
+    (seen_between(read, start, start + 4_800, 960), seen_between(truth, start, start + 4_800, 960), said)
+}
+
+test "after a disk outage the file tells what happened meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (file, truth, said) = after_outage(brisk())
+        assert truth.contains("0/3")
+        assert file == truth
+        assert said == "se guarda|solo en memoria"
+    }
+}
+
+test "what does not fit in memory during a disk outage is a gap, and never the old values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (file, truth, _) = after_outage(Pace { backlog: 200, ..brisk() })
+        let (told, real) = (columns_of(file), columns_of(truth))
+        let lost: u64 = 0
+        for i in 0..real.len() { if told[i] == "-" { lost += 1 } else { assert told[i] == real[i] } }
+        assert lost > 200 && lost < 800
+        assert told[0] == "3/3" && told[959] == "3/3"
+    }
+}
+
+/// Deshace `columns_text`.
+fn columns_of(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in std.text.split(text, " ") {
+        let pair = std.text.split(part, "x")
+        let n = if pair.len() > 1 { std.text.parse_u64(pair[1]) ?? 0 } else { 1 }
+        for _ in 0..n { out.push(pair[0].clone()) }
+    }
+    out
+}
+
+test "the venule that takes over writes what it noted while it waited" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds() - 600
+        let first = new_scribe()
+        let second = new_scribe()
+        let out = std.sync.Channel.new<Reply>(4)
+        let other = std.sync.Channel.new<Reply>(4)
+        scope {
+            let writer = fork { write_history(home, path, brisk(), first, out) }
+            let _ = first_history(out)
+            sees(first, 3, now)
+            std.time.sleep(std.time.millis(800))
+            let reader = fork { write_history(home, path, Pace { turn_ms: 3_000, ..brisk() }, second, other) }
+            let _ = first_history(other)
+            sees(second, 3, now + 1)
+            std.time.sleep(std.time.millis(800))
+            std.sync.Channel.close(out)
+            writer.join_ok()
+            // Con la primera ya cerrada, y antes de que la segunda se entere: cae y se levanta.
+            sees_all(second, now + 6, now + 101) { at => if at > now + 20 && at < now + 60 { 1 } else { 3 } }
+            std.time.sleep(std.time.millis(3_500))
+            reader.cancel()
+        }
+        let truth = window_of(second)
+        let _ = std.sync.Mutex.into_inner(move first)
+        let _ = std.sync.Mutex.into_inner(move second)
+        std.sync.Channel.release(move out)
+        std.sync.Channel.release(move other)
+        let read = load_history(path, now)?.reading.history
+        assert seen_between(read, now + 1, now + 101, 20) == seen_between(truth, now + 1, now + 101, 20)
+        assert seen_between(read, now, now + 100, 20).contains("1/3")
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+/// Un disco en el que no cabe un archivo nuevo, pero sí unas líneas más.
+layer NoRoomToRewrite: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len > 1_000 { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+/// Un historial de `days` días hasta `now`, en el que `pagos` cambia cada hora.
+fn hourly(now: i64, days: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$HISTORY_HEAD\n")
+    let from = now - days * 86_400
+    for i in 0..days * 24 {
+        let seen = Seen.Replicas { ready: (2 + i % 2).to_u32(), desired: 3, health: .Healthy }
+        Entry.write(Entry.Marked { key: PAGOS, mark: Mark { at: from + i * 3600, seen } }, mut out)
+    }
+    Entry.write(Entry.Read { track: 0, since: from, at: now }, mut out)
+    out.into_str_lossy()
+}
+
+test "a file that cannot be tidied is written all the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds()
+        for text in [hourly(now - 60, 9), "venule-latido 7${hourly(now - 60, 2)[HISTORY_HEAD.len..hourly(now - 60, 2).len]}"] {
+            replace_file(path, text)?
+            provide { NoRoomToRewrite } { assert told_in(home, path) == "" }
+            // Ni se pierde lo que había ni queda nada a medias.
+            assert text_of(path).starts_with(text) && text_of(path).contains("$PAGOS 3 3 v")
+            assert !std.sys.Fs.exists("$path.nuevo")? && !std.sys.Fs.exists("$path.antes")?
+        }
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a clock that is ahead by mistake does not lose the history" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds()
+        let text = hourly(now, 6)
+        replace_file(path, text)?
+        tidy_history(path, now + 40 * 86_400)?
+        assert text_of("$path.antes") == text
+        // Lo de siempre, un día de más, no deja copia.
+        std.sys.Fs.remove("$path.antes")?
+        replace_file(path, hourly(now, 9))?
+        tidy_history(path, now)?
+        assert !std.sys.Fs.exists("$path.antes")? && !load_history(path, now)?.untidy
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+fn is_untidy(path: str, now: i64) -> bool needs { std.sys.Fs } { try { load_history(path, now)?.untidy } catch { std.sys.IoError { .. } => false } }
+
+test "with venule always open the file is tidied every so often, and writing goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = fresh_home()
+        let path = "$home/latido"
+        let now = wall_seconds()
+        let scribe = new_scribe()
+        let out = std.sync.Channel.new<Reply>(4)
+        scope {
+            let writer = fork { write_history(home, path, Pace { tidy_ms: 2_500, ..brisk() }, scribe, out) }
+            let _ = first_history(out)
+            sees(scribe, 3, now - 20)
+            std.time.sleep(std.time.millis(1_200))
+            // Con el archivo ya abierto, pasa de los siete días.
+            let long = "${hourly(now - 60, 9)}${text_of(path)[HISTORY_HEAD.len + 1..text_of(path).len]}"
+            replace_file(path, long) ?? ()
+            assert is_untidy(path, now)
+            std.time.sleep(std.time.millis(2_600))
+            assert !is_untidy(path, now)
+            sees(scribe, 1, now - 15)
+            std.time.sleep(std.time.millis(1_200))
+            writer.cancel()
+        }
+        let read = history_in(path, now)
+        assert seen_between(read, now - 20, now - 10, 2) == "3/3 1/3"
+        let _ = std.sync.Mutex.into_inner(move scribe)
+        std.sync.Channel.release(move out)
+        std.sys.Fs.remove_tree(home)?
+    }
+}

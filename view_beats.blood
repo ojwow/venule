@@ -1,0 +1,151 @@
+/// La pestaña Latido de una carga: su trazo en grande, con los mismos periodos e instante señalado que la pantalla Latido, y
+/// debajo sus baches y los ratos sin datos, uno a uno.
+namespace venule
+
+const BIG_TRACE_H: f32 = 110.0
+/// El hueco entre los periodos y las horas, y entre el trazo y lo que vale.
+const RANGES_GAP: f32 = 12.0
+const BIG_VALUE_H: f32 = 48.0
+const DIPS_HEAD_H: f32 = 34.0
+const DIP_H: f32 = 34.0
+
+fn beats_id() -> ui.Id { body_id().child("beats") }
+
+/// El control del trazo, donde las flechas mueven el instante señalado.
+fn big_trace_id() -> ui.Id { beats_id().child("trace-box") }
+
+fn dips_id() -> ui.Id { beats_id().child("dips") }
+
+fn draw_beats(s: State, d: Workload, mut v: ui.View<Msg>, area: Area) {
+    let t = s.theme
+    let w = std.f32.floor(area.w - 2.0 * area.pad)
+    let small = t.font(SMALL_PT)
+    let axis = time_axis(s.latido.range, w, s.now())
+    let beat = s.workload_beat(d, "", s.detail.gone || s.list_info(list_for(d.kind)).error.is_some())
+    // Una carga borrada ya no se lee: su trazo se queda donde estaba.
+    let column: Option<u64> = if s.latido.cursor is .Some(at) { .Some(axis.column(at)) } else { .None }
+    v.col("beats", ui.Box { h: .Fixed(area.h), pad: ui.Insets.xy(area.pad, 0.0) }) { mut v =>
+        draw_ranges(s, mut v, t, beats_id().child("ranges"))
+        v.spacer("ranges-gap", .Fill, .Fixed(RANGES_GAP))
+        v.row("axis", ui.Box { h: .Fixed(AXIS_H) }) { mut v =>
+            cell(mut v, "from", range_ago(s.lang, s.latido.range), w / 2.0, small, t.muted, .Left)
+            cell(mut v, "to", tr(s.lang, .Now), w / 2.0, small, t.muted, .Right)
+        }
+        let mark = v.style(ui.Style { radius: 3.0, focus_for: big_trace_id() })
+        v.col("trace-box", ui.Box { w: .Fixed(w), h: .Fixed(BIG_TRACE_H), style: mark }) { mut v =>
+            v.describe(0, "${beat.value} ${beat.detail}".trim())
+            draw_trace(s, mut v, t, beat, s.trace_stamp(beat, w, BIG_TRACE_H, axis), w, BIG_TRACE_H, axis, column)
+        }
+        v.on_input { move e => trace_input(e, s, axis) }
+        draw_big_value(s, d, mut v, t, beat, axis, column, w)
+        draw_dips(s, d, mut v, t, w, area.h - CONTROL_H - RANGES_GAP - AXIS_H - BIG_TRACE_H - BIG_VALUE_H)
+    }
+}
+
+fn range_ago(lang: Lang, range: i64) -> str {
+    if range < 3600 { fill(tr(lang, .MinutesAgo), ["${range / 60}"]) } else { fill(tr(lang, .HoursAgo), ["${range / 3600}"]) }
+}
+
+fn trace_input(e: ui.InputEvent, s: State, axis: TimeAxis) -> ui.Reply<Msg> {
+    match cursor_input(e, s.latido.cursor, axis, e.x) {
+        .Some(r) => r,
+        .None => key_input(e, big_trace_id(), .None),
+    }
+}
+
+/// A la derecha, cómo está o cómo estaba en el instante señalado; a la izquierda, a qué hora o desde cuándo se graba.
+fn draw_big_value(s: State, d: Workload, mut v: ui.View<Msg>, t: Theme, b: Beat, axis: TimeAxis, column: Option<u64>, w: f32) {
+    v.row("value", ui.Box { h: .Fixed(BIG_VALUE_H) }) { mut v =>
+        if column is .Some(c) {
+            let one = TimeAxis { from: axis.from + axis.step * c.to_f64(), step: axis.step, count: 1 }
+            let then = s.history.columns(b.key, one, s.now())[0]
+            let known = then is .Some(_)
+            cell(mut v, "when", fill(tr(s.lang, .AtTime), [clock_text(axis.time_of(c, s.now()), s.utc_offset)]), w / 2.0, t.font(SMALL_PT), t.ink, .Left)
+            draw_two(mut v, t, "then", seen_words(s.lang, then, b.measure), "", w / 2.0, if known { t.ink } else { t.muted }, .Right)
+            return
+        }
+        cell(mut v, "since", since_text(mut v, s, axis, w / 2.0), w / 2.0, t.font(SMALL_PT), t.muted, .Left)
+        // Los baches, si los hay, están debajo uno a uno.
+        let detail = if s.detail.gone { tr(s.lang, .GoneRow) } else if b.detail == "" { tr(s.lang, .StableNow) } else { b.detail.clone() }
+        draw_two(mut v, t, "now", b.value, detail, w / 2.0, if b.stale { t.muted } else { t.ink }, .Right)
+    }
+}
+
+// Los baches.
+
+/// La hora de un instante; con el día si no es el de hoy.
+fn when_text(s: State, at: i64) -> str {
+    let clock = clock_text(at, s.utc_offset)
+    if (at + s.utc_offset) / 86_400 == (s.now() + s.utc_offset) / 86_400 { return clock }
+    let day = std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, s.utc_offset).date
+    let month = std.text.split(tr(s.lang, .Months), " ")[day.month.to_u64() - 1].clone()
+    fill(tr(s.lang, .DayAndTime), [two_digits(day.day.to_u64()), month, clock])
+}
+
+/// De cuándo a cuándo, cómo estuvo y cuánto duró.
+fn spell_words(s: State, x: Spell) -> (str, str, str) {
+    let start = when_text(s, x.from)
+    // El día no se repite.
+    let same_day = (x.from + s.utc_offset) / 86_400 == (x.to + s.utc_offset) / 86_400
+    let end = if x.open { tr(s.lang, .Now) } else if same_day { clock_text(x.to, s.utc_offset) } else { when_text(s, x.to) }
+    // Si no pasa del minuto, con una hora basta.
+    let when = if start.ends_with(end) { start } else { fill(tr(s.lang, .FromTo), [start, end]) }
+    let how = if x.worst is .Some(.Replicas { ready, desired, .. }) { fill(tr(s.lang, .ReadyOf), ["$ready", "$desired"]) } else { tr(s.lang, .GapNoData) }
+    let long = duration(s.lang, x.to - x.from)
+    (when, how, if x.cut { fill(tr(s.lang, .AtLeast), [long]) } else { long })
+}
+
+fn draw_dips(s: State, d: Workload, mut v: ui.View<Msg>, t: Theme, w: f32, h: f32) {
+    let all = s.history.spells(workload_track(d), s.now() - s.latido.range, s.now())
+    let font = t.font(TEXT_PT)
+    v.row("dips-head", ui.Box { h: .Fixed(DIPS_HEAD_H), align: .Center }) { mut v =>
+        cell(mut v, "title", tr(s.lang, .Dips), w, t.strong(TEXT_PT), t.ink, .Left)
+    }
+    v.rect("dips-line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+    let view = std.f32.max(h - DIPS_HEAD_H - 1.0, 0.0)
+    if all.len() == 0 {
+        let none = if s.history_read { fill(tr(s.lang, .NoDips), [range_text(s.lang, s.latido.range)]) } else { tr(s.lang, .GapLoading) }
+        v.row("none", ui.Box { h: .Fixed(DIP_H), align: .Center }) { mut v => cell(mut v, "text", none, w, font, t.muted, .Left) }
+        return
+    }
+    let scroll = clamp_scroll(s.detail.dips_scroll, all.len(), DIP_H, view)
+    let at = list_window(all.len(), DIP_H, scroll, view)
+    let look = v.style(ui.Style { clip_children: true, focus_for: dips_id() })
+    v.list("dips", ui.Box { h: .Fixed(view), style: look }, at) { mut v =>
+        for i in at.first..at.end {
+            let x = all[i]
+            let (when, how, long) = spell_words(s, x)
+            let dip = x.worst is .Some(_)
+            v.col("dip-$i", ui.Box { h: .Fixed(DIP_H) }) { mut v =>
+                v.row("cells", ui.Box { h: .Fixed(DIP_H - 1.0), align: .Center }) { mut v =>
+                    if dip { draw_icon(mut v, t, "icon", .MissingReplica, REPLICA_W, .Bad) } else { v.spacer("icon", .Fixed(REPLICA_W.to_f32()), .Fixed(0.0)) }
+                    v.spacer("gap", .Fixed(10.0), .Fixed(0.0))
+                    let room = w - REPLICA_W.to_f32() - 10.0
+                    let ink = if dip { t.ink } else { t.muted }
+                    let when_w = std.f32.min(room * 0.42, 260.0)
+                    let long_w = std.f32.min(room * 0.3, 200.0)
+                    cell(mut v, "when", when, when_w, font, ink, .Left)
+                    cell(mut v, "how", how, std.f32.min(room - when_w - long_w, 200.0), font, ink, .Left)
+                    cell(mut v, "long", long, long_w, font, t.muted, .Left)
+                }
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.line) }) })
+            }
+        }
+    }
+    v.on_input { move e => dips_input(e, all.len(), scroll, view) }
+}
+
+fn dips_input(e: ui.InputEvent, count: u64, scroll: f32, view: f32) -> ui.Reply<Msg> {
+    let to = match e.kind {
+        .Wheel { dy, .. } => scroll + dy,
+        .Key { key: .Down, .. } => scroll + DIP_H,
+        .Key { key: .Up, .. } => scroll - DIP_H,
+        .Key { key: .PageDown, .. } => scroll + view - DIP_H,
+        .Key { key: .PageUp, .. } => scroll - view + DIP_H,
+        .Key { key: .Home, .. } => 0.0,
+        .Key { key: .End, .. } => count.to_f32() * DIP_H,
+        _ => return key_input(e, dips_id(), .None),
+    }
+    let y = clamp_scroll(to, count, DIP_H, view)
+    if y == scroll { if e.kind is .Wheel { .. } { .Pass } else { .Take } } else { .Send(Msg.Detail(.ScrollDips(y))) }
+}

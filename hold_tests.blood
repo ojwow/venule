@@ -1,0 +1,225 @@
+/// Tests de lo que pasa con las filas y el teclado cuando llegan datos nuevos mientras se mira la lista.
+namespace venule
+
+/// Pasan un segundo y llega `reply`, como en la ventana.
+fn Screen.gets(mut x: Screen, move reply: Reply) {
+    let replies = std.sync.Channel.new<Reply>(1)
+    let _ = replies.try_send(move reply)
+    x.ticks(replies)
+    std.sync.Channel.release(move replies)
+}
+
+/// Un tick con lo que haya en `replies`. Lo que pida hacer con el foco se hace.
+fn Screen.ticks(mut x: Screen, replies: std.sync.Channel<Reply>) {
+    let tick = Msg.Tick(x.log.s.tick)
+    ui.dispatch_with(mut x.w, mut x.log, move tick, draw_log) { mut log, move msg, move cmds =>
+        let jobs = std.sync.Channel.new<Job>(1)
+        let wanted = std.sync.Mutex.new<Vec<ListKind>>(Vec.new())
+        let scribe = new_scribe()
+        let out = on(mut log.s, move msg, replies, jobs, wanted, scribe, move cmds)
+        std.sync.Channel.release(move jobs)
+        let _ = std.sync.Mutex.into_inner(move wanted)
+        let _ = std.sync.Mutex.into_inner(move scribe)
+        move out
+    }
+    x.show()
+}
+
+fn deploy_rows(rows: [(str, Health)]) -> Reply {
+    deploys_listed([sample_deploy("tienda", r.0, r.1) for r in rows], AT + 5, "")
+}
+
+/// Cuatro sanas, en una lista que no llena la pantalla.
+fn short_list() -> Screen {
+    let s = in_deployments()
+    apply_reply(mut s, deploy_rows([("a", .Healthy), ("b", .Healthy), ("c", .Healthy), ("d", .Healthy)]))
+    screen(move s, 1100.0, 720.0)
+}
+
+/// Pasan más de diez segundos sin tocar nada.
+fn Screen.rests(mut x: Screen) { x.log.s.table.touched_ns = std.perf.now_ns() - REST_NS - 1 }
+
+/// Pone el ratón sobre una fila.
+fn Screen.points_at(mut x: Screen, name: str) {
+    let .Some(r) = x.w.rect_of(row_id("tienda/$name")) else { return }
+    x.input(.Move { x: r.x + 100.0, y: r.y + 20.0 })
+}
+
+test "when the row under the keyboard goes away, the keyboard goes to the one that takes its place" {
+    let x = short_list()
+    x.input(.Focus { id: row_id("tienda/b") })
+    x.log.s.table.selected = "tienda/b"
+    x.rests()
+    x.gets(deploy_rows([("a", .Healthy), ("c", .Healthy), ("d", .Healthy)]))
+    assert x.on_row() == "tienda/c"
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == deploy_route("tienda", "c")
+}
+
+test "with the pointer on a short list, nothing moves" {
+    let x = short_list()
+    x.points_at("c")
+    let y = x.y_of("c")
+    x.gets(deploy_rows([("d", .Broken), ("a", .Healthy), ("b", .Healthy), ("c", .Healthy)]))
+    assert x.y_of("c") == y && x.log.s.table.names() == "a b c d"
+}
+
+/// Llega un tick sin novedades.
+fn Screen.idles(mut x: Screen) {
+    let replies = std.sync.Channel.new<Reply>(1)
+    x.ticks(replies)
+    std.sync.Channel.release(move replies)
+}
+
+/// Lo que ha llegado: `a` ya no está, `d` se ha roto y hay una nueva.
+fn changed_rows() -> Reply { deploy_rows([("d", .Broken), ("nueva", .Broken), ("b", .Healthy), ("c", .Healthy)]) }
+
+test "while the list is in use its rows say what is new and stay where they are" {
+    let x = short_list()
+    x.points_at("c")
+    let before = [x.y_of(name) for name in ["a", "b", "c", "d"]]
+    x.gets(changed_rows())
+    assert x.log.s.table.names() == "a b c d"
+    for i in 0..4u64 { assert x.y_of(["a", "b", "c", "d"][i]) == before[i] }
+    let text = x.texts()
+    // La que se ha roto lo dice ya, aunque siga abajo; la que no está, también, y la nueva se cuenta.
+    assert text.contains("d\ntienda\n✗\nCon fallos") && text.contains("a\ntienda\nya no existe\n") && !text.contains("nueva")
+    assert text.contains("Deployments\n4, 1 sin mostrar todavía")
+    // Aunque pase el rato, si se sigue moviendo el ratón.
+    x.rests()
+    x.points_at("b")
+    x.idles()
+    assert x.log.s.table.names() == "a b c d"
+    // Diez segundos quieto y se pone en orden.
+    x.rests()
+    x.idles()
+    assert x.log.s.table.names() == "d nueva b c" && !x.texts().contains("sin mostrar") && !x.texts().contains("ya no existe")
+}
+
+test "what the user asks for applies at once, also with the list in use" {
+    let x = short_list()
+    x.points_at("c")
+    x.gets(changed_rows())
+    x.input(.Activate { id: title_id(.Name) })
+    assert x.log.s.table.names() == "b c d nueva"
+    x.points_at("c")
+    x.gets(deploy_rows([("a", .Healthy), ("b", .Healthy)]))
+    x.input(.Key { key: .Char { ch: '/' } })
+    x.input(.Commit { text: "b" })
+    assert x.log.s.table.names() == "b"
+}
+
+test "the new rows that a filter hides are not said to be waiting" {
+    let x = short_list()
+    set_filter(mut x.log.s, "c")
+    x.show()
+    x.points_at("c")
+    x.gets(changed_rows())
+    assert x.texts().contains("Deployments\n1 de 4") && !x.texts().contains("sin mostrar")
+}
+
+test "a row that no longer exists opens nothing" {
+    let x = short_list()
+    x.points_at("a")
+    x.gets(changed_rows())
+    x.input(.Activate { id: row_id("tienda/a") })
+    assert x.log.s.route == Route.Workloads { kind: .Deployment }
+    x.input(.Focus { id: row_id("tienda/a") })
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == Route.Workloads { kind: .Deployment } && x.on_row() == "tienda/a"
+    // Vuelve con el mismo nombre, como un pod de un StatefulSet.
+    x.gets(deploy_rows([("a", .Rolling), ("b", .Healthy)]))
+    x.input(.Key { key: .Enter })
+    assert x.log.s.route == deploy_route("tienda", "a")
+}
+
+test "the pointer going from row to row is still on the list, and going out of it is not" {
+    let x = short_list()
+    x.points_at("a")
+    x.points_at("d")
+    x.points_at("b")
+    assert x.log.s.table.pointer
+    // Ni un aviso de más: cada uno redibuja la ventana.
+    assert x.log.sent.count { m => m is .Touch(_, _) } == 1
+    let .Some(last) = x.w.rect_of(row_id("tienda/d")) else { assert false; return }
+    // Debajo de la última fila ya no hay lista.
+    x.input(.Move { x: last.x + 100.0, y: last.y + last.h + 60.0 })
+    assert !x.log.s.table.pointer
+    x.gets(changed_rows())
+    assert x.log.s.table.names() == "d nueva b c"
+    x.points_at("d")
+    x.input(.Move { x: last.x + 100.0, y: 20.0 })
+    assert !x.log.s.table.pointer
+}
+
+test "the keyboard holds the list only while it is in it" {
+    let x = short_list()
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Down })
+    assert x.log.s.table.keys && x.on_row() == "tienda/b"
+    x.gets(changed_rows())
+    assert x.log.s.table.names() == "a b c d" && x.on_row() == "tienda/b"
+    x.input(.Focus { id: nav_id(false, .Pods) })
+    assert !x.log.s.table.keys
+    x.idles()
+    assert x.log.s.table.names() == "d nueva b c"
+    // Y no se lo quita a quien lo tiene.
+    x.gets(deploy_rows([("c", .Healthy)]))
+    assert x.w.eph.focus == nav_id(false, .Pods)
+}
+
+test "with no rows left the keyboard goes to the name of the screen" {
+    let x = short_list()
+    x.input(.Key { key: .Down })
+    x.gets(deploy_rows([]))
+    assert x.on_row() == "tienda/a"
+    x.rests()
+    x.idles()
+    assert x.w.eph.focus == page_id(x.log.s.route)
+}
+
+test "closing the finder after its row went away leaves the keyboard on the one that took its place" {
+    let x = short_list()
+    x.input(.Key { key: .Down })
+    x.open_finder()
+    x.gets(deploy_rows([("b", .Healthy), ("c", .Healthy)]))
+    assert x.w.eph.focus == finder_field_id()
+    x.input(.Key { key: .Escape })
+    assert x.on_row() == "tienda/b"
+}
+
+test "an unfolded row that goes away leaves its room until the list settles" {
+    let s = on_screen(State.new(), .CronJobs)
+    let names: Vec<str> = ["a", "b", "c"]
+    let jobs: Vec<CronRow> = [cronjob(n, "0 * * * *") for n in names]
+    apply_reply(mut s, Reply.Listed { rows: Rows.CronJobs { items: jobs }, at: AT, only: "" })
+    let x = screen(move s, 1100.0, 720.0)
+    x.input(.Focus { id: row_id("tienda/a") })
+    x.input(.Key { key: .Enter })
+    let y = x.y_of("b")
+    assert y > x.y_of("a") + 200.0
+    x.points_at("b")
+    x.gets(Reply.Listed { rows: Rows.CronJobs { items: [cronjob("b", "0 * * * *"), cronjob("c", "0 * * * *")] }, at: AT, only: "" })
+    assert x.y_of("b") == y && x.texts().contains("ya no existe")
+}
+
+/// `a` desplegada con esta tecla, sin tocar el ratón, y después desaparece. Lo que llevaba dentro sigue ahí.
+fn keeps_its_room(key: ui.KeyIn) -> bool {
+    let s = on_screen(State.new(), .CronJobs)
+    let jobs: Vec<CronRow> = [cronjob("a", "0 */2 * * *"), cronjob("b", "0 * * * *")]
+    apply_reply(mut s, Reply.Listed { rows: Rows.CronJobs { items: jobs }, at: AT, only: "" })
+    let x = screen(move s, 1100.0, 720.0)
+    x.input(.Focus { id: row_id("tienda/a") })
+    x.input(.Key { key })
+    let y = x.y_of("b")
+    // Dos lecturas seguidas sin ella.
+    for _ in 0..2u64 { x.gets(Reply.Listed { rows: Rows.CronJobs { items: [cronjob("b", "0 * * * *")] }, at: AT, only: "" }) }
+    let text = x.texts()
+    y > x.y_of("a") + 200.0 && x.y_of("b") == y && text.contains("ya no existe") && text.contains("cada 2 h (0 */2 * * *)")
+}
+
+test "a row unfolded with the keyboard that goes away keeps its room and what it said" {
+    assert keeps_its_room(.Enter)
+    assert keeps_its_room(.Space)
+    assert keeps_its_room(.Right)
+}

@@ -1,0 +1,229 @@
+/// Los eventos de todo el clúster, del JSON de la API al modelo, y cuáles son el mismo. Funciones puras.
+///
+/// Se piden con `v1` y no con `events.k8s.io/v1`: son los mismos objetos, y los dos traen las veces, la serie y
+/// las horas de los de antes y de los nuevos. Pero `v1` tiene los campos de antes con su nombre, es la que ya se
+/// pide para los eventos de un pod y es la que da `kubectl get events`.
+namespace venule
+
+/// Letras que se guardan del mensaje de un evento. Kubernetes no deja pasar de 1.024 en los nuevos.
+const MAX_EVENT_TEXT: u32 = 4000
+
+/// Un evento como lo da el clúster, con lo que haga falta para saber de qué es.
+struct ClusterEvent {
+    r#namespace: str,
+    /// Aquello de lo que habla. El `uid` puede faltar: lo pone quien escribe el evento.
+    object_kind: str,
+    object: str,
+    /// Vacío si no es de ningún namespace, como un nodo.
+    object_ns: str,
+    uid: str,
+    /// `Warning` o `Normal`.
+    word: str,
+    reason: str,
+    message: str,
+    /// Las veces que ha pasado, según el clúster.
+    count: u64,
+    /// La primera vez y la última, en segundos Unix; 0 si no se sabe.
+    first: i64,
+    at: i64,
+}
+
+/// Los eventos que dicen lo mismo de lo mismo, juntos.
+struct EventGroup {
+    /// Con qué se reconoce. No cambia cuando llegan más.
+    key: str,
+    r#namespace: str,
+    object_kind: str,
+    /// El del más nuevo.
+    object: str,
+    object_ns: str,
+    word: str,
+    reason: str,
+    /// El texto del más nuevo, tal como lo ha escrito el clúster.
+    message: str,
+    count: u64,
+    first: i64,
+    at: i64,
+    /// Los objetos que se han juntado: el primero, el del más nuevo; los demás, según han llegado.
+    names: Vec<str>,
+    /// De qué carga es, si el clúster lo dice.
+    owner: Option<Owner>,
+    /// El clúster ya no lo tiene. Sale mientras alguien usa la lista, para que no se muevan los demás.
+    gone: bool = false,
+}
+
+fn EventGroup.is_warning(g: EventGroup) -> bool { g.word == "Warning" }
+
+/// De quién es algo: tipo y nombre. Vacío si no es de nadie.
+struct Owner {
+    kind: str = "",
+    name: str = "",
+}
+
+/// De quién es cada pod y cada ReplicaSet, por su `uid`, que es de uno solo aunque luego haya otro que se llame igual.
+struct Owners {
+    pods: std.Map<str, Owner> = std.Map.new(),
+    replicasets: std.Map<str, Owner> = std.Map.new(),
+    /// Se ha preguntado por ellos y ya no están.
+    lost: std.Map<str, bool> = std.Map.new(),
+}
+
+fn Owners.of(o: Owners, e: ClusterEvent) -> Option<Owner> {
+    if e.uid == "" { return .None }
+    match e.object_kind {
+        "Pod" => o.pods.lookup_str(e.uid),
+        "ReplicaSet" => o.replicasets.lookup_str(e.uid),
+        _ => .None,
+    }
+}
+
+/// Hay eventos de algún objeto de tipo `kind` por el que aún no se ha preguntado.
+fn Owners.lacks(o: Owners, events: Vec<ClusterEvent>, kind: str) -> bool {
+    events.any { e => e.object_kind == kind && e.uid != "" && o.of(e) is .None && !o.lost.contains_str(e.uid) }
+}
+
+/// Apunta lo que se ha averiguado de los objetos de tipo `kind` y olvida los que ya no tienen eventos. De los que se
+/// han borrado después de conocerlos se sigue sabiendo de quién eran.
+fn Owners.learn(mut o: Owners, events: Vec<ClusterEvent>, kind: str, found: Vec<(str, Owner)>) {
+    let fresh: std.Map<str, Owner> = std.Map.new()
+    for f in found { fresh.insert(f.0.clone(), f.1.clone()) }
+    let known: std.Map<str, Owner> = std.Map.new()
+    let lost: std.Map<str, bool> = std.Map.new()
+    for e in events {
+        if e.uid == "" { continue }
+        if e.object_kind != kind {
+            if o.lost.contains_str(e.uid) { lost.insert(e.uid.clone(), true) }
+            continue
+        }
+        if fresh.lookup_str(e.uid) is .Some(owner) { known.insert(e.uid.clone(), owner) }
+        else if o.of(e) is .Some(owner) { known.insert(e.uid.clone(), owner) }
+        else { lost.insert(e.uid.clone(), true) }
+    }
+    o.lost = lost
+    if kind == "Pod" { o.pods = known } else { o.replicasets = known }
+}
+
+fn parse_cluster_events(json: str) -> Vec<ClusterEvent> fails { ParseError } {
+    let body: ApiList<ApiEvent> = decode_list<ApiEvent>(json)?
+    [to_cluster_event(item) for item in body.items.all]
+}
+
+fn to_cluster_event(e: ApiEvent) -> ClusterEvent {
+    let object = e.involvedObject ?? ApiObject {}
+    let (count, first, at) = event_times(e)
+    ClusterEvent {
+        r#namespace: (e.metadata ?? ApiMeta {}).r#namespace ?? "",
+        object_kind: object.kind ?? "",
+        object: object.name ?? "",
+        object_ns: object.r#namespace ?? "",
+        uid: object.uid ?? "",
+        word: e.r#type.clone() ?? "Normal",
+        reason: e.reason.clone() ?? "",
+        message: shorten(e.message ?? "", MAX_EVENT_TEXT),
+        count,
+        first,
+        at,
+    }
+}
+
+/// Cuántas veces, la primera y la última, como lo cuenta `kubectl`: si hay serie, lo que diga ella.
+fn event_times(e: ApiEvent) -> (u64, i64, i64) {
+    let made = first_of(e.eventTime, (e.metadata ?? ApiMeta {}).creationTimestamp)
+    let first = seconds(first_of(e.firstTimestamp, made))
+    let last = seconds(first_of(e.lastTimestamp, made))
+    if e.series is .Some(series) { return (std.num.max(series.count ?? 1, 1).to_u64(), first, std.num.max(seconds(series.lastObservedTime), last)) }
+    (std.num.max(e.count ?? 1, 1).to_u64(), first, last)
+}
+
+/// Junta los que son el mismo: mismo tipo, motivo, objeto y texto. Los de dos pods de una misma carga solo se
+/// juntan si el clúster dice que son suyos y lo único que cambia en el texto es el nombre o el `uid` de cada pod.
+/// Con cualquier otra diferencia, también un número, van aparte.
+fn group_cluster_events(events: Vec<ClusterEvent>, owners: Owners) -> Vec<EventGroup> {
+    let out: Vec<EventGroup> = Vec.new()
+    let places: std.Map<str, u64> = std.Map.new()
+    for e in events {
+        let owner = owners.of(e)
+        let key = row_key(e.r#namespace, "${text_mark(sameness(e, owner))}")
+        let .Some(i) = places.lookup_str(key) else {
+            places.insert(key.clone(), out.len())
+            out.push(EventGroup {
+                key, r#namespace: e.r#namespace.clone(), object_kind: e.object_kind.clone(), object: e.object.clone(), object_ns: e.object_ns.clone(),
+                word: e.word.clone(), reason: e.reason.clone(), message: e.message.clone(),
+                count: e.count, first: e.first, at: e.at, names: [e.object.clone()], owner,
+            })
+            continue
+        }
+        join_event(mut out[i], e)
+    }
+    out
+}
+
+fn join_event(mut g: EventGroup, e: ClusterEvent) {
+    g.count += e.count
+    g.first = earliest(g.first, e.first)
+    let newer = e.at > g.at
+    if newer {
+        g.at = e.at
+        g.object = e.object.clone()
+        g.message = e.message.clone()
+    }
+    if g.names.contains(e.object) {
+        if !newer { return }
+        g.names.retain { n => n != e.object }
+    }
+    if newer { let _ = try g.names.insert(0, e.object.clone()) } else { g.names.push(e.object.clone()) }
+}
+
+/// Dos eventos con el mismo texto de estos son el mismo.
+fn sameness(e: ClusterEvent, owner: Option<Owner>) -> str {
+    let whose = "${e.object_kind}\n${e.object_ns}\n${e.object}"
+    let message = e.message.clone()
+    if e.object_kind == "Pod" && owner is .Some(o) && o.name != "" {
+        whose = "de ${o.kind}\n${e.object_ns}\n${o.name}"
+        // El uid antes: el nombre de un pod podría ser parte de él.
+        if e.uid != "" { message = message.replace(e.uid, "\u{1}") }
+        if e.object != "" { message = message.replace(e.object, "\u{2}") }
+    }
+    "${e.word}\n$whose\n${e.reason}\n$message"
+}
+
+/// Un número para un texto: FNV-1a, de 64 bits.
+@overflow(wrap)
+fn text_mark(text: str) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for i in 0..text.len { h = (h ^ std.text.byte(text, i).to_u64()) * 1_099_511_628_211 }
+    h
+}
+
+/// Cuándo pasó por última vez el que hace más que no pasa; 0 si no hay ninguno con hora. Kubernetes borra los eventos un
+/// rato después de su última vez, y la API no dice cuánto.
+fn oldest_event(events: Vec<ClusterEvent>) -> i64 {
+    let out: i64 = 0
+    for e in events { out = earliest(out, e.at) }
+    out
+}
+
+/// De quién es cada pod o ReplicaSet de la página, por su `uid`.
+fn parse_owners(json: str) -> Vec<(str, Owner)> fails { ParseError } {
+    let body: ApiList<ApiOwned> = decode_list<ApiOwned>(json)?
+    let out: Vec<(str, Owner)> = Vec.new()
+    for item in body.items.all {
+        let meta = item.metadata ?? ApiMeta {}
+        let own = pod_owner(meta)
+        if meta.uid is .Some(uid) { out.push((uid, Owner { kind: own.kind ?? "", name: own.name ?? "" })) }
+    }
+    out
+}
+
+@derive(std.Json)
+struct ApiOwned {
+    metadata: Option<ApiMeta> = .None,
+}
+
+@derive(std.Json)
+struct ApiObject {
+    kind: Option<str> = .None,
+    @std.Json(rename: "namespace") r#namespace: Option<str> = .None,
+    name: Option<str> = .None,
+    uid: Option<str> = .None,
+}

@@ -1,0 +1,191 @@
+/// Tests de StatefulSets, DaemonSets y autoescalado. "Ahora" es `NOW`, las 10:00:00.
+namespace venule
+
+fn one_workload(kind: Kind, item: str) -> Workload fails { ParseError } {
+    parse_workloads(kind, r#"{"items":[ITEM]}"#.replace("ITEM", item), NOW)?[0].clone()
+}
+
+/// Una carga con su spec cambiado a las `spec_at` y su estado a las `status_at`.
+fn timed(kind: Kind, spec: str, status: str, spec_at: str, status_at: str) -> Workload fails { ParseError } {
+    let item = r#"{"metadata":{"name":"redis","namespace":"datos","generation":2,"creationTimestamp":"2026-11-01T08:00:00Z","managedFields":[
+        {"manager":"helm","operation":"Update","time":"2026-11-01T08:00:00Z"},
+        {"manager":"helm","operation":"Update","time":"2026-12-23TSPECZ"},
+        {"manager":"kube-controller-manager","operation":"Update","subresource":"status","time":"2026-12-23TSTATUSZ"}]},
+        "spec":{SPEC},"status":{"observedGeneration":2,STATUS}}"#
+    // Las horas antes: `SPEC` y `STATUS` también salen en ellas.
+    let dated = item.replace("TSPECZ", "T${spec_at}Z").replace("TSTATUSZ", "T${status_at}Z")
+    one_workload(kind, dated.replace("{SPEC}", "{$spec}").replace("STATUS}", "$status}"))?
+}
+
+fn stateful(spec: str, status: str, spec_at: str, status_at: str) -> Workload fails { ParseError } {
+    timed(.StatefulSet, spec, status, spec_at, status_at)?
+}
+
+test "a statefulset is read whole" {
+    let w = one_workload(.StatefulSet, r#"{"metadata":{"name":"redis","namespace":"datos","creationTimestamp":"2026-11-01T08:00:00Z"},
+        "spec":{"replicas":3,"selector":{"matchLabels":{"app":"redis"}},"template":{"metadata":{"labels":{"app":"redis"}},"spec":{"containers":[{"image":"r.io/x/redis:7.4"}]}}},
+        "status":{"readyReplicas":2,"updatedReplicas":3}}"#)?
+    assert w.kind == .StatefulSet
+    assert "${w.r#namespace}/${w.name} ${w.image} ${w.ready}/${w.desired} ${w.updated}" == "datos/redis redis:7.4 2/3 3"
+    assert w.selector == "app=redis"
+    assert selector_text(w.pod_labels) == "app=redis"
+    // Sin `managedFields` solo se sabe cuándo se creó.
+    assert w.changed_at == 1793520000
+    assert w.health == .Broken
+}
+
+test "a statefulset changed when its spec was last written, not its status" {
+    let w = stateful(r#""replicas":3"#, r#""readyReplicas":3,"updatedReplicas":3"#, "09:00:00", "09:59:50")?
+    assert w.changed_at == NOW - 3600
+    assert w.health == .Healthy
+}
+
+test "a statefulset just changed is rolling even if its status is old" {
+    let status = r#""readyReplicas":2,"updatedReplicas":3"#
+    assert stateful(r#""replicas":3"#, status, "09:59:00", "09:00:00")?.health == .Rolling
+}
+
+test "the last pod of a slow statefulset update is rolling, and broken if it stays down" {
+    // `updatedReplicas` cuenta el pod en cuanto se crea: ya están los tres, pero uno aún arranca.
+    let status = r#""readyReplicas":2,"updatedReplicas":3,"currentRevision":"redis-1","updateRevision":"redis-2""#
+    assert stateful(r#""replicas":3"#, status, "09:55:00", "09:59:50")?.health == .Rolling
+    assert stateful(r#""replicas":3"#, status, "09:55:00", "09:58:00")?.health == .Rolling
+    assert stateful(r#""replicas":3"#, status, "09:55:00", "09:57:59")?.health == .Broken
+}
+
+test "a statefulset that grows in order is rolling until its last pod, and broken if one stays down" {
+    // De 3 a 6 réplicas: la versión es la misma y cada pod espera a que el anterior esté listo.
+    let halfway = r#""readyReplicas":4,"updatedReplicas":5,"currentRevision":"redis-1","updateRevision":"redis-1""#
+    let last = r#""readyReplicas":5,"updatedReplicas":6,"currentRevision":"redis-1","updateRevision":"redis-1""#
+    for status in [halfway, last] {
+        assert stateful(r#""replicas":6"#, status, "09:55:00", "09:59:50")?.health == .Rolling
+        assert stateful(r#""replicas":6"#, status, "09:50:00", "09:55:00")?.health == .Broken
+    }
+}
+
+test "the last pod of a slow daemonset update is rolling, and broken if it stays down" {
+    let status = r#""desiredNumberScheduled":6,"numberReady":5,"updatedNumberScheduled":6"#
+    assert timed(.DaemonSet, "", status, "09:55:00", "09:59:50")?.health == .Rolling
+    assert timed(.DaemonSet, "", status, "09:55:00", "09:58:00")?.health == .Rolling
+    assert timed(.DaemonSet, "", status, "09:55:00", "09:57:59")?.health == .Broken
+    // Lo que se enseña sigue siendo cuándo se cambió, no cuándo se movió su estado.
+    assert timed(.DaemonSet, "", status, "09:55:00", "09:59:50")?.changed_at == NOW - 300
+}
+
+test "a statefulset that updates its pods one by one is rolling while it moves" {
+    let status = r#""readyReplicas":3,"updatedReplicas":1"#
+    assert stateful(r#""replicas":3"#, status, "09:30:00", "09:59:00")?.health == .Rolling
+    assert stateful(r#""replicas":3"#, status, "09:30:00", "09:50:00")?.health == .Broken
+}
+
+test "a statefulset told not to update some pods is healthy without updating them" {
+    let status = r#""readyReplicas":3,"updatedReplicas":1"#
+    let partition = r#""replicas":3,"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":2}}"#
+    assert stateful(partition, status, "09:00:00", "09:00:00")?.health == .Healthy
+    assert stateful(partition.replace("2", "1"), status, "09:00:00", "09:00:00")?.health == .Broken
+    assert stateful(partition.replace("2", "9"), status, "09:00:00", "09:00:00")?.health == .Healthy
+    let by_hand = r#""replicas":3,"updateStrategy":{"type":"OnDelete"}"#
+    assert stateful(by_hand, status, "09:00:00", "09:00:00")?.health == .Healthy
+    assert stateful(by_hand, r#""readyReplicas":2,"updatedReplicas":3"#, "09:00:00", "09:00:00")?.health == .Broken
+}
+
+test "a spec that a statefulset has not seen yet is rolling" {
+    let w = one_workload(.StatefulSet, r#"{"metadata":{"generation":3},"spec":{"replicas":1},"status":{"observedGeneration":2,"readyReplicas":1,"updatedReplicas":1}}"#)?
+    assert w.health == .Rolling
+}
+
+test "a daemonset wants one pod per node it runs on" {
+    let agent = one_workload(.DaemonSet, r#"{"metadata":{"name":"agente"},"spec":{},"status":{"desiredNumberScheduled":6,"numberReady":6,"updatedNumberScheduled":6}}"#)?
+    assert agent.kind == .DaemonSet
+    assert "${agent.ready}/${agent.desired} ${agent.updated}" == "6/6 6"
+    assert agent.health == .Healthy
+    let short = one_workload(.DaemonSet, r#"{"status":{"desiredNumberScheduled":6,"numberReady":5,"updatedNumberScheduled":6}}"#)?
+    assert short.health == .Broken
+    // Ningún nodo le vale: no le falta nada.
+    assert one_workload(.DaemonSet, r#"{"status":{"desiredNumberScheduled":0,"numberReady":0}}"#)?.health == .Healthy
+}
+
+fn amount_text(a: Amount) -> str {
+    match a {
+        .Percent(n) => "$n %",
+        .Quantity(text) => text.clone(),
+        .Unknown => "?",
+    }
+}
+
+/// Las medidas de un autoescalado: `NOMBRE AHORA de OBJETIVO`.
+fn metrics_text(h: HpaRow) -> str {
+    std.text.join(["${m.name} ${amount_text(m.now)} de ${amount_text(m.goal)}" for m in h.metrics], ", ")
+}
+
+test "autoscaling: every kind of metric against its goal" {
+    let json = r#"{"items":[{"spec":{"metrics":[
+            {"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":70}}},
+            {"type":"Resource","resource":{"name":"memory","target":{"type":"AverageValue","averageValue":"512Mi"}}},
+            {"type":"ContainerResource","containerResource":{"name":"cpu","container":"app","target":{"type":"Utilization","averageUtilization":50}}},
+            {"type":"Pods","pods":{"metric":{"name":"peticiones"},"target":{"type":"AverageValue","averageValue":"100"}}},
+            {"type":"Object","object":{"metric":{"name":"rps"},"target":{"type":"Value","value":"2k"}}},
+            {"type":"External","external":{"metric":{"name":"cola"},"target":{"type":"AverageValue","averageValue":"30"}}},
+            {"type":"Nueva"}]},
+        "status":{"currentMetrics":[
+            {"type":"External","external":{"metric":{"name":"cola"},"current":{"averageValue":"12500m"}}},
+            {"type":"ContainerResource","containerResource":{"name":"cpu","container":"app","current":{"averageUtilization":33}}},
+            {"type":"Resource","resource":{"name":"memory","current":{"averageUtilization":61,"averageValue":"412Mi"}}},
+            {"type":"Pods","pods":{"metric":{"name":"otra"},"current":{"averageValue":"7"}}},
+            {"type":"Object","object":{"metric":{"name":"rps"},"current":{"value":"1500"}}},
+            {"type":""}]}}]}"#
+    let h = parse_hpas(json)?[0].clone()
+    assert metrics_text(h) == "cpu ? de 70 %, memory 412Mi de 512Mi, cpu 33 % de 50 %, peticiones ? de 100, rps 1500 de 2k, cola 12500m de 30, Nueva ? de ?"
+}
+
+test "autoscaling: metrics with the same name are not mixed up" {
+    let json = r#"{"items":[{"spec":{"metrics":[
+            {"type":"ContainerResource","containerResource":{"name":"cpu","container":"app","target":{"type":"Utilization","averageUtilization":50}}},
+            {"type":"ContainerResource","containerResource":{"name":"cpu","container":"proxy","target":{"type":"Utilization","averageUtilization":60}}},
+            {"type":"External","external":{"metric":{"name":"cola","selector":{"matchLabels":{"q":"a"}}},"target":{"type":"AverageValue","averageValue":"30"}}},
+            {"type":"External","external":{"metric":{"name":"cola","selector":{"matchLabels":{"q":"b"}}},"target":{"type":"AverageValue","averageValue":"40"}}},
+            {"type":"Object","object":{"metric":{"name":"rps"},"describedObject":{"kind":"Ingress","name":"uno"},"target":{"type":"Value","value":"5"}}},
+            {"type":"Pods","pods":{"metric":{"name":"x"},"target":{"type":"AverageValue","averageValue":"9"}}}]},
+        "status":{"currentMetrics":[
+            {"type":"ContainerResource","containerResource":{"name":"cpu","container":"proxy","current":{"averageUtilization":7}}},
+            {"type":"ContainerResource","containerResource":{"name":"cpu","container":"app","current":{"averageUtilization":33}}},
+            {"type":"External","external":{"metric":{"name":"cola","selector":{"matchLabels":{"q":"b"}}},"current":{"averageValue":"2"}}},
+            {"type":"Object","object":{"metric":{"name":"rps"},"describedObject":{"kind":"Ingress","name":"dos"},"current":{"value":"3"}}},
+            {"type":"Pods","pods":{"metric":{"name":"x"},"current":{"averageValue":"1"}}},
+            {"type":"Pods","pods":{"metric":{"name":"x"},"current":{"averageValue":"2"}}}]}}]}"#
+    let h = parse_hpas(json)?[0].clone()
+    assert metrics_text(h) == "cpu 33 % de 50 %, cpu 7 % de 60 %, cola ? de 30, cola 2 de 40, rps ? de 5, x ? de 9"
+    assert metric_name(h.metrics[1]) == "CPU (proxy)"
+}
+
+test "autoscaling: limits, replicas and cpu" {
+    let json = r#"{"items":[{"metadata":{"name":"catalogo","namespace":"tienda"},
+        "spec":{"scaleTargetRef":{"kind":"Deployment","name":"catalogo"},"minReplicas":4,"maxReplicas":12,"metrics":[
+            {"type":"Resource","resource":{"name":"memory","target":{"type":"Utilization","averageUtilization":90}}},
+            {"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":70}}}]},
+        "status":{"currentReplicas":12,"desiredReplicas":12,"currentMetrics":[
+            {"type":"Resource","resource":{"name":"memory","current":{"averageUtilization":20}}},
+            {"type":"Resource","resource":{"name":"cpu","current":{"averageUtilization":84}}}],
+            "conditions":[{"type":"AbleToScale","status":"True"},{"type":"ScalingActive","status":"True"},{"type":"ScalingLimited","status":"True"}]}},
+        {"spec":{"maxReplicas":3}}]}"#
+    let rows = parse_hpas(json)?
+    let h = rows[0].clone()
+    assert "${h.r#namespace}/${h.name} ${h.target_kind}/${h.target}" == "tienda/catalogo Deployment/catalogo"
+    assert "${h.min} a ${h.max}, ${h.current}, ${h.desired}" == "4 a 12, 12, 12"
+    assert metrics_text(h) == "memory 20 % de 90 %, cpu 84 % de 70 %"
+    assert h.health == .Healthy
+    // Sin datos no se inventan.
+    assert rows[1].min == 1
+    assert rows[1].metrics.len() == 0
+}
+
+test "autoscaling that cannot work says why" {
+    let hpa = r#"{"items":[{"spec":{"maxReplicas":3},"status":{"conditions":[{"type":"AbleToScale","status":"True"},{"type":"ScalingActive","status":"False","reason":"REASON","message":"no hay métricas"}]}}]}"#
+    let broken = parse_hpas(hpa.replace("REASON", "FailedGetResourceMetric"))?[0].clone()
+    assert broken.health == .Broken
+    assert broken.failure == "no hay métricas"
+    // Con el Deployment a 0 réplicas se apaga solo, y es a propósito.
+    let off = parse_hpas(hpa.replace("REASON", "ScalingDisabled"))?[0].clone()
+    assert off.health == .Healthy
+    assert off.failure == ""
+}
