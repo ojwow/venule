@@ -4,7 +4,7 @@
 
 A Linux desktop app to look at your Kubernetes cluster. It opens on **Heartbeat**: how many replicas each workload has had ready, with the broken ones first. Click a workload to see its map (Ingress, Services and pods joined by lines), its heartbeat, its logs and its versions. Click a pod to see why it fails and its events.
 
-![Heartbeat with an invented cluster](docs/captura.png)
+![Heartbeat with an invented cluster](docs/heartbeat.png)
 
 This version is read-only: it changes nothing in the cluster. It is written in [Blood](https://github.com/anomalyco/blood), a language in pre-alpha, so expect rough edges. The interface is in English and Spanish, following your system language.
 
